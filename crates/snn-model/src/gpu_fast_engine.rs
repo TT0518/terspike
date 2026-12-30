@@ -28,24 +28,30 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use snn_kernels::default_gpu_client_with_name;
 use snn_kernels::gpu_fast::{
-    GpuFastClient, GpuFastHandle, channel_mix_lif_step_fused_cpu, gpu_alloc_f32, gpu_alloc_i32,
+    CMIX_ACT_LIF, CMIX_ACT_RELU_SQ, CMIX_ACT_SILU, GpuFastClient, GpuFastHandle,
+    MAX_SHARED_FAST_DIM, channel_mix_lif_step_fused_cpu_with_act, gpu_alloc_f32, gpu_alloc_i32,
     gpu_read_f32, gpu_stream_sync, gpu_upload_f32, gpu_upload_u32,
-    int8_bitlinear_2bit_gemv_into_cpu, launch_channel_mix_lif_step_fused_into,
-    launch_copy_f32_buffer, launch_embed_lookup_and_reset_spikes, launch_int8_bitlinear_gemv_into,
-    launch_layer_norm_1d_into, launch_lm_head_fp32_gemv_into, launch_lm_head_int8_gemv_into,
+    int8_bitlinear_2bit_gemv_into_cpu, launch_append_layer_spike_meta,
+    launch_channel_mix_lif_step_fused_act_into, launch_cmix_k_prune_int8_zero_into,
+    launch_cmix_k_prune_topk_into, launch_copy_f32_buffer, launch_dynamic_decay_lora_fused_into,
+    launch_embed_lookup_and_reset_layer_spikes, launch_int8_bitlinear_gemv_into,
+    launch_int8_bitlinear_rkv_fused_into, launch_layer_norm_1d_into,
+    launch_lm_head_fp32_gemv_into, launch_lm_head_int8_gemv_into,
     launch_ln_and_chan_mix_shift_into, launch_ln_and_time_mix_shift_into,
-    launch_rwkv_lif_step_fused_into, launch_sigmoid_gate_residual_add_into,
-    launch_spike_bitlinear_event_driven_into, launch_zero_f32_buffer, lm_head_fp32_gemv_into_cpu,
-    lm_head_int8_gemv_into_cpu, pack_int8_rows_warp_coalesced_u32,
-    quantize_col_major_linear_rows_int8, quantize_lm_head_rows_int8,
-    repack_col_major_2bit_from_bitplanes, repack_row_major_2bit_from_bitplanes,
-    rwkv_lif_step_fused_cpu, spike_bitlinear_event_driven_into_cpu,
+    launch_ln_and_time_mix_shift_rkv_into, launch_rwkv_lif_step_fused_into,
+    launch_rwkv_lif_step_fused_packed_into, launch_sigmoid_gate_residual_add_into,
+    launch_spike_bitlinear_gated_residual_into, launch_zero_f32_buffer, lm_head_fp32_gemv_into_cpu, lm_head_int8_gemv_into_cpu,
+    pack_int8_rows_warp_coalesced_u32, quantize_col_major_linear_rows_int8,
+    quantize_lm_head_rows_int8, repack_col_major_2bit_from_bitplanes,
+    repack_row_major_2bit_from_bitplanes, rwkv_lif_step_fused_cpu,
+    spike_bitlinear_event_driven_into_cpu,
 };
 
 use crate::{
-    CpuLayerNorm, CpuLinear, DecayDiagnosticsReport, PackedContProj, PackedDynamicDecay,
-    PackedMemoryReport, PackedRwkvLayerState, PackedRwkvState, PackedSpikeProj, PackedSpikingRwkv,
-    SpikingRwkvConfig, build_decay_diagnostics_report, mix_vec_into, sigmoid_f32,
+    CmixKPruneConfig, CmixKPruneMode, CpuLayerNorm, CpuLinear, DecayDiagnosticsReport,
+    PackedContProj, PackedDynamicDecay, PackedMemoryReport, PackedRwkvLayerState, PackedRwkvState,
+    PackedSpikeProj, PackedSpikingRwkv, SpikingRwkvConfig, apply_cmix_k_prune_mask,
+    build_decay_diagnostics_report, mix_vec_into, sigmoid_f32,
 };
 
 const BYTES_PER_DECIMAL_MB: f64 = 1_000_000.0;
@@ -56,31 +62,53 @@ const BYTES_PER_BINARY_MIB: f64 = 1_048_576.0;
 // ============================================================================
 
 /// Per-token (or mean per-token) breakdown of 1-token `--gpu-fast` inference latency, effective
-/// VRAM traffic (`MB/tok`), and token throughput (`tok/s`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// VRAM traffic (`MB/tok`), per-layer firing rates, and token throughput (`tok/s`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GpuStepProfile {
+    /// Kernel launch / command-queue dispatch overhead (host enqueue latency in µs).
+    #[serde(default)]
+    pub dispatch_us: f64,
     /// Event-driven 2-bit `BitLinear` spike projections (`time_mix.o_proj`, `channel_mix.v_proj`).
     pub spike_bitlinear_us: f64,
-    /// On-the-fly INT8 × 2-bit ternary `Int8BitLinear` projections (`r, k, v` and `ch_k, ch_r`).
+    /// On-the-fly INT8 × 2-bit ternary `Int8BitLinear` projections (`r, k, v` and `ch_k, ch_r`,
+    /// plus `o_proj`/`v_proj` when `no_spike_ternary == true`).
     pub int8_bitlinear_us: f64,
+    /// Sub-breakdown within `int8_bitlinear_us` attributable specifically to `ChannelMix.k_proj`.
+    #[serde(default)]
+    pub cmix_k_proj_us: f64,
     /// Fused LayerNorm, Token-Shift, optional Dynamic Decay LoRA, FP32 RWKV state & LIF step,
     /// spike compaction, and receptance sigmoid gating.
     pub rwkv_decay_lif_us: f64,
     /// Final `ln_out` and FP32 or INT8 `lm_head` vocabulary projection.
     pub lm_head_us: f64,
+    /// `true` when `lm_head` executed in per-row symmetric INT8 mode, `false` for FP32 `lm_head`.
+    #[serde(default)]
+    pub lm_head_is_int8: bool,
     /// Single end-of-step GPU-to-host logits (+ active spike count) synchronization latency.
     pub host_sync_us: f64,
-    /// Effective theoretical VRAM traffic in decimal megabytes per token (`bytes / 1e6`).
+    /// Final D2H host synchronization / logits readback latency (`== host_sync_us`).
+    #[serde(default)]
+    pub d2h_sync_us: f64,
+    /// Mean measured firing rate per layer (`0..n_layers`, each in `[0.0, 1.0]`).
+    #[serde(default)]
+    pub layer_fire_rates: Vec<f32>,
+    /// Effective theoretical VRAM traffic (Read + Write) in decimal megabytes per token (`bytes / 1e6`).
     pub effective_vram_mb_per_tok: f64,
+    /// Live effective VRAM read traffic in decimal megabytes per token (`bytes / 1e6`),
+    /// incorporating measured per-layer firing rates and FP32 vs INT8 `lm_head`.
+    #[serde(default)]
+    pub effective_vram_read_mb_per_tok: f64,
     /// Effective inference throughput in tokens per second (`1e6 / total_us`).
     pub tok_per_sec: f64,
 }
 
 impl GpuStepProfile {
-    /// Total per-token latency in microseconds across all categories.
+    /// Total per-token latency in microseconds across all 6 disjoint categories
+    /// (`dispatch_us + spike_bitlinear_us + int8_bitlinear_us + rwkv_decay_lif_us + lm_head_us + host_sync_us`).
     #[inline]
     pub fn total_us(&self) -> f64 {
-        self.spike_bitlinear_us
+        self.dispatch_us
+            + self.spike_bitlinear_us
             + self.int8_bitlinear_us
             + self.rwkv_decay_lif_us
             + self.lm_head_us
@@ -100,11 +128,21 @@ pub struct GpuProfileAccumulator {
     steps: usize,
     theoretical_vram_bytes_per_tok: u64,
     sum_dynamic_vram_bytes: u128,
+    #[serde(default)]
+    sum_dynamic_vram_read_bytes: u128,
+    #[serde(default)]
+    sum_dispatch_us: f64,
     sum_spike_bitlinear_us: f64,
     sum_int8_bitlinear_us: f64,
+    #[serde(default)]
+    sum_cmix_k_proj_us: f64,
     sum_rwkv_decay_lif_us: f64,
     sum_lm_head_us: f64,
+    #[serde(default)]
+    lm_head_is_int8: bool,
     sum_host_sync_us: f64,
+    #[serde(default)]
+    sum_layer_fire_rates: Vec<f64>,
 }
 
 impl GpuProfileAccumulator {
@@ -115,11 +153,16 @@ impl GpuProfileAccumulator {
             steps: 0,
             theoretical_vram_bytes_per_tok,
             sum_dynamic_vram_bytes: 0,
+            sum_dynamic_vram_read_bytes: 0,
+            sum_dispatch_us: 0.0,
             sum_spike_bitlinear_us: 0.0,
             sum_int8_bitlinear_us: 0.0,
+            sum_cmix_k_proj_us: 0.0,
             sum_rwkv_decay_lif_us: 0.0,
             sum_lm_head_us: 0.0,
+            lm_head_is_int8: false,
             sum_host_sync_us: 0.0,
+            sum_layer_fire_rates: Vec::new(),
         }
     }
 
@@ -141,7 +184,8 @@ impl GpuProfileAccumulator {
         self.theoretical_vram_bytes_per_tok = bytes;
     }
 
-    /// Records one token step's category timings (in microseconds) and step VRAM byte estimate.
+    /// Records one token step's category timings (in microseconds) and step VRAM byte estimate
+    /// (backward-compatible 6-argument API).
     #[inline]
     pub fn record_step(
         &mut self,
@@ -152,13 +196,64 @@ impl GpuProfileAccumulator {
         host_sync_us: f64,
         step_vram_bytes: u64,
     ) {
+        self.record_step_detailed(
+            0.0,
+            spike_bitlinear_us,
+            int8_bitlinear_us,
+            0.0,
+            rwkv_decay_lif_us,
+            lm_head_us,
+            self.lm_head_is_int8,
+            host_sync_us,
+            step_vram_bytes,
+            step_vram_bytes,
+            &[],
+        );
+    }
+
+    /// Records one token step's full 6-bucket timings, `ChannelMix.k_proj` sub-timing,
+    /// `lm_head_is_int8` flag, VRAM Read/Total byte estimates, and per-layer firing rates.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn record_step_detailed(
+        &mut self,
+        dispatch_us: f64,
+        spike_bitlinear_us: f64,
+        int8_bitlinear_us: f64,
+        cmix_k_proj_us: f64,
+        rwkv_decay_lif_us: f64,
+        lm_head_us: f64,
+        lm_head_is_int8: bool,
+        d2h_sync_us: f64,
+        step_vram_bytes: u64,
+        step_vram_read_bytes: u64,
+        layer_fire_rates: &[f32],
+    ) {
         self.steps += 1;
+        self.sum_dispatch_us += dispatch_us.max(0.0);
         self.sum_spike_bitlinear_us += spike_bitlinear_us.max(0.0);
         self.sum_int8_bitlinear_us += int8_bitlinear_us.max(0.0);
+        self.sum_cmix_k_proj_us += cmix_k_proj_us.max(0.0);
         self.sum_rwkv_decay_lif_us += rwkv_decay_lif_us.max(0.0);
         self.sum_lm_head_us += lm_head_us.max(0.0);
-        self.sum_host_sync_us += host_sync_us.max(0.0);
+        self.lm_head_is_int8 = lm_head_is_int8;
+        self.sum_host_sync_us += d2h_sync_us.max(0.0);
         self.sum_dynamic_vram_bytes += step_vram_bytes as u128;
+        self.sum_dynamic_vram_read_bytes += step_vram_read_bytes as u128;
+        if !layer_fire_rates.is_empty() {
+            if self.sum_layer_fire_rates.len() != layer_fire_rates.len() {
+                self.sum_layer_fire_rates.resize(layer_fire_rates.len(), 0.0);
+            }
+            for (acc, &r) in self
+                .sum_layer_fire_rates
+                .iter_mut()
+                .zip(layer_fire_rates.iter())
+            {
+                if r.is_finite() {
+                    *acc += r.clamp(0.0, 1.0) as f64;
+                }
+            }
+        }
     }
 
     #[inline]
@@ -172,23 +267,39 @@ impl GpuProfileAccumulator {
         }
     }
 
+    #[inline]
+    fn mean_vram_read_bytes_per_tok(&self) -> f64 {
+        if self.steps > 0 && self.sum_dynamic_vram_read_bytes > 0 {
+            (self.sum_dynamic_vram_read_bytes as f64) / (self.steps as f64)
+        } else {
+            self.mean_vram_bytes_per_tok()
+        }
+    }
+
     /// Computes the mean [`GpuStepProfile`] across all recorded steps.
     pub fn mean_profile(&self) -> GpuStepProfile {
         let mean_bytes = self.mean_vram_bytes_per_tok();
+        let mean_read_bytes = self.mean_vram_read_bytes_per_tok();
         let effective_vram_mb_per_tok = mean_bytes / BYTES_PER_DECIMAL_MB;
+        let effective_vram_read_mb_per_tok = mean_read_bytes / BYTES_PER_DECIMAL_MB;
         if self.steps == 0 {
             return GpuStepProfile {
+                lm_head_is_int8: self.lm_head_is_int8,
                 effective_vram_mb_per_tok,
+                effective_vram_read_mb_per_tok,
                 ..GpuStepProfile::default()
             };
         }
         let inv = 1.0 / (self.steps as f64);
+        let dispatch_us = self.sum_dispatch_us * inv;
         let spike_bitlinear_us = self.sum_spike_bitlinear_us * inv;
         let int8_bitlinear_us = self.sum_int8_bitlinear_us * inv;
+        let cmix_k_proj_us = self.sum_cmix_k_proj_us * inv;
         let rwkv_decay_lif_us = self.sum_rwkv_decay_lif_us * inv;
         let lm_head_us = self.sum_lm_head_us * inv;
         let host_sync_us = self.sum_host_sync_us * inv;
-        let total_us = spike_bitlinear_us
+        let total_us = dispatch_us
+            + spike_bitlinear_us
             + int8_bitlinear_us
             + rwkv_decay_lif_us
             + lm_head_us
@@ -198,20 +309,32 @@ impl GpuProfileAccumulator {
         } else {
             0.0
         };
+        let layer_fire_rates = self
+            .sum_layer_fire_rates
+            .iter()
+            .map(|&s| (s * inv) as f32)
+            .collect();
 
         GpuStepProfile {
+            dispatch_us,
             spike_bitlinear_us,
             int8_bitlinear_us,
+            cmix_k_proj_us,
             rwkv_decay_lif_us,
             lm_head_us,
+            lm_head_is_int8: self.lm_head_is_int8,
             host_sync_us,
+            d2h_sync_us: host_sync_us,
+            layer_fire_rates,
             effective_vram_mb_per_tok,
+            effective_vram_read_mb_per_tok,
             tok_per_sec,
         }
     }
 
-    /// Formats a clean Markdown/ASCII GPU 1-token profiling table reporting all `µs` category
-    /// shares, `tok/s`, `MB/tok` (`MiB/tok`), and effective achieved VRAM bandwidth `GB/s`.
+    /// Formats a clean Markdown/ASCII GPU 1-token profiling table reporting all 6 `µs` category
+    /// shares (plus `cmix_k_proj_us` sub-row and `FP32 lm_head` vs `INT8 lm_head` label), `tok/s`,
+    /// `MB/tok` (`MiB/tok`), effective achieved VRAM bandwidth `GB/s`, and per-layer firing rates.
     pub fn format_table(&self, backend_label: &str, mode_label: &str) -> String {
         let mean = self.mean_profile();
         let total = mean.total_us();
@@ -225,6 +348,11 @@ impl GpuProfileAccumulator {
                 0.0
             }
         };
+        let lm_label = if mean.lm_head_is_int8 {
+            "lm_head_us (INT8 lm_head)"
+        } else {
+            "lm_head_us (FP32 lm_head)"
+        };
 
         let mut out = String::new();
         let _ = writeln!(
@@ -232,19 +360,31 @@ impl GpuProfileAccumulator {
             "=== GPU Fast 1-Token Profile (backend={backend_label}, mode={mode_label}, {} steps) ===",
             self.steps
         );
-        let _ = writeln!(out, "| Category               |  Mean (us/tok) |  Share |");
-        let _ = writeln!(out, "|------------------------|---------------:|-------:|");
+        let _ = writeln!(out, "| Category                      |  Mean (us/tok) |  Share |");
+        let _ = writeln!(out, "|-------------------------------|---------------:|-------:|");
         for (name, us) in [
+            ("dispatch_us", mean.dispatch_us),
             ("spike_bitlinear_us", mean.spike_bitlinear_us),
             ("int8_bitlinear_us", mean.int8_bitlinear_us),
-            ("rwkv_decay_lif_us", mean.rwkv_decay_lif_us),
-            ("lm_head_us", mean.lm_head_us),
-            ("host_sync_us", mean.host_sync_us),
         ] {
-            let _ = writeln!(out, "| {:<22} | {:>14.2} | {:>5.1}% |", name, us, pct(us));
+            let _ = writeln!(out, "| {:<29} | {:>14.2} | {:>5.1}% |", name, us, pct(us));
         }
-        let _ = writeln!(out, "|------------------------|---------------:|-------:|");
-        let _ = writeln!(out, "| {:<22} | {:>14.2} | {:>5.1}% |", "Total", total, 100.0);
+        let _ = writeln!(
+            out,
+            "| {:<29} | {:>14.2} | {:>5.1}% |",
+            "  - cmix_k_proj_us (sub)",
+            mean.cmix_k_proj_us,
+            pct(mean.cmix_k_proj_us)
+        );
+        for (name, us) in [
+            ("rwkv_decay_lif_us", mean.rwkv_decay_lif_us),
+            (lm_label, mean.lm_head_us),
+            ("host_sync_us (d2h_sync_us)", mean.d2h_sync_us),
+        ] {
+            let _ = writeln!(out, "| {:<29} | {:>14.2} | {:>5.1}% |", name, us, pct(us));
+        }
+        let _ = writeln!(out, "|-------------------------------|---------------:|-------:|");
+        let _ = writeln!(out, "| {:<29} | {:>14.2} | {:>5.1}% |", "Total", total, 100.0);
         let _ = writeln!(
             out,
             "Throughput         : {:.2} tok/s ({:.3} ms/tok)",
@@ -253,10 +393,32 @@ impl GpuProfileAccumulator {
         );
         let _ = writeln!(
             out,
-            "Effective VRAM I/O : {:.2} MB/tok ({:.2} MiB/tok)",
-            mean.effective_vram_mb_per_tok, mib_per_tok
+            "Effective VRAM I/O : {:.2} MB/tok ({:.2} MiB/tok) | Read: {:.2} MB/tok",
+            mean.effective_vram_mb_per_tok, mib_per_tok, mean.effective_vram_read_mb_per_tok
         );
         let _ = writeln!(out, "Effective Bandwidth: {:.2} GB/s", bw_gb_s);
+        if !mean.layer_fire_rates.is_empty() {
+            let avg_fr: f64 = mean.layer_fire_rates.iter().map(|&r| r as f64).sum::<f64>()
+                / (mean.layer_fire_rates.len() as f64);
+            let min_fr = mean
+                .layer_fire_rates
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min);
+            let max_fr = mean
+                .layer_fire_rates
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max);
+            let _ = writeln!(
+                out,
+                "Layer Fire Rates   : mean={:.2}% min={:.2}% max={:.2}% ({} layers)",
+                avg_fr * 100.0,
+                min_fr * 100.0,
+                max_fr * 100.0,
+                mean.layer_fire_rates.len()
+            );
+        }
         out
     }
 }
@@ -338,7 +500,11 @@ pub fn estimate_gpu_fast_vram_bytes_per_token(
 
     // o_proj ([d -> d])
     if !config.use_dense_baseline && config.use_bitlinear_o_proj {
-        rwkv_tm_per_layer = rwkv_tm_per_layer.saturating_add(spike_2bit_active_bytes(d, d));
+        if config.no_spike_ternary {
+            rwkv_tm_per_layer = rwkv_tm_per_layer.saturating_add(int8_2bit_bytes(d, d));
+        } else {
+            rwkv_tm_per_layer = rwkv_tm_per_layer.saturating_add(spike_2bit_active_bytes(d, d));
+        }
     } else {
         rwkv_tm_per_layer = rwkv_tm_per_layer.saturating_add(d.saturating_mul(d).saturating_mul(4));
     }
@@ -359,7 +525,11 @@ pub fn estimate_gpu_fast_vram_bytes_per_token(
         }
         // v_proj [d_ffn_l -> d]
         if !config.use_dense_baseline && config.use_bitlinear_v_proj {
-            ch_layer = ch_layer.saturating_add(spike_2bit_active_bytes(d_ffn_l, d));
+            if config.no_spike_ternary {
+                ch_layer = ch_layer.saturating_add(int8_2bit_bytes(d_ffn_l, d));
+            } else {
+                ch_layer = ch_layer.saturating_add(spike_2bit_active_bytes(d_ffn_l, d));
+            }
         } else {
             ch_layer = ch_layer.saturating_add(d_ffn_l.saturating_mul(d).saturating_mul(4));
         }
@@ -393,6 +563,121 @@ pub fn estimate_gpu_fast_vram_bytes_per_token(
         .saturating_add(ln_out_bytes)
         .saturating_add(lm_head_bytes)
         .saturating_add(logits_write_bytes)
+}
+
+/// Computes live per-token VRAM **read** bytes using measured per-layer firing rates
+/// (`layer_fire_rates[l]`) and the active `lm_head_int8` mode.
+pub fn estimate_gpu_fast_vram_read_bytes_per_token(
+    config: &SpikingRwkvConfig,
+    layer_fire_rates: &[f32],
+    fallback_avg_fire_rate: f32,
+    lm_head_int8: bool,
+) -> u64 {
+    config.validate();
+
+    let d = config.d_model as u64;
+    let v = config.vocab_size as u64;
+    let l = config.n_layers as u64;
+
+    let int8_2bit_bytes = |d_in: u64, d_out: u64| -> u64 {
+        d_in.div_ceil(16).saturating_mul(d_out).saturating_mul(4)
+    };
+    let spike_2bit_active_bytes = |d_in: u64, d_out: u64, fire: f64| -> u64 {
+        let full = d_in.saturating_mul(d_out.div_ceil(16)).saturating_mul(4);
+        ((full as f64) * fire).round() as u64
+    };
+
+    let embed_read_bytes = d.saturating_mul(4);
+    let mut layers_read_bytes: u64 = 0;
+    let mut sum_d_ffn: u64 = 0;
+
+    for idx in 0..config.n_layers {
+        let d_ffn_l = config.d_ffn_for_layer(idx) as u64;
+        sum_d_ffn = sum_d_ffn.saturating_add(d_ffn_l);
+        let raw_fire = layer_fire_rates
+            .get(idx)
+            .copied()
+            .unwrap_or(fallback_avg_fire_rate);
+        let fire = if raw_fire.is_finite() {
+            raw_fire.clamp(0.0_f32, 1.0_f32) as f64
+        } else {
+            0.0_f64
+        };
+
+        // TimeMix params + dynamic/static decay
+        let mut tm_bytes = 5u64.saturating_mul(d).saturating_mul(4);
+        if config.use_dynamic_decay {
+            let r = config.decay_lora_rank as u64;
+            let lora_elems = 2u64
+                .saturating_mul(d)
+                .saturating_add(2u64.saturating_mul(d).saturating_mul(r));
+            tm_bytes = tm_bytes.saturating_add(lora_elems.saturating_mul(4));
+        } else {
+            tm_bytes = tm_bytes.saturating_add(2u64.saturating_mul(d).saturating_mul(4));
+        }
+        if !config.use_dense_baseline && config.use_bitlinear_all {
+            tm_bytes = tm_bytes.saturating_add(3u64.saturating_mul(int8_2bit_bytes(d, d)));
+        } else {
+            tm_bytes =
+                tm_bytes.saturating_add(3u64.saturating_mul(d).saturating_mul(d).saturating_mul(4));
+        }
+        if !config.use_dense_baseline && config.use_bitlinear_o_proj {
+            if config.no_spike_ternary {
+                tm_bytes = tm_bytes.saturating_add(int8_2bit_bytes(d, d));
+            } else {
+                tm_bytes = tm_bytes.saturating_add(spike_2bit_active_bytes(d, d, fire));
+            }
+        } else {
+            tm_bytes = tm_bytes.saturating_add(d.saturating_mul(d).saturating_mul(4));
+        }
+
+        // ChannelMix params + k/r/v
+        let mut cm_bytes = 4u64.saturating_mul(d).saturating_mul(4);
+        if !config.use_dense_baseline && config.use_bitlinear_all {
+            cm_bytes = cm_bytes
+                .saturating_add(int8_2bit_bytes(d, d_ffn_l))
+                .saturating_add(int8_2bit_bytes(d, d));
+        } else {
+            cm_bytes = cm_bytes
+                .saturating_add(d.saturating_mul(d_ffn_l).saturating_mul(4))
+                .saturating_add(d.saturating_mul(d).saturating_mul(4));
+        }
+        if !config.use_dense_baseline && config.use_bitlinear_v_proj {
+            if config.no_spike_ternary {
+                cm_bytes = cm_bytes.saturating_add(int8_2bit_bytes(d_ffn_l, d));
+            } else {
+                cm_bytes = cm_bytes.saturating_add(spike_2bit_active_bytes(d_ffn_l, d, fire));
+            }
+        } else {
+            cm_bytes = cm_bytes.saturating_add(d_ffn_l.saturating_mul(d).saturating_mul(4));
+        }
+
+        layers_read_bytes = layers_read_bytes
+            .saturating_add(tm_bytes)
+            .saturating_add(cm_bytes);
+    }
+
+    // 1x O(1) recurrent state READ (no write counted in read-only traffic)
+    let state_read_bytes = l
+        .saturating_mul(4u64.saturating_mul(d))
+        .saturating_add(sum_d_ffn)
+        .saturating_mul(4);
+    let ln_out_bytes = 2u64.saturating_mul(d).saturating_mul(4);
+    let lm_head_bytes = if lm_head_int8 {
+        let d_words4 = d.div_ceil(4);
+        d_words4
+            .saturating_mul(v)
+            .saturating_mul(4)
+            .saturating_add(v.saturating_mul(4))
+    } else {
+        v.saturating_mul(d).saturating_mul(4)
+    };
+
+    embed_read_bytes
+        .saturating_add(layers_read_bytes)
+        .saturating_add(state_read_bytes)
+        .saturating_add(ln_out_bytes)
+        .saturating_add(lm_head_bytes)
 }
 
 // ============================================================================
@@ -624,6 +909,13 @@ enum SimSpikeProj {
         gamma: f32,
         packed_col_major_2bit: Vec<u32>,
     },
+    Int8Bit2 {
+        d_in: usize,
+        d_out: usize,
+        in_words_per_out: usize,
+        gamma: f32,
+        packed_row_major_2bit: Vec<u32>,
+    },
     Dense(CpuLinear),
 }
 
@@ -645,6 +937,23 @@ impl SimSpikeProj {
                     out_words_per_in,
                     gamma: b.gamma(),
                     packed_col_major_2bit,
+                }
+            }
+            PackedSpikeProj::Int8Bit(b) => {
+                let (packed_row_major_2bit, in_words_per_out) =
+                    repack_row_major_2bit_from_bitplanes(
+                        b.pos_masks(),
+                        b.neg_masks(),
+                        b.d_in(),
+                        b.d_out(),
+                        b.words_per_col(),
+                    );
+                Self::Int8Bit2 {
+                    d_in: b.d_in(),
+                    d_out: b.d_out(),
+                    in_words_per_out,
+                    gamma: b.gamma(),
+                    packed_row_major_2bit,
                 }
             }
             PackedSpikeProj::Dense(lin) => Self::Dense(lin.clone()),
@@ -885,6 +1194,13 @@ enum HwSpikeProj {
         gamma: f32,
         packed_col_major: GpuFastHandle,
     },
+    Int8Bit2 {
+        d_in: usize,
+        d_out: usize,
+        in_words_per_out: usize,
+        gamma: f32,
+        packed_row_major: GpuFastHandle,
+    },
     Dense(GpuDenseLinear),
 }
 
@@ -905,6 +1221,22 @@ impl HwSpikeProj {
                     out_words_per_in,
                     gamma: b.gamma(),
                     packed_col_major: gpu_upload_u32(client, &repacked),
+                }
+            }
+            PackedSpikeProj::Int8Bit(b) => {
+                let (repacked, in_words_per_out) = repack_row_major_2bit_from_bitplanes(
+                    b.pos_masks(),
+                    b.neg_masks(),
+                    b.d_in(),
+                    b.d_out(),
+                    b.words_per_col(),
+                );
+                Self::Int8Bit2 {
+                    d_in: b.d_in(),
+                    d_out: b.d_out(),
+                    in_words_per_out,
+                    gamma: b.gamma(),
+                    packed_row_major: gpu_upload_u32(client, &repacked),
                 }
             }
             PackedSpikeProj::Dense(lin) => {
@@ -956,6 +1288,16 @@ struct HwDynamicDecay {
     decay_w2: GpuDenseLinear,
 }
 
+/// Fused `[r_proj, k_proj, v_proj]` packed 2-bit weight buffer enabling 1 single GPU launch
+/// (`int8_bitlinear_rkv_fused_kernel`) instead of 3 separate launches per TimeMix layer.
+struct HwFusedRkv {
+    in_words_per_out: usize,
+    gamma_r: f32,
+    gamma_k: f32,
+    gamma_v: f32,
+    packed_weights_rkv: GpuFastHandle,
+}
+
 struct HwTimeMix {
     /// `[ln1_gamma (d), ln1_beta (d), mix_r (d), mix_k (d), mix_v (d) (, mix_w (d))]`
     tm_params_1d: GpuFastHandle,
@@ -965,6 +1307,7 @@ struct HwTimeMix {
     decay_params: GpuFastHandle,
     decay_params_len: usize,
     dynamic_decay: Option<HwDynamicDecay>,
+    rkv_fused: Option<HwFusedRkv>,
     r_proj: HwContProj,
     k_proj: HwContProj,
     v_proj: HwContProj,
@@ -975,6 +1318,8 @@ struct HwChannelMix {
     /// `[ln2_gamma (d), ln2_beta (d), ch_mix_k (d), ch_mix_r (d)]`
     cm_params_1d: GpuFastHandle,
     ln2_eps: f32,
+    /// Precomputed per-input-channel L2 norms `[d_model]` of `k_proj` for WINA masking on GPU.
+    k_col_norms: GpuFastHandle,
     k_proj: HwContProj,
     r_proj: HwContProj,
     v_proj: HwSpikeProj,
@@ -1011,6 +1356,10 @@ struct HwScratch {
     xr: GpuFastHandle,
     xk: GpuFastHandle,
     xv: GpuFastHandle,
+    /// Packed `[xr (d), xk (d), xv (d)]` for fused 3-way `Int8BitLinear` RKV launch.
+    x_rkv: GpuFastHandle,
+    /// Packed `[r_raw (d), k_raw (d), v_buf (d)]` output of fused 3-way `Int8BitLinear` RKV launch.
+    y_rkv: GpuFastHandle,
     xw: GpuFastHandle,
     xw_len: usize,
     h_lora: GpuFastHandle,
@@ -1020,16 +1369,18 @@ struct HwScratch {
     k_raw: GpuFastHandle,
     v_buf: GpuFastHandle,
     spikes_f32: GpuFastHandle,
-    /// `[0] = layer_active_count`, `[1] = step_total_active_spikes`, `[2..2+max_dim] = active_idx`.
+    /// `[0] = layer_active_count`, `[1..1+n_layers] = per-layer active spikes`,
+    /// `[1+n_layers .. 1+n_layers+max_dim] = active_idx`.
     active_idx_and_counts: GpuFastHandle,
     idx_buf_len: usize,
+    idx_offset: usize,
     active_val: GpuFastHandle,
     val_buf_len: usize,
     o_out: GpuFastHandle,
     k_ffn: GpuFastHandle,
     r_ch: GpuFastHandle,
     kv_out: GpuFastHandle,
-    /// `[0..vocab_size] = FP32 logits`, `[vocab_size] = total_active_spikes as f32`!
+    /// `[0..vocab_size] = FP32 logits`, `[vocab_size..vocab_size+n_layers] = per-layer active spikes as f32`!
     logits_and_meta: GpuFastHandle,
     logits_and_meta_len: usize,
     global_xq_i32: GpuFastHandle,
@@ -1078,6 +1429,8 @@ pub struct FastGpuSpikingRwkv {
     per_layer_decays: Vec<(usize, Vec<f32>)>,
     state_layouts: Vec<LayerStateOffsets>,
     state_flat_len: usize,
+    cmix_k_prune: CmixKPruneConfig,
+    cmix_k_col_norms: Vec<Vec<f32>>,
     backend: FastGpuBackend,
 }
 
@@ -1209,6 +1562,8 @@ impl FastGpuSpikingRwkv {
             per_layer_decays,
             state_layouts,
             state_flat_len,
+            cmix_k_prune: packed.cmix_k_prune_config(),
+            cmix_k_col_norms: packed.cmix_k_col_norms.clone(),
             backend: FastGpuBackend::CpuSim(Box::new(sim)),
         }
     }
@@ -1263,7 +1618,8 @@ impl FastGpuSpikingRwkv {
         let blocks: Vec<HwRwkvBlock> = packed
             .blocks
             .iter()
-            .map(|b| {
+            .enumerate()
+            .map(|(layer_idx, b)| {
                 let tm = &b.time_mix;
                 let mut tm_1d = pack_ln_params(&b.ln1, d);
                 tm_1d.extend_from_slice(&tm.time_mix_r);
@@ -1294,6 +1650,48 @@ impl FastGpuSpikingRwkv {
                     }
                 };
 
+                let rkv_fused = match (&tm.r_proj, &tm.k_proj, &tm.v_proj) {
+                    (
+                        PackedContProj::Int8Bit(rb),
+                        PackedContProj::Int8Bit(kb),
+                        PackedContProj::Int8Bit(vb),
+                    ) if d.div_ceil(16) * 16 <= MAX_SHARED_FAST_DIM => {
+                        let (r_pack, in_w) = repack_row_major_2bit_from_bitplanes(
+                            rb.pos_masks(),
+                            rb.neg_masks(),
+                            rb.d_in(),
+                            rb.d_out(),
+                            rb.words_per_col(),
+                        );
+                        let (k_pack, _) = repack_row_major_2bit_from_bitplanes(
+                            kb.pos_masks(),
+                            kb.neg_masks(),
+                            kb.d_in(),
+                            kb.d_out(),
+                            kb.words_per_col(),
+                        );
+                        let (v_pack, _) = repack_row_major_2bit_from_bitplanes(
+                            vb.pos_masks(),
+                            vb.neg_masks(),
+                            vb.d_in(),
+                            vb.d_out(),
+                            vb.words_per_col(),
+                        );
+                        let mut concat = Vec::with_capacity(r_pack.len() * 3);
+                        concat.extend_from_slice(&r_pack);
+                        concat.extend_from_slice(&k_pack);
+                        concat.extend_from_slice(&v_pack);
+                        Some(HwFusedRkv {
+                            in_words_per_out: in_w,
+                            gamma_r: rb.gamma(),
+                            gamma_k: kb.gamma(),
+                            gamma_v: vb.gamma(),
+                            packed_weights_rkv: gpu_upload_u32(&client, &concat),
+                        })
+                    }
+                    _ => None,
+                };
+
                 let tm_params_len = tm_1d.len();
                 let decay_params_len = decay_vec.len();
                 let time_mix = HwTimeMix {
@@ -1303,6 +1701,7 @@ impl FastGpuSpikingRwkv {
                     decay_params: gpu_upload_f32(&client, &decay_vec),
                     decay_params_len,
                     dynamic_decay: dyn_decay,
+                    rkv_fused,
                     r_proj: HwContProj::upload(&client, &tm.r_proj, &dummy_ro_f32),
                     k_proj: HwContProj::upload(&client, &tm.k_proj, &dummy_ro_f32),
                     v_proj: HwContProj::upload(&client, &tm.v_proj, &dummy_ro_f32),
@@ -1312,12 +1711,14 @@ impl FastGpuSpikingRwkv {
                 let mut cm_1d = pack_ln_params(&b.ln2, d);
                 cm_1d.extend_from_slice(&b.channel_mix.time_mix_k);
                 cm_1d.extend_from_slice(&b.channel_mix.time_mix_r);
+                let k_col_norms = gpu_upload_f32(&client, &packed.cmix_k_col_norms[layer_idx]);
 
                 HwRwkvBlock {
                     time_mix,
                     channel_mix: HwChannelMix {
                         cm_params_1d: gpu_upload_f32(&client, &cm_1d),
                         ln2_eps: b.ln2.eps,
+                        k_col_norms,
                         k_proj: HwContProj::upload(&client, &b.channel_mix.k_proj, &dummy_ro_f32),
                         r_proj: HwContProj::upload(&client, &b.channel_mix.r_proj, &dummy_ro_f32),
                         v_proj: HwSpikeProj::upload(&client, &b.channel_mix.v_proj, &dummy_ro_f32),
@@ -1390,8 +1791,10 @@ impl FastGpuSpikingRwkv {
         } else {
             1
         };
-        let idx_buf_len = 2 + max_dim;
-        let logits_and_meta_len = vocab_size + 1;
+        let n_layers = packed.blocks.len().max(1);
+        let idx_offset = 1 + n_layers;
+        let idx_buf_len = idx_offset + max_dim;
+        let logits_and_meta_len = vocab_size + n_layers;
 
         let zero_idx = vec![0u32; idx_buf_len];
         let scratch = HwScratch {
@@ -1400,6 +1803,8 @@ impl FastGpuSpikingRwkv {
             xr: gpu_alloc_f32(&client, d),
             xk: gpu_alloc_f32(&client, d),
             xv: gpu_alloc_f32(&client, d),
+            x_rkv: gpu_alloc_f32(&client, 3 * d),
+            y_rkv: gpu_alloc_f32(&client, 3 * d),
             xw: gpu_alloc_f32(&client, xw_len),
             xw_len,
             h_lora: gpu_alloc_f32(&client, rank_len),
@@ -1411,6 +1816,7 @@ impl FastGpuSpikingRwkv {
             spikes_f32: gpu_alloc_f32(&client, max_dim),
             active_idx_and_counts: gpu_upload_u32(&client, &zero_idx),
             idx_buf_len,
+            idx_offset,
             active_val: gpu_alloc_i32(&client, max_dim),
             val_buf_len: max_dim,
             o_out: gpu_alloc_f32(&client, d),
@@ -1444,8 +1850,24 @@ impl FastGpuSpikingRwkv {
             per_layer_decays,
             state_layouts,
             state_flat_len,
+            cmix_k_prune: packed.cmix_k_prune_config(),
+            cmix_k_col_norms: packed.cmix_k_col_norms.clone(),
             backend: FastGpuBackend::Hardware(Box::new(hw)),
         }
+    }
+
+    /// Configures the runtime `ChannelMix.k_proj` input-sparsity mask verification hook.
+    pub fn set_cmix_k_prune_config(&mut self, cfg: CmixKPruneConfig) {
+        if let Err(msg) = cfg.validate() {
+            panic!("{msg}");
+        }
+        self.cmix_k_prune = cfg;
+    }
+
+    /// Returns the active `ChannelMix.k_proj` input-sparsity mask configuration.
+    #[inline]
+    pub fn cmix_k_prune_config(&self) -> CmixKPruneConfig {
+        self.cmix_k_prune
     }
 
     /// Returns `true` when executing on a real CubeCL hardware GPU (`"cuda"`, `"vulkan"`, or
@@ -1611,8 +2033,16 @@ impl FastGpuSpikingRwkv {
 
         let d = self.config.d_model;
         let vocab_size = self.config.vocab_size;
+        let n_layers = hw.blocks.len();
         let lif = &self.config.lif;
-        let dense_baseline = self.config.use_dense_baseline;
+        let use_tm_silu = self.config.use_dense_baseline || self.config.no_spike_ternary;
+        let cm_act_mode = if self.config.use_dense_baseline {
+            CMIX_ACT_RELU_SQ
+        } else if self.config.no_spike_ternary {
+            CMIX_ACT_SILU
+        } else {
+            CMIX_ACT_LIF
+        };
         let client = &hw.client;
 
         let mut sc = hw
@@ -1621,15 +2051,21 @@ impl FastGpuSpikingRwkv {
             .expect("FastGpuSpikingRwkv hardware scratch mutex poisoned");
         let sc = &mut *sc;
 
+        let mut dispatch_us = 0.0_f64;
         let mut spike_bitlinear_us = 0.0_f64;
         let mut int8_bitlinear_us = 0.0_f64;
+        let mut cmix_k_proj_us = 0.0_f64;
         let mut rwkv_decay_lif_us = 0.0_f64;
 
-        let sync_if_profiled = |client: &GpuFastClient, fence: &GpuFastHandle| {
-            if PROFILED {
-                gpu_stream_sync(client, fence.clone());
-            }
-        };
+        let sync_and_split =
+            |t_launch: Option<Instant>, dispatch_acc: &mut f64, exec_acc: &mut f64| {
+                if let Some(t) = t_launch {
+                    *dispatch_acc += t.elapsed().as_secs_f64() * 1e6;
+                    let t_exec = Instant::now();
+                    gpu_stream_sync(client, sc.dummy_ro_u32.clone());
+                    *exec_acc += t_exec.elapsed().as_secs_f64() * 1e6;
+                }
+            };
 
         let launch_cont = |proj: &HwContProj,
                            x_in: GpuFastHandle,
@@ -1680,64 +2116,11 @@ impl FastGpuSpikingRwkv {
             }
         };
 
-        let launch_spike = |proj: &HwSpikeProj,
-                            idx_counts: &GpuFastHandle,
-                            idx_len: usize,
-                            act_val: &GpuFastHandle,
-                            val_len: usize,
-                            spikes_f32: &GpuFastHandle,
-                            out_h: GpuFastHandle,
-                            dummy_u32: &GpuFastHandle| {
-            match proj {
-                HwSpikeProj::Bit2 {
-                    d_in,
-                    d_out,
-                    out_words_per_in,
-                    gamma,
-                    packed_col_major,
-                } => {
-                    launch_spike_bitlinear_event_driven_into(
-                        client,
-                        idx_counts.clone(),
-                        idx_len,
-                        act_val.clone(),
-                        val_len,
-                        packed_col_major.clone(),
-                        out_h,
-                        *d_in,
-                        *d_out,
-                        *out_words_per_in,
-                        0,
-                        2,
-                        *gamma,
-                    );
-                }
-                HwSpikeProj::Dense(lin) => {
-                    launch_lm_head_fp32_gemv_into(
-                        client,
-                        spikes_f32.clone(),
-                        lin.weights.clone(),
-                        lin.bias.clone(),
-                        lin.bias_len,
-                        lin.has_bias,
-                        dummy_u32.clone(),
-                        1,
-                        0,
-                        false,
-                        out_h,
-                        lin.d_out,
-                        lin.d_in,
-                        lin.d_out,
-                        true,
-                        false,
-                    );
-                }
-            }
-        };
+        let idx_offset = sc.idx_offset;
 
-        // 0. Embedding lookup + reset step total_spikes counter (`active_idx_and_counts[1] = 0`)
+        // 0. Embedding lookup + reset per-layer active spike counters (`active_idx_and_counts[1..1+n_layers] = 0`)
         let t0 = PROFILED.then(Instant::now);
-        launch_embed_lookup_and_reset_spikes(
+        launch_embed_lookup_and_reset_layer_spikes(
             client,
             hw.embed_weight.clone(),
             vocab_size,
@@ -1747,106 +2130,114 @@ impl FastGpuSpikingRwkv {
             token_id,
             d,
             1,
+            n_layers,
         );
-        if let Some(t) = t0 {
-            sync_if_profiled(client, &sc.dummy_ro_u32);
-            rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
-        }
+        sync_and_split(t0, &mut dispatch_us, &mut rwkv_decay_lif_us);
 
-        // 1. All residual blocks on GPU (ZERO intermediate host syncs!)
-        for (block, lay) in hw.blocks.iter().zip(self.state_layouts.iter()) {
+        // 1. All residual blocks on GPU (ZERO intermediate host syncs; fused RKV + LoRA + Gated Spike!)
+        for (layer_idx, (block, lay)) in hw.blocks.iter().zip(self.state_layouts.iter()).enumerate() {
+            let layer_spike_off = 1 + layer_idx;
             let tm = &block.time_mix;
-            let t_shift = PROFILED.then(Instant::now);
             let has_dyn = tm.dynamic_decay.is_some();
-            launch_ln_and_time_mix_shift_into(
-                client,
-                sc.x.clone(),
-                tm.tm_params_1d.clone(),
-                tm.tm_params_len,
-                state_handle.clone(),
-                self.state_flat_len,
-                sc.xr.clone(),
-                sc.xk.clone(),
-                sc.xv.clone(),
-                sc.xw.clone(),
-                sc.xw_len,
-                d,
-                lay.time_prev_x_off,
-                tm.ln1_eps,
-                has_dyn,
-            );
+            let use_fused_rkv = tm.rkv_fused.is_some();
+
+            let t_shift = PROFILED.then(Instant::now);
+            if use_fused_rkv {
+                launch_ln_and_time_mix_shift_rkv_into(
+                    client,
+                    sc.x.clone(),
+                    tm.tm_params_1d.clone(),
+                    tm.tm_params_len,
+                    state_handle.clone(),
+                    self.state_flat_len,
+                    sc.x_rkv.clone(),
+                    sc.xw.clone(),
+                    sc.xw_len,
+                    d,
+                    lay.time_prev_x_off,
+                    tm.ln1_eps,
+                    has_dyn,
+                );
+            } else {
+                launch_ln_and_time_mix_shift_into(
+                    client,
+                    sc.x.clone(),
+                    tm.tm_params_1d.clone(),
+                    tm.tm_params_len,
+                    state_handle.clone(),
+                    self.state_flat_len,
+                    sc.xr.clone(),
+                    sc.xk.clone(),
+                    sc.xv.clone(),
+                    sc.xw.clone(),
+                    sc.xw_len,
+                    d,
+                    lay.time_prev_x_off,
+                    tm.ln1_eps,
+                    has_dyn,
+                );
+            }
             if let Some(dd) = &tm.dynamic_decay {
-                launch_lm_head_fp32_gemv_into(
+                launch_dynamic_decay_lora_fused_into(
                     client,
                     sc.xw.clone(),
                     dd.decay_w1.weights.clone(),
                     dd.decay_w1.bias.clone(),
                     dd.decay_w1.bias_len,
                     dd.decay_w1.has_bias,
-                    sc.dummy_ro_u32.clone(),
-                    1,
-                    0,
-                    false,
-                    sc.h_lora.clone(),
-                    dd.decay_w1.d_out,
-                    dd.decay_w1.d_in,
-                    dd.decay_w1.d_out,
-                    true,
-                    true, // fused tanh!
-                );
-                launch_lm_head_fp32_gemv_into(
-                    client,
-                    sc.h_lora.clone(),
                     dd.decay_w2.weights.clone(),
                     dd.decay_w2.bias.clone(),
                     dd.decay_w2.bias_len,
                     dd.decay_w2.has_bias,
-                    sc.dummy_ro_u32.clone(),
-                    1,
-                    0,
-                    false,
+                    sc.h_lora.clone(),
                     sc.delta_w.clone(),
-                    dd.decay_w2.d_out,
-                    dd.decay_w2.d_in,
-                    dd.decay_w2.d_out,
-                    true,
-                    false,
+                    sc.dummy_ro_u32.clone(),
+                    d,
+                    dd.decay_w1.d_out,
                 );
             }
-            if let Some(t) = t_shift {
-                sync_if_profiled(client, &sc.dummy_ro_u32);
-                rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
-            }
+            sync_and_split(t_shift, &mut dispatch_us, &mut rwkv_decay_lif_us);
 
             let t_int8 = PROFILED.then(Instant::now);
-            launch_cont(
-                &tm.r_proj,
-                sc.xr.clone(),
-                sc.r_raw.clone(),
-                &sc.global_xq_i32,
-                &sc.global_xscale_f32,
-                &sc.dummy_ro_u32,
-            );
-            launch_cont(
-                &tm.k_proj,
-                sc.xk.clone(),
-                sc.k_raw.clone(),
-                &sc.global_xq_i32,
-                &sc.global_xscale_f32,
-                &sc.dummy_ro_u32,
-            );
-            launch_cont(
-                &tm.v_proj,
-                sc.xv.clone(),
-                sc.v_buf.clone(),
-                &sc.global_xq_i32,
-                &sc.global_xscale_f32,
-                &sc.dummy_ro_u32,
-            );
-            if let Some(t) = t_int8 {
-                sync_if_profiled(client, &sc.dummy_ro_u32);
-                int8_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
+            if let Some(rkv) = &tm.rkv_fused {
+                launch_int8_bitlinear_rkv_fused_into(
+                    client,
+                    sc.x_rkv.clone(),
+                    rkv.packed_weights_rkv.clone(),
+                    sc.y_rkv.clone(),
+                    d,
+                    rkv.in_words_per_out,
+                    rkv.gamma_r,
+                    rkv.gamma_k,
+                    rkv.gamma_v,
+                );
+            } else {
+                launch_cont(
+                    &tm.r_proj,
+                    sc.xr.clone(),
+                    sc.r_raw.clone(),
+                    &sc.global_xq_i32,
+                    &sc.global_xscale_f32,
+                    &sc.dummy_ro_u32,
+                );
+                launch_cont(
+                    &tm.k_proj,
+                    sc.xk.clone(),
+                    sc.k_raw.clone(),
+                    &sc.global_xq_i32,
+                    &sc.global_xscale_f32,
+                    &sc.dummy_ro_u32,
+                );
+                launch_cont(
+                    &tm.v_proj,
+                    sc.xv.clone(),
+                    sc.v_buf.clone(),
+                    &sc.global_xq_i32,
+                    &sc.global_xscale_f32,
+                    &sc.dummy_ro_u32,
+                );
             }
+            sync_and_split(t_int8, &mut dispatch_us, &mut int8_bitlinear_us);
 
             let t_lif = PROFILED.then(Instant::now);
             let (dw_h, dw_len) = if has_dyn {
@@ -1854,64 +2245,160 @@ impl FastGpuSpikingRwkv {
             } else {
                 (sc.dummy_ro_f32.clone(), 1)
             };
-            launch_rwkv_lif_step_fused_into(
-                client,
-                sc.k_raw.clone(),
-                sc.v_buf.clone(),
-                tm.decay_params.clone(),
-                tm.decay_params_len,
-                dw_h,
-                dw_len,
-                state_handle.clone(),
-                self.state_flat_len,
-                sc.spikes_f32.clone(),
-                sc.active_idx_and_counts.clone(),
-                sc.idx_buf_len,
-                sc.active_val.clone(),
-                sc.val_buf_len,
-                d,
-                lay.time_state_off,
-                lay.time_lif_v_off,
-                0,
-                1,
-                2,
-                lif,
-                has_dyn,
-                dense_baseline,
-                true,
-            );
-            if let Some(t) = t_lif {
-                sync_if_profiled(client, &sc.dummy_ro_u32);
-                rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
+            if use_fused_rkv {
+                launch_rwkv_lif_step_fused_packed_into(
+                    client,
+                    sc.y_rkv.clone(),
+                    tm.decay_params.clone(),
+                    tm.decay_params_len,
+                    dw_h,
+                    dw_len,
+                    state_handle.clone(),
+                    self.state_flat_len,
+                    sc.spikes_f32.clone(),
+                    sc.active_idx_and_counts.clone(),
+                    sc.idx_buf_len,
+                    sc.active_val.clone(),
+                    sc.val_buf_len,
+                    d,
+                    lay.time_state_off,
+                    lay.time_lif_v_off,
+                    0,
+                    layer_spike_off,
+                    idx_offset,
+                    lif,
+                    has_dyn,
+                    use_tm_silu,
+                    true,
+                );
+            } else {
+                launch_rwkv_lif_step_fused_into(
+                    client,
+                    sc.k_raw.clone(),
+                    sc.v_buf.clone(),
+                    tm.decay_params.clone(),
+                    tm.decay_params_len,
+                    dw_h,
+                    dw_len,
+                    state_handle.clone(),
+                    self.state_flat_len,
+                    sc.spikes_f32.clone(),
+                    sc.active_idx_and_counts.clone(),
+                    sc.idx_buf_len,
+                    sc.active_val.clone(),
+                    sc.val_buf_len,
+                    d,
+                    lay.time_state_off,
+                    lay.time_lif_v_off,
+                    0,
+                    layer_spike_off,
+                    idx_offset,
+                    lif,
+                    has_dyn,
+                    use_tm_silu,
+                    true,
+                );
             }
+            sync_and_split(t_lif, &mut dispatch_us, &mut rwkv_decay_lif_us);
 
-            let t_spk = PROFILED.then(Instant::now);
-            launch_spike(
-                &tm.o_proj,
-                &sc.active_idx_and_counts,
-                sc.idx_buf_len,
-                &sc.active_val,
-                sc.val_buf_len,
-                &sc.spikes_f32,
-                sc.o_out.clone(),
-                &sc.dummy_ro_u32,
-            );
-            if let Some(t) = t_spk {
-                sync_if_profiled(client, &sc.dummy_ro_u32);
-                spike_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
-            }
+            let (r_gate_handle, r_gate_len) = if use_fused_rkv {
+                (sc.y_rkv.clone(), 3 * d)
+            } else {
+                (sc.r_raw.clone(), d)
+            };
+            match &tm.o_proj {
+                HwSpikeProj::Bit2 {
+                    d_in,
+                    d_out,
+                    out_words_per_in,
+                    gamma,
+                    packed_col_major,
+                } => {
+                    // Fused SpikeBitLinear + Sigmoid Gate + Residual Add (saves 1 launch/layer!)
+                    let t_spk = PROFILED.then(Instant::now);
+                    launch_spike_bitlinear_gated_residual_into(
+                        client,
+                        sc.active_idx_and_counts.clone(),
+                        sc.idx_buf_len,
+                        sc.active_val.clone(),
+                        sc.val_buf_len,
+                        packed_col_major.clone(),
+                        r_gate_handle,
+                        r_gate_len,
+                        sc.x.clone(),
+                        *d_in,
+                        *d_out,
+                        *out_words_per_in,
+                        0,
+                        idx_offset,
+                        0,
+                        *gamma,
+                    );
+                    sync_and_split(t_spk, &mut dispatch_us, &mut spike_bitlinear_us);
+                }
+                HwSpikeProj::Int8Bit2 {
+                    d_in,
+                    d_out,
+                    in_words_per_out,
+                    gamma,
+                    packed_row_major,
+                } => {
+                    let t_o = PROFILED.then(Instant::now);
+                    launch_int8_bitlinear_gemv_into(
+                        client,
+                        sc.spikes_f32.clone(),
+                        packed_row_major.clone(),
+                        sc.o_out.clone(),
+                        Some((sc.global_xq_i32.clone(), sc.global_xscale_f32.clone())),
+                        *d_in,
+                        *d_out,
+                        *in_words_per_out,
+                        *gamma,
+                    );
+                    sync_and_split(t_o, &mut dispatch_us, &mut int8_bitlinear_us);
 
-            let t_gate = PROFILED.then(Instant::now);
-            launch_sigmoid_gate_residual_add_into(
-                client,
-                sc.r_raw.clone(),
-                sc.o_out.clone(),
-                sc.x.clone(),
-                d,
-            );
-            if let Some(t) = t_gate {
-                sync_if_profiled(client, &sc.dummy_ro_u32);
-                rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
+                    let t_gate = PROFILED.then(Instant::now);
+                    launch_sigmoid_gate_residual_add_into(
+                        client,
+                        r_gate_handle,
+                        sc.o_out.clone(),
+                        sc.x.clone(),
+                        d,
+                    );
+                    sync_and_split(t_gate, &mut dispatch_us, &mut rwkv_decay_lif_us);
+                }
+                HwSpikeProj::Dense(lin) => {
+                    let t_spk = PROFILED.then(Instant::now);
+                    launch_lm_head_fp32_gemv_into(
+                        client,
+                        sc.spikes_f32.clone(),
+                        lin.weights.clone(),
+                        lin.bias.clone(),
+                        lin.bias_len,
+                        lin.has_bias,
+                        sc.dummy_ro_u32.clone(),
+                        1,
+                        0,
+                        false,
+                        sc.o_out.clone(),
+                        lin.d_out,
+                        lin.d_in,
+                        lin.d_out,
+                        true,
+                        false,
+                    );
+                    sync_and_split(t_spk, &mut dispatch_us, &mut spike_bitlinear_us);
+
+                    let t_gate = PROFILED.then(Instant::now);
+                    launch_sigmoid_gate_residual_add_into(
+                        client,
+                        r_gate_handle,
+                        sc.o_out.clone(),
+                        sc.x.clone(),
+                        d,
+                    );
+                    sync_and_split(t_gate, &mut dispatch_us, &mut rwkv_decay_lif_us);
+                }
             }
 
             // ChannelMix (100% on GPU!)
@@ -1928,12 +2415,43 @@ impl FastGpuSpikingRwkv {
                 lay.chan_prev_x_off,
                 block.channel_mix.ln2_eps,
             );
-            if let Some(t) = t_cm_shift {
-                sync_if_profiled(client, &sc.dummy_ro_u32);
-                rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
+            if self.cmix_k_prune.is_enabled() {
+                match self.cmix_k_prune.mode {
+                    CmixKPruneMode::None => {}
+                    CmixKPruneMode::Int8Zero => {
+                        launch_cmix_k_prune_int8_zero_into(client, sc.xk.clone(), d);
+                    }
+                    CmixKPruneMode::Teal => {
+                        let n_zero =
+                            ((self.cmix_k_prune.sparsity as f64) * (d as f64)).floor() as usize;
+                        launch_cmix_k_prune_topk_into(
+                            client,
+                            sc.xk.clone(),
+                            sc.dummy_ro_f32.clone(),
+                            1,
+                            d,
+                            n_zero,
+                            false,
+                        );
+                    }
+                    CmixKPruneMode::Wina => {
+                        let n_zero =
+                            ((self.cmix_k_prune.sparsity as f64) * (d as f64)).floor() as usize;
+                        launch_cmix_k_prune_topk_into(
+                            client,
+                            sc.xk.clone(),
+                            block.channel_mix.k_col_norms.clone(),
+                            d,
+                            d,
+                            n_zero,
+                            true,
+                        );
+                    }
+                }
             }
+            sync_and_split(t_cm_shift, &mut dispatch_us, &mut rwkv_decay_lif_us);
 
-            let t_cm_int8 = PROFILED.then(Instant::now);
+            let t_cm_k = PROFILED.then(Instant::now);
             launch_cont(
                 &block.channel_mix.k_proj,
                 sc.xk.clone(),
@@ -1942,6 +2460,16 @@ impl FastGpuSpikingRwkv {
                 &sc.global_xscale_f32,
                 &sc.dummy_ro_u32,
             );
+            if let Some(t) = t_cm_k {
+                dispatch_us += t.elapsed().as_secs_f64() * 1e6;
+                let t_exec = Instant::now();
+                gpu_stream_sync(client, sc.dummy_ro_u32.clone());
+                let k_exec = t_exec.elapsed().as_secs_f64() * 1e6;
+                cmix_k_proj_us += k_exec;
+                int8_bitlinear_us += k_exec;
+            }
+
+            let t_cm_r = PROFILED.then(Instant::now);
             launch_cont(
                 &block.channel_mix.r_proj,
                 sc.xr.clone(),
@@ -1950,14 +2478,11 @@ impl FastGpuSpikingRwkv {
                 &sc.global_xscale_f32,
                 &sc.dummy_ro_u32,
             );
-            if let Some(t) = t_cm_int8 {
-                sync_if_profiled(client, &sc.dummy_ro_u32);
-                int8_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
-            }
+            sync_and_split(t_cm_r, &mut dispatch_us, &mut int8_bitlinear_us);
 
             let t_cm_lif = PROFILED.then(Instant::now);
             let d_ffn = lay.chan_d_ffn;
-            launch_channel_mix_lif_step_fused_into(
+            launch_channel_mix_lif_step_fused_act_into(
                 client,
                 sc.k_ffn.clone(),
                 state_handle.clone(),
@@ -1970,48 +2495,111 @@ impl FastGpuSpikingRwkv {
                 d_ffn,
                 lay.chan_lif_v_off,
                 0,
-                1,
-                2,
+                layer_spike_off,
+                idx_offset,
                 lif,
-                dense_baseline,
+                cm_act_mode,
                 true,
             );
-            if let Some(t) = t_cm_lif {
-                sync_if_profiled(client, &sc.dummy_ro_u32);
-                rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
-            }
+            sync_and_split(t_cm_lif, &mut dispatch_us, &mut rwkv_decay_lif_us);
 
-            let t_cm_spk = PROFILED.then(Instant::now);
-            launch_spike(
-                &block.channel_mix.v_proj,
-                &sc.active_idx_and_counts,
-                sc.idx_buf_len,
-                &sc.active_val,
-                sc.val_buf_len,
-                &sc.spikes_f32,
-                sc.kv_out.clone(),
-                &sc.dummy_ro_u32,
-            );
-            if let Some(t) = t_cm_spk {
-                sync_if_profiled(client, &sc.dummy_ro_u32);
-                spike_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
-            }
+            match &block.channel_mix.v_proj {
+                HwSpikeProj::Bit2 {
+                    d_in,
+                    d_out,
+                    out_words_per_in,
+                    gamma,
+                    packed_col_major,
+                } => {
+                    // Fused SpikeBitLinear + Sigmoid Gate + Residual Add (saves 1 launch/layer!)
+                    let t_cm_spk = PROFILED.then(Instant::now);
+                    launch_spike_bitlinear_gated_residual_into(
+                        client,
+                        sc.active_idx_and_counts.clone(),
+                        sc.idx_buf_len,
+                        sc.active_val.clone(),
+                        sc.val_buf_len,
+                        packed_col_major.clone(),
+                        sc.r_ch.clone(),
+                        d,
+                        sc.x.clone(),
+                        *d_in,
+                        *d_out,
+                        *out_words_per_in,
+                        0,
+                        idx_offset,
+                        0,
+                        *gamma,
+                    );
+                    sync_and_split(t_cm_spk, &mut dispatch_us, &mut spike_bitlinear_us);
+                }
+                HwSpikeProj::Int8Bit2 {
+                    d_in,
+                    d_out,
+                    in_words_per_out,
+                    gamma,
+                    packed_row_major,
+                } => {
+                    let t_cm_v = PROFILED.then(Instant::now);
+                    launch_int8_bitlinear_gemv_into(
+                        client,
+                        sc.spikes_f32.clone(),
+                        packed_row_major.clone(),
+                        sc.kv_out.clone(),
+                        Some((sc.global_xq_i32.clone(), sc.global_xscale_f32.clone())),
+                        *d_in,
+                        *d_out,
+                        *in_words_per_out,
+                        *gamma,
+                    );
+                    sync_and_split(t_cm_v, &mut dispatch_us, &mut int8_bitlinear_us);
 
-            let t_cm_gate = PROFILED.then(Instant::now);
-            launch_sigmoid_gate_residual_add_into(
-                client,
-                sc.r_ch.clone(),
-                sc.kv_out.clone(),
-                sc.x.clone(),
-                d,
-            );
-            if let Some(t) = t_cm_gate {
-                sync_if_profiled(client, &sc.dummy_ro_u32);
-                rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
+                    let t_cm_gate = PROFILED.then(Instant::now);
+                    launch_sigmoid_gate_residual_add_into(
+                        client,
+                        sc.r_ch.clone(),
+                        sc.kv_out.clone(),
+                        sc.x.clone(),
+                        d,
+                    );
+                    sync_and_split(t_cm_gate, &mut dispatch_us, &mut rwkv_decay_lif_us);
+                }
+                HwSpikeProj::Dense(lin) => {
+                    let t_cm_spk = PROFILED.then(Instant::now);
+                    launch_lm_head_fp32_gemv_into(
+                        client,
+                        sc.spikes_f32.clone(),
+                        lin.weights.clone(),
+                        lin.bias.clone(),
+                        lin.bias_len,
+                        lin.has_bias,
+                        sc.dummy_ro_u32.clone(),
+                        1,
+                        0,
+                        false,
+                        sc.kv_out.clone(),
+                        lin.d_out,
+                        lin.d_in,
+                        lin.d_out,
+                        true,
+                        false,
+                    );
+                    sync_and_split(t_cm_spk, &mut dispatch_us, &mut spike_bitlinear_us);
+
+                    let t_cm_gate = PROFILED.then(Instant::now);
+                    launch_sigmoid_gate_residual_add_into(
+                        client,
+                        sc.r_ch.clone(),
+                        sc.kv_out.clone(),
+                        sc.x.clone(),
+                        d,
+                    );
+                    sync_and_split(t_cm_gate, &mut dispatch_us, &mut rwkv_decay_lif_us);
+                }
             }
         }
 
-        // 2. Final LayerNorm + LM Head (writing total_spikes into `logits_and_meta[vocab_size]`)
+        // 2. Final LayerNorm + LM Head + append per-layer spike counters into `logits_and_meta[vocab_size..]`
         let t_lm = PROFILED.then(Instant::now);
         launch_layer_norm_1d_into(
             client,
@@ -2039,7 +2627,7 @@ impl FastGpuSpikingRwkv {
                     sc.active_idx_and_counts.clone(),
                     sc.idx_buf_len,
                     1,
-                    true,
+                    false,
                     sc.logits_and_meta.clone(),
                     sc.logits_and_meta_len,
                     d,
@@ -2067,7 +2655,7 @@ impl FastGpuSpikingRwkv {
                     sc.active_idx_and_counts.clone(),
                     sc.idx_buf_len,
                     1,
-                    true,
+                    false,
                     sc.logits_and_meta.clone(),
                     sc.logits_and_meta_len,
                     Some((sc.global_xq_i32.clone(), sc.global_xscale_f32.clone())),
@@ -2077,19 +2665,44 @@ impl FastGpuSpikingRwkv {
                 );
             }
         }
-        let lm_head_us = if let Some(t) = t_lm {
-            sync_if_profiled(client, &sc.dummy_ro_u32);
-            t.elapsed().as_secs_f64() * 1e6
-        } else {
-            0.0
-        };
+        launch_append_layer_spike_meta(
+            client,
+            sc.active_idx_and_counts.clone(),
+            sc.idx_buf_len,
+            sc.logits_and_meta.clone(),
+            sc.logits_and_meta_len,
+            1,
+            vocab_size,
+            n_layers,
+        );
+        let mut lm_head_us = 0.0_f64;
+        sync_and_split(t_lm, &mut dispatch_us, &mut lm_head_us);
 
-        // 3. ONE single host readback of `[vocab_size + 1]` floats (logits + active_spikes)
+        // 3. ONE single host readback of `[vocab_size + n_layers]` floats (logits + per-layer active spikes)
         let t_sync = PROFILED.then(Instant::now);
-        let mut logits = gpu_read_f32(client, sc.logits_and_meta.clone(), sc.logits_and_meta_len);
-        let host_sync_us = t_sync.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e6);
+        let mut raw = gpu_read_f32(client, sc.logits_and_meta.clone(), sc.logits_and_meta_len);
+        let d2h_sync_us = t_sync.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e6);
 
-        let active_spikes = logits.pop().unwrap_or(0.0_f32).round().max(0.0_f32) as usize;
+        let layer_meta = raw.split_off(vocab_size);
+        let mut active_spikes = 0usize;
+        let mut layer_fire_rates = Vec::with_capacity(n_layers);
+        for (idx, lay) in self.state_layouts.iter().enumerate() {
+            let l_active = layer_meta
+                .get(idx)
+                .copied()
+                .unwrap_or(0.0_f32)
+                .round()
+                .max(0.0_f32) as usize;
+            active_spikes += l_active;
+            let l_neurons = d + lay.chan_d_ffn;
+            let fr = if l_neurons > 0 {
+                (l_active as f32) / (l_neurons as f32)
+            } else {
+                0.0_f32
+            };
+            layer_fire_rates.push(fr);
+        }
+
         let total_neurons = self.total_spiking_neurons();
         let avg_fire_rate = if total_neurons > 0 {
             (active_spikes as f32) / (total_neurons as f32)
@@ -2099,17 +2712,28 @@ impl FastGpuSpikingRwkv {
 
         if let Some(acc) = profile {
             let step_bytes = self.theoretical_vram_bytes_per_token(avg_fire_rate);
-            acc.record_step(
+            let step_read_bytes = estimate_gpu_fast_vram_read_bytes_per_token(
+                &self.config,
+                &layer_fire_rates,
+                avg_fire_rate,
+                self.lm_head_int8,
+            );
+            acc.record_step_detailed(
+                dispatch_us,
                 spike_bitlinear_us,
                 int8_bitlinear_us,
+                cmix_k_proj_us,
                 rwkv_decay_lif_us,
                 lm_head_us,
-                host_sync_us,
+                self.lm_head_int8,
+                d2h_sync_us,
                 step_bytes,
+                step_read_bytes,
+                &layer_fire_rates,
             );
         }
 
-        (logits, avg_fire_rate)
+        (raw, avg_fire_rate)
     }
 
     fn forward_cpu_sim_inner<const PROFILED: bool>(
@@ -2132,7 +2756,14 @@ impl FastGpuSpikingRwkv {
         let d = self.config.d_model;
         let vocab_size = self.config.vocab_size;
         let lif = &self.config.lif;
-        let dense_baseline = self.config.use_dense_baseline;
+        let use_tm_silu = self.config.use_dense_baseline || self.config.no_spike_ternary;
+        let cm_act_mode = if self.config.use_dense_baseline {
+            CMIX_ACT_RELU_SQ
+        } else if self.config.no_spike_ternary {
+            CMIX_ACT_SILU
+        } else {
+            CMIX_ACT_LIF
+        };
 
         let mut sc = sim
             .scratch
@@ -2142,6 +2773,7 @@ impl FastGpuSpikingRwkv {
 
         let mut spike_bitlinear_us = 0.0_f64;
         let mut int8_bitlinear_us = 0.0_f64;
+        let mut cmix_k_proj_us = 0.0_f64;
         let mut rwkv_decay_lif_us = 0.0_f64;
 
         let t0 = PROFILED.then(Instant::now);
@@ -2151,8 +2783,9 @@ impl FastGpuSpikingRwkv {
         }
 
         let mut active_spikes = 0usize;
+        let mut layer_fire_rates = Vec::with_capacity(sim.blocks.len());
 
-        for (block, lay) in sim.blocks.iter().zip(self.state_layouts.iter()) {
+        for (layer_idx, (block, lay)) in sim.blocks.iter().zip(self.state_layouts.iter()).enumerate() {
             let t_ln1 = PROFILED.then(Instant::now);
             block.ln1.forward_into(&sc.x, &mut sc.h);
             if let Some(t) = t_ln1 {
@@ -2221,7 +2854,7 @@ impl FastGpuSpikingRwkv {
                         &mut sc.active_idx[..d],
                         &mut sc.active_val[..d],
                         lif,
-                        dense_baseline,
+                        use_tm_silu,
                     )
                 } else {
                     rwkv_lif_step_fused_cpu(
@@ -2236,7 +2869,7 @@ impl FastGpuSpikingRwkv {
                         &mut sc.active_idx[..d],
                         &mut sc.active_val[..d],
                         lif,
-                        dense_baseline,
+                        use_tm_silu,
                     )
                 }
             };
@@ -2246,6 +2879,7 @@ impl FastGpuSpikingRwkv {
             }
 
             let t_spk = PROFILED.then(Instant::now);
+            let o_is_int8 = matches!(tm.o_proj, SimSpikeProj::Int8Bit2 { .. });
             match &tm.o_proj {
                 SimSpikeProj::Bit2 {
                     d_in,
@@ -2267,6 +2901,24 @@ impl FastGpuSpikingRwkv {
                         &mut sc.acc_i32,
                     );
                 }
+                SimSpikeProj::Int8Bit2 {
+                    d_in,
+                    d_out,
+                    in_words_per_out,
+                    gamma,
+                    packed_row_major_2bit,
+                } => {
+                    int8_bitlinear_2bit_gemv_into_cpu(
+                        &sc.spikes_f32[..d],
+                        packed_row_major_2bit,
+                        *d_in,
+                        *d_out,
+                        *in_words_per_out,
+                        *gamma,
+                        &mut sc.o_out,
+                        &mut sc.x_q_i32,
+                    );
+                }
                 SimSpikeProj::Dense(lin) => {
                     lm_head_fp32_gemv_into_cpu(
                         &sc.spikes_f32[..d],
@@ -2281,7 +2933,12 @@ impl FastGpuSpikingRwkv {
                 }
             }
             if let Some(t) = t_spk {
-                spike_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
+                let us = t.elapsed().as_secs_f64() * 1e6;
+                if o_is_int8 {
+                    int8_bitlinear_us += us;
+                } else {
+                    spike_bitlinear_us += us;
+                }
             }
 
             let t_gate = PROFILED.then(Instant::now);
@@ -2301,43 +2958,64 @@ impl FastGpuSpikingRwkv {
                 mix_vec_into(&sc.h, c_prev_x, &block.channel_mix.time_mix_r, &mut sc.xr);
                 c_prev_x.copy_from_slice(&sc.h);
             }
+            if self.cmix_k_prune.is_enabled() {
+                let _ = apply_cmix_k_prune_mask(
+                    &mut sc.xk,
+                    self.cmix_k_prune,
+                    Some(&self.cmix_k_col_norms[layer_idx]),
+                );
+            }
             if let Some(t) = t_cm_shift {
                 rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
             }
 
             let d_ffn = lay.chan_d_ffn;
-            let t_cm_int8 = PROFILED.then(Instant::now);
+            let t_cm_k = PROFILED.then(Instant::now);
             block
                 .channel_mix
                 .k_proj
                 .forward_into(&sc.xk, &mut sc.k_ffn[..d_ffn], &mut sc.x_q_i32);
+            if let Some(t) = t_cm_k {
+                let us = t.elapsed().as_secs_f64() * 1e6;
+                cmix_k_proj_us += us;
+                int8_bitlinear_us += us;
+            }
+
+            let t_cm_r = PROFILED.then(Instant::now);
             block
                 .channel_mix
                 .r_proj
                 .forward_into(&sc.xr, &mut sc.r_ch, &mut sc.x_q_i32);
-            if let Some(t) = t_cm_int8 {
+            if let Some(t) = t_cm_r {
                 int8_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
             }
 
             let t_cm_lif = PROFILED.then(Instant::now);
             let cm_k_active = {
                 let c_lif_v = &mut flat[lay.chan_lif_v_off..lay.chan_lif_v_off + d_ffn];
-                channel_mix_lif_step_fused_cpu(
+                channel_mix_lif_step_fused_cpu_with_act(
                     &sc.k_ffn[..d_ffn],
                     c_lif_v,
                     &mut sc.spikes_f32[..d_ffn],
                     &mut sc.active_idx[..d_ffn],
                     &mut sc.active_val[..d_ffn],
                     lif,
-                    dense_baseline,
+                    cm_act_mode,
                 )
             };
             active_spikes += cm_k_active;
+            let layer_neurons = d + d_ffn;
+            layer_fire_rates.push(if layer_neurons > 0 {
+                ((k_active + cm_k_active) as f32) / (layer_neurons as f32)
+            } else {
+                0.0_f32
+            });
             if let Some(t) = t_cm_lif {
                 rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
             }
 
             let t_cm_spk = PROFILED.then(Instant::now);
+            let v_is_int8 = matches!(block.channel_mix.v_proj, SimSpikeProj::Int8Bit2 { .. });
             match &block.channel_mix.v_proj {
                 SimSpikeProj::Bit2 {
                     d_in,
@@ -2359,6 +3037,24 @@ impl FastGpuSpikingRwkv {
                         &mut sc.acc_i32,
                     );
                 }
+                SimSpikeProj::Int8Bit2 {
+                    d_in,
+                    d_out,
+                    in_words_per_out,
+                    gamma,
+                    packed_row_major_2bit,
+                } => {
+                    int8_bitlinear_2bit_gemv_into_cpu(
+                        &sc.spikes_f32[..d_ffn],
+                        packed_row_major_2bit,
+                        *d_in,
+                        *d_out,
+                        *in_words_per_out,
+                        *gamma,
+                        &mut sc.kv_out,
+                        &mut sc.x_q_i32,
+                    );
+                }
                 SimSpikeProj::Dense(lin) => {
                     lm_head_fp32_gemv_into_cpu(
                         &sc.spikes_f32[..d_ffn],
@@ -2373,7 +3069,12 @@ impl FastGpuSpikingRwkv {
                 }
             }
             if let Some(t) = t_cm_spk {
-                spike_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
+                let us = t.elapsed().as_secs_f64() * 1e6;
+                if v_is_int8 {
+                    int8_bitlinear_us += us;
+                } else {
+                    spike_bitlinear_us += us;
+                }
             }
 
             let t_cm_gate = PROFILED.then(Instant::now);
@@ -2435,13 +3136,24 @@ impl FastGpuSpikingRwkv {
 
         if let Some(acc) = profile {
             let step_bytes = self.theoretical_vram_bytes_per_token(avg_fire_rate);
-            acc.record_step(
+            let step_read_bytes = estimate_gpu_fast_vram_read_bytes_per_token(
+                &self.config,
+                &layer_fire_rates,
+                avg_fire_rate,
+                self.lm_head_int8,
+            );
+            acc.record_step_detailed(
+                0.0,
                 spike_bitlinear_us,
                 int8_bitlinear_us,
+                cmix_k_proj_us,
                 rwkv_decay_lif_us,
                 lm_head_us,
+                self.lm_head_int8,
                 0.0,
                 step_bytes,
+                step_read_bytes,
+                &layer_fire_rates,
             );
         }
 
@@ -2842,5 +3554,81 @@ mod tests {
         assert!((450.0..=620.0).contains(&mb3b_int8));
         assert!(b3b_int8_8pct < b3b_fp32_8pct);
         assert!(b3b_int8_8pct < b3b_int8_100pct);
+    }
+
+    #[test]
+    fn gpu_step_profile_records_6_buckets_cmix_k_subrow_layer_fire_rates_and_vram_read() {
+        for lm_int8 in [false, true] {
+            let cfg = SpikingRwkvConfig::new(128, 64, 3)
+                .with_ffn_mult(4)
+                .with_lif(LifConfig::default().with_max_spike_level(2))
+                .with_bitlinear_all(true)
+                .with_dynamic_decay(true)
+                .with_decay_lora_rank(16)
+                .with_tie_embeddings(true);
+            let model = deterministic_model(&cfg, if lm_int8 { 0x6001 } else { 0x6002 });
+            let packed = model.into_packed_inference();
+            let engine = FastGpuSpikingRwkv::from_packed_cpu_sim(&packed, lm_int8);
+
+            let mut state = engine.init_state();
+            let mut acc = GpuProfileAccumulator::new(0);
+            for step in 0..8 {
+                let tok = (step * 11 + 3) % cfg.vocab_size;
+                let _ = engine.forward_step_profiled(tok, &mut state, Some(&mut acc));
+            }
+
+            let mean = acc.mean_profile();
+            assert_eq!(acc.steps(), 8);
+            assert_eq!(mean.lm_head_is_int8, lm_int8);
+            assert_eq!(mean.d2h_sync_us, mean.host_sync_us);
+            assert!(mean.dispatch_us >= 0.0 && mean.dispatch_us.is_finite());
+            assert!(mean.cmix_k_proj_us >= 0.0 && mean.cmix_k_proj_us <= mean.int8_bitlinear_us + 1e-6);
+            assert_eq!(mean.layer_fire_rates.len(), cfg.n_layers);
+            assert!(mean
+                .layer_fire_rates
+                .iter()
+                .all(|&r| r.is_finite() && (0.0..=1.0).contains(&r)));
+            assert!(mean.effective_vram_read_mb_per_tok > 0.0);
+            assert!(mean.effective_vram_read_mb_per_tok <= mean.effective_vram_mb_per_tok);
+
+            let table = acc.format_table(engine.backend_label(), engine.mode_label());
+            assert!(table.contains("dispatch_us"));
+            assert!(table.contains("cmix_k_proj_us"));
+            assert!(table.contains("d2h_sync_us"));
+            assert!(table.contains("Layer Fire Rates"));
+            if lm_int8 {
+                assert!(table.contains("INT8 lm_head"));
+            } else {
+                assert!(table.contains("FP32 lm_head"));
+            }
+
+            // Serde roundtrip & backward compat with legacy JSON missing new fields
+            let json = serde_json::to_string(&mean).expect("serialize GpuStepProfile");
+            let back: GpuStepProfile = serde_json::from_str(&json).expect("deserialize GpuStepProfile");
+            assert!((back.dispatch_us - mean.dispatch_us).abs() < 1e-12);
+            assert!((back.spike_bitlinear_us - mean.spike_bitlinear_us).abs() < 1e-12);
+            assert!((back.int8_bitlinear_us - mean.int8_bitlinear_us).abs() < 1e-12);
+            assert!((back.cmix_k_proj_us - mean.cmix_k_proj_us).abs() < 1e-12);
+            assert!((back.rwkv_decay_lif_us - mean.rwkv_decay_lif_us).abs() < 1e-12);
+            assert!((back.lm_head_us - mean.lm_head_us).abs() < 1e-12);
+            assert_eq!(back.lm_head_is_int8, mean.lm_head_is_int8);
+            assert!((back.host_sync_us - mean.host_sync_us).abs() < 1e-12);
+            assert!((back.d2h_sync_us - mean.d2h_sync_us).abs() < 1e-12);
+            assert_eq!(back.layer_fire_rates, mean.layer_fire_rates);
+            assert!((back.effective_vram_mb_per_tok - mean.effective_vram_mb_per_tok).abs() < 1e-12);
+            assert!(
+                (back.effective_vram_read_mb_per_tok - mean.effective_vram_read_mb_per_tok).abs()
+                    < 1e-12
+            );
+            assert!((back.tok_per_sec - mean.tok_per_sec).abs() < 1e-9);
+
+            let legacy = r#"{"spike_bitlinear_us":1.0,"int8_bitlinear_us":2.0,"rwkv_decay_lif_us":3.0,"lm_head_us":4.0,"host_sync_us":0.5,"effective_vram_mb_per_tok":100.0,"tok_per_sec":50.0}"#;
+            let parsed: GpuStepProfile = serde_json::from_str(legacy).expect("legacy GpuStepProfile");
+            assert_eq!(parsed.dispatch_us, 0.0);
+            assert_eq!(parsed.cmix_k_proj_us, 0.0);
+            assert_eq!(parsed.d2h_sync_us, 0.0);
+            assert!(!parsed.lm_head_is_int8);
+            assert!(parsed.layer_fire_rates.is_empty());
+        }
     }
 }

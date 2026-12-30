@@ -12,12 +12,21 @@
 //! - **NREM Phase**: performs low-LR WSD cooldown, profiles FFN channel importance or residual
 //!   layer contribution, executes 32-channel aligned physical pruning (`prune_ffn_channels` /
 //!   `prune_layer`), and runs short readaptation fine-tuning.
+//! - **Disjoint Validation Partitioning (Zero Data Leakage)**: physically splits the validation
+//!   buffer into two non-overlapping halves — First Half for NREM Calibration/Pruning
+//!   (`profile_ffn_importance`, `measure_layer_contribution`) with its own `cal_seed`, and
+//!   Second Half exclusively for Holdout Wake Gate & Nightmare detection (`val_loss_before`,
+//!   `val_loss_after`, `NightmareDetector::check_val`) with an independent `wake_seed`.
+//! - **Pure-Blood Sleep Guardrails**: nighttime Sleep runs with **zero external teacher models**
+//!   (deterministic verification only: `calc`, `rustc`, exact rule checks) and filters all
+//!   replay/dream candidates through [`DreamReplayPurityGuard`] to drop `eval/eval_80.jsonl`
+//!   contaminants and unverified L1 (`auto_salience` / `promoted == false`) entries.
 //! - **Nightmare Detector & Atomic Wake Gate**: immediately aborts and deletes the shadow
 //!   workspace on `NaN`/`Inf`, `>+20%` validation loss spike, or `fire_rate` / `w_zero`
 //!   out-of-bounds, leaving master bit-for-bit untouched; otherwise atomically promotes healthy
 //!   generations and logs every generation to `<ckpt_dir>/sleep_history.jsonl`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -46,8 +55,8 @@ use crate::data::{
 use crate::fast_optim::{FastAdamWConfig, FastAdamWOptimizer, FastOptimMode};
 use crate::{
     CONFIG_FILENAME, CheckpointConfig, CliArgs, LrSchedule, TRAINER_STATE_FILENAME, TrainerState,
-    TrainingDataset, WEIGHTS_FILENAME, evaluate_validation, load_checkpoint_config,
-    load_trainer_state, load_weights_into_model, log_amp_policy_warning, masked_cross_entropy_loss,
+    TrainingDataset, WEIGHTS_FILENAME, load_checkpoint_config, load_trainer_state,
+    load_weights_into_model, log_amp_policy_warning, masked_cross_entropy_loss,
     resolve_generation_tokenizer, resolve_precision_override, sample_next_token,
     save_checkpoint_atomic, save_trainer_state_atomic, scheduled_lr_with_kind,
     select_inference_device_at,
@@ -55,6 +64,20 @@ use crate::{
 
 /// Filename for the append-only autonomous sleep history log inside `--ckpt-dir`.
 pub const SLEEP_HISTORY_FILENAME: &str = "sleep_history.jsonl";
+
+/// Default relative path to Golden Eval 80 used for automatic contamination blocking during Sleep.
+pub const DEFAULT_EVAL_BLOCKLIST_PATH: &str = "eval/eval_80.jsonl";
+
+/// Compile-time policy constant codifying Pure-Blood Sleep:
+/// nighttime Sleep MUST NEVER call an external LLM teacher model or external HTTP teacher endpoint.
+/// Only deterministic verification (`calc`, `rustc`, exact rule checks) is permitted.
+pub const SLEEP_ALLOW_EXTERNAL_TEACHER: bool = false;
+
+/// Domain-separation XOR constant for NREM Calibration / Pruning validation sampling RNG seed.
+pub const VAL_CALIBRATION_SEED_XOR: u64 = 0x51EE_9CA1_B7A7_1001;
+
+/// Domain-separation XOR constant for Holdout Wake Gate validation sampling RNG seed.
+pub const VAL_HOLDOUT_WAKE_SEED_XOR: u64 = 0x51EE_9A4E_6A7E_2002;
 
 /// Structural action executed by a Biphasic Sleep generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +230,9 @@ pub struct SleepCycleConfig {
     pub ce_chunk_tokens: usize,
     pub export_packed: Option<PathBuf>,
     pub aux_jsonl: Option<PathBuf>,
+    /// Optional explicit evaluation contamination blocklist JSONL (defaults to `eval/eval_80.jsonl` if present).
+    #[serde(default)]
+    pub eval_blocklist_path: Option<PathBuf>,
 }
 
 impl SleepCycleConfig {
@@ -255,6 +281,7 @@ impl SleepCycleConfig {
             ce_chunk_tokens: args.ce_chunk_tokens,
             export_packed: args.export_packed.clone(),
             aux_jsonl: args.sleep_aux_jsonl.clone(),
+            eval_blocklist_path: None,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -353,6 +380,12 @@ pub struct GenerationRecord {
     pub next_action: SleepAction,
     #[serde(default)]
     pub dream_verified_traces: usize,
+    #[serde(default)]
+    pub purity_eval_contaminated_dropped: usize,
+    #[serde(default)]
+    pub purity_unverified_l1_dropped: usize,
+    #[serde(default)]
+    pub purity_external_teacher_dropped: usize,
 }
 
 /// Aggregate report returned by [`run_sleep_cycle`].
@@ -371,6 +404,12 @@ pub struct SleepCycleReport {
     pub generations_promoted: usize,
     pub history_path: PathBuf,
     pub exported_snnp_path: Option<PathBuf>,
+    #[serde(default)]
+    pub total_eval_contaminated_dropped: usize,
+    #[serde(default)]
+    pub total_unverified_l1_dropped: usize,
+    #[serde(default)]
+    pub total_external_teacher_dropped: usize,
 }
 
 impl SleepCycleReport {
@@ -427,13 +466,16 @@ impl SleepCycleReport {
         }
         let _ = writeln!(
             out,
-            "  Final: params {} -> {} | n_layers={} | d_ffn={:?} | val_loss {:.4} -> {:.4} | history={}",
+            "  Final: params {} -> {} | n_layers={} | d_ffn={:?} | val_loss {:.4} -> {:.4} | purity_dropped(eval={}, unverified_l1={}, ext_teacher={}) | history={}",
             self.initial_params,
             self.final_params,
             self.final_n_layers,
             self.final_d_ffn_per_layer,
             self.initial_val_loss,
             self.final_val_loss,
+            self.total_eval_contaminated_dropped,
+            self.total_unverified_l1_dropped,
+            self.total_external_teacher_dropped,
             self.history_path.display()
         );
         out
@@ -1019,33 +1061,907 @@ pub(crate) enum NightmareFaultInjection {
     },
 }
 
-/// Samples a fixed list of validation input batches for `profile_ffn_importance` and
-/// `measure_layer_contribution`.
-fn collect_validation_token_batches(
+// ============================================================================
+// Disjoint Validation Partitioning (Calibration/Pruning vs Holdout Wake Gate)
+// ============================================================================
+
+/// Which physically isolated half of the validation split a Sleep operation may read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationPartition {
+    /// First half `[0, mid)`: exclusively for NREM calibration, `profile_ffn_importance`,
+    /// `measure_layer_contribution`, and pruning decisions.
+    Calibration,
+    /// Second half `[mid, total)`: exclusively for Holdout Wake Gate evaluation
+    /// (`initial_val_loss`, `val_loss_before`, `REM_eval`, `val_loss_after`,
+    /// `NightmareDetector::check_val`, and Atomic Wake Gate promotion).
+    HoldoutWakeGate,
+}
+
+/// Strictly disjoint physical offset ranges partitioning a validation buffer into
+/// Calibration/Pruning (first half) and Holdout Wake Gate (second half).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisjointValRanges {
+    /// Inclusive start of the Calibration/Pruning slice (`0`).
+    pub calibration_start: usize,
+    /// Exclusive end of the Calibration/Pruning slice (`mid`).
+    pub calibration_end: usize,
+    /// Inclusive start of the Holdout Wake Gate slice (`mid`).
+    pub holdout_start: usize,
+    /// Exclusive end of the Holdout Wake Gate slice (`total`).
+    pub holdout_end: usize,
+}
+
+impl DisjointValRanges {
+    /// Returns the `[start, end)` bounds for the requested [`ValidationPartition`].
+    #[inline]
+    pub const fn bounds(self, partition: ValidationPartition) -> (usize, usize) {
+        match partition {
+            ValidationPartition::Calibration => (self.calibration_start, self.calibration_end),
+            ValidationPartition::HoldoutWakeGate => (self.holdout_start, self.holdout_end),
+        }
+    }
+}
+
+/// Derives a domain-separated RNG seed exclusively for NREM Calibration / Pruning sampling.
+#[inline]
+pub const fn derive_calibration_seed(base_seed: u64, generation: usize) -> u64 {
+    base_seed
+        .wrapping_add((generation as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ VAL_CALIBRATION_SEED_XOR
+}
+
+/// Derives a domain-separated RNG seed exclusively for Holdout Wake Gate evaluation.
+#[inline]
+pub const fn derive_wake_holdout_seed(base_seed: u64) -> u64 {
+    base_seed.wrapping_add(100_000) ^ VAL_HOLDOUT_WAKE_SEED_XOR
+}
+
+/// Physically partitions a validation token stream of length `total_val_tokens` into two
+/// **strictly disjoint** ranges so every sampled window `[start .. start + seq_len + 1)`
+/// in Calibration and every sampled window `[start .. start + seq_len + 1)` in Holdout Wake Gate
+/// have **zero overlapping token indices**.
+///
+/// Requires `seq_len > 0` and `total_val_tokens >= 2 * (seq_len + 1)` so both halves can form
+/// at least one full next-token window (`seq_len` inputs + 1 shifted target). Returns an explicit
+/// error if the validation buffer is too short.
+pub fn split_validation_disjoint_ranges(
+    total_val_tokens: usize,
+    seq_len: usize,
+) -> Result<DisjointValRanges> {
+    if seq_len == 0 {
+        bail!("seq_len must be > 0 for disjoint validation partitioning");
+    }
+    let min_half = seq_len
+        .checked_add(1)
+        .context("seq_len + 1 overflow in disjoint validation partitioning")?;
+    let min_total = min_half
+        .checked_mul(2)
+        .context("2 * (seq_len + 1) overflow in disjoint validation partitioning")?;
+    if total_val_tokens < min_total {
+        bail!(
+            "validation token buffer has {total_val_tokens} token(s), which is too short to partition into two strictly disjoint calibration/holdout windows for seq_len={seq_len} (need at least {min_total} tokens)"
+        );
+    }
+    let mid = total_val_tokens / 2;
+    debug_assert!(mid >= min_half);
+    debug_assert!(total_val_tokens - mid >= min_half);
+    Ok(DisjointValRanges {
+        calibration_start: 0,
+        calibration_end: mid,
+        holdout_start: mid,
+        holdout_end: total_val_tokens,
+    })
+}
+
+/// Physically partitions an SFT validation sample slice into two strictly disjoint halves
+/// (`[0, mid)` for Calibration/Pruning and `[mid, total)` for Holdout Wake Gate).
+pub fn split_sft_validation_disjoint_ranges(total_val_samples: usize) -> Result<DisjointValRanges> {
+    if total_val_samples < 2 {
+        bail!(
+            "SFT validation split has {total_val_samples} sample(s); need at least 2 samples to form strictly disjoint calibration and holdout Wake Gate partitions"
+        );
+    }
+    let mid = total_val_samples / 2;
+    Ok(DisjointValRanges {
+        calibration_start: 0,
+        calibration_end: mid,
+        holdout_start: mid,
+        holdout_end: total_val_samples,
+    })
+}
+
+/// Samples `num_samples` valid window start offsets strictly inside the requested
+/// [`ValidationPartition`]. Every returned offset `s` is guaranteed to satisfy
+/// `range_start <= s` and `s + seq_len + 1 <= range_end`, ensuring 0 token-index overlap
+/// between [`ValidationPartition::Calibration`] and [`ValidationPartition::HoldoutWakeGate`].
+pub fn sample_disjoint_validation_start_offsets(
+    total_val_tokens: usize,
+    seq_len: usize,
+    partition: ValidationPartition,
+    num_samples: usize,
+    seed: u64,
+) -> Result<Vec<usize>> {
+    let ranges = split_validation_disjoint_ranges(total_val_tokens, seq_len)?;
+    let (range_start, range_end) = ranges.bounds(partition);
+    let max_start = range_end - seq_len - 1;
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut offsets = Vec::with_capacity(num_samples);
+    for _ in 0..num_samples {
+        let start = rng.random_range(range_start..=max_start);
+        offsets.push(start);
+    }
+    Ok(offsets)
+}
+
+/// Samples a fixed list of validation input batches EXCLUSIVELY from the **First Half
+/// (Calibration / Pruning partition)** for `profile_ffn_importance` and
+/// `measure_layer_contribution`, using `cal_seed`.
+fn collect_calibration_token_batches(
     dataset: &TrainingDataset,
     batch_size: usize,
     seq_len: usize,
     num_batches: usize,
-    seed: u64,
+    cal_seed: u64,
     eval_device: &Device,
 ) -> Result<Vec<Tensor<2, Int>>> {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let mut batches = Vec::with_capacity(num_batches.max(1));
-    for _ in 0..num_batches.max(1) {
-        let inputs = match dataset {
-            TrainingDataset::Lm(lm) => {
-                let (inp, _tgt) = lm.sample_val_batch(batch_size, seq_len, &mut rng, eval_device)?;
-                inp
-            }
-            TrainingDataset::Sft(sft) => {
-                let (inp, _tgt, _mask) =
-                    sft.sample_val_batch(batch_size, seq_len, &mut rng, eval_device)?;
-                inp
-            }
-        };
-        batches.push(inputs);
+    if batch_size == 0 || seq_len == 0 {
+        bail!("batch_size ({batch_size}) and seq_len ({seq_len}) must be > 0");
     }
+    let count = num_batches.max(1);
+    let mut batches = Vec::with_capacity(count);
+
+    match dataset {
+        TrainingDataset::Lm(lm) => {
+            let val_tokens = lm.val_tokens();
+            let offsets = sample_disjoint_validation_start_offsets(
+                val_tokens.len(),
+                seq_len,
+                ValidationPartition::Calibration,
+                count * batch_size,
+                cal_seed,
+            )?;
+            for chunk in offsets.chunks_exact(batch_size) {
+                let mut input_ids = Vec::with_capacity(batch_size * seq_len);
+                for &start in chunk {
+                    val_tokens.extend_i64_range(start, seq_len, &mut input_ids);
+                }
+                batches.push(Tensor::<2, Int>::from_data(
+                    TensorData::new(input_ids, [batch_size, seq_len]),
+                    eval_device,
+                ));
+            }
+        }
+        TrainingDataset::Sft(sft) => {
+            let val_samples = sft.val_samples();
+            let ranges = split_sft_validation_disjoint_ranges(val_samples.len())?;
+            let (cal_start, cal_end) = ranges.bounds(ValidationPartition::Calibration);
+            let pad_id = sft.pad_id() as i64;
+            let mut rng = StdRng::seed_from_u64(cal_seed);
+            for _ in 0..count {
+                let mut input_ids = Vec::with_capacity(batch_size * seq_len);
+                for _ in 0..batch_size {
+                    let idx = rng.random_range(cal_start..cal_end);
+                    let sample = &val_samples[idx];
+                    let pairs = sample.tokens.len().saturating_sub(1).min(seq_len);
+                    for t in 0..pairs {
+                        input_ids.push(sample.tokens[t] as i64);
+                    }
+                    for _ in pairs..seq_len {
+                        input_ids.push(pad_id);
+                    }
+                }
+                batches.push(Tensor::<2, Int>::from_data(
+                    TensorData::new(input_ids, [batch_size, seq_len]),
+                    eval_device,
+                ));
+            }
+        }
+    }
+
     Ok(batches)
+}
+
+/// Evaluates average cross-entropy loss, firing rate, weight zero ratio, and effective ops
+/// EXCLUSIVELY on the **Second Half (Holdout Wake Gate partition)** using `wake_seed`.
+///
+/// Guarantees zero token-index overlap with [`collect_calibration_token_batches`].
+pub(crate) fn evaluate_holdout_wake_validation(
+    eval_model: &SpikingRwkv,
+    dataset: &TrainingDataset,
+    batch_size: usize,
+    seq_len: usize,
+    eval_batches: usize,
+    wake_seed: u64,
+    eval_device: &Device,
+) -> Result<(f32, f32, f32, f32)> {
+    if batch_size == 0 || seq_len == 0 {
+        bail!("batch_size ({batch_size}) and seq_len ({seq_len}) must be > 0");
+    }
+    let batches = eval_batches.max(1);
+    let loss_fn = CrossEntropyLossConfig::new().init(eval_device);
+    let vocab_size = eval_model.config().vocab_size;
+
+    let mut total_loss = 0.0f64;
+    let mut total_fire = 0.0f64;
+    let mut total_w_zero = 0.0f64;
+    let mut total_eff_ops = 0.0f64;
+
+    match dataset {
+        TrainingDataset::Lm(lm_ds) => {
+            let val_tokens = lm_ds.val_tokens();
+            let offsets = sample_disjoint_validation_start_offsets(
+                val_tokens.len(),
+                seq_len,
+                ValidationPartition::HoldoutWakeGate,
+                batches * batch_size,
+                wake_seed,
+            )?;
+            for chunk in offsets.chunks_exact(batch_size) {
+                let total_elems = batch_size * seq_len;
+                let mut input_ids = Vec::with_capacity(total_elems);
+                let mut target_ids = Vec::with_capacity(total_elems);
+                for &start in chunk {
+                    val_tokens.extend_i64_range(start, seq_len, &mut input_ids);
+                    val_tokens.extend_i64_range(start + 1, seq_len, &mut target_ids);
+                }
+                let inputs = Tensor::<2, Int>::from_data(
+                    TensorData::new(input_ids, [batch_size, seq_len]),
+                    eval_device,
+                );
+                let targets = Tensor::<2, Int>::from_data(
+                    TensorData::new(target_ids, [batch_size, seq_len]),
+                    eval_device,
+                );
+                let out = eval_model.forward(inputs);
+                let logits_2d = out.logits.clone().reshape([total_elems, vocab_size]);
+                let targets_1d = targets.reshape([total_elems]);
+                let loss = loss_fn.forward(logits_2d, targets_1d);
+
+                total_loss += loss.into_scalar::<f32>() as f64;
+                total_fire += out.avg_fire_rate as f64;
+                total_w_zero += out.avg_w_zero as f64;
+                total_eff_ops += out.eff_ops as f64;
+            }
+        }
+        TrainingDataset::Sft(sft_ds) => {
+            let val_samples = sft_ds.val_samples();
+            let ranges = split_sft_validation_disjoint_ranges(val_samples.len())?;
+            let (hold_start, hold_end) = ranges.bounds(ValidationPartition::HoldoutWakeGate);
+            let pad_id = sft_ds.pad_id() as i64;
+            let mut rng = StdRng::seed_from_u64(wake_seed);
+            for _ in 0..batches {
+                let total_elems = batch_size * seq_len;
+                let mut input_ids = Vec::with_capacity(total_elems);
+                let mut target_ids = Vec::with_capacity(total_elems);
+                let mut mask_vals = Vec::with_capacity(total_elems);
+                for _ in 0..batch_size {
+                    let idx = rng.random_range(hold_start..hold_end);
+                    let sample = &val_samples[idx];
+                    let pairs = sample.tokens.len().saturating_sub(1).min(seq_len);
+                    for t in 0..pairs {
+                        input_ids.push(sample.tokens[t] as i64);
+                        target_ids.push(sample.tokens[t + 1] as i64);
+                        mask_vals.push(sample.token_mask[t + 1]);
+                    }
+                    for _ in pairs..seq_len {
+                        input_ids.push(pad_id);
+                        target_ids.push(pad_id);
+                        mask_vals.push(0.0f32);
+                    }
+                }
+                let inputs = Tensor::<2, Int>::from_data(
+                    TensorData::new(input_ids, [batch_size, seq_len]),
+                    eval_device,
+                );
+                let targets = Tensor::<2, Int>::from_data(
+                    TensorData::new(target_ids, [batch_size, seq_len]),
+                    eval_device,
+                );
+                let loss_mask = Tensor::<2>::from_data(
+                    TensorData::new(mask_vals, [batch_size, seq_len]),
+                    eval_device,
+                );
+                let out = eval_model.forward(inputs);
+                let loss = masked_cross_entropy_loss(out.logits.clone(), targets, loss_mask);
+
+                total_loss += loss.into_scalar::<f32>() as f64;
+                total_fire += out.avg_fire_rate as f64;
+                total_w_zero += out.avg_w_zero as f64;
+                total_eff_ops += out.eff_ops as f64;
+            }
+        }
+    }
+
+    let denom = batches as f64;
+    Ok((
+        (total_loss / denom) as f32,
+        (total_fire / denom) as f32,
+        (total_w_zero / denom) as f32,
+        (total_eff_ops / denom) as f32,
+    ))
+}
+
+// ============================================================================
+// Pure-Blood Sleep Guardrails (Zero Eval Contamination & Zero External Teacher)
+// ============================================================================
+
+/// Deterministic verification backends permitted inside Pure-Blood nighttime Sleep.
+/// External LLM judges / teacher endpoints are strictly forbidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PureSleepVerifierKind {
+    Calc,
+    Rustc,
+    ExactRule,
+}
+
+/// Reason a candidate replay/dream sample was rejected by [`DreamReplayPurityGuard`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PurityRejection {
+    /// Sample matched a blocked evaluation benchmark problem ID (e.g., `eval/eval_80.jsonl`).
+    EvalContaminatedId(String),
+    /// Sample prompt/text matched a blocked evaluation benchmark normalized text hash or signature.
+    EvalContaminatedHash(u64),
+    /// Sample originated from unverified L1 memory (`source == "auto_salience"`, `tier == "L1"`,
+    /// `verified == false`, `promoted == false`, or unverified status).
+    UnverifiedL1Memory(String),
+    /// Sample referenced a forbidden external teacher model or HTTP/LLM teacher endpoint.
+    ExternalTeacherForbidden(String),
+}
+
+impl std::fmt::Display for PurityRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EvalContaminatedId(id) => write!(f, "EvalContaminatedId({id})"),
+            Self::EvalContaminatedHash(h) => write!(f, "EvalContaminatedHash(0x{h:016x})"),
+            Self::UnverifiedL1Memory(why) => write!(f, "UnverifiedL1Memory({why})"),
+            Self::ExternalTeacherForbidden(why) => write!(f, "ExternalTeacherForbidden({why})"),
+        }
+    }
+}
+
+/// Filtered candidate counts recorded by [`DreamReplayPurityGuard`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SleepPurityStats {
+    #[serde(default)]
+    pub eval_contaminated_dropped: usize,
+    #[serde(default)]
+    pub unverified_l1_dropped: usize,
+    #[serde(default)]
+    pub external_teacher_dropped: usize,
+    #[serde(default)]
+    pub accepted: usize,
+}
+
+impl SleepPurityStats {
+    /// Adds another [`SleepPurityStats`] snapshot into `self`.
+    pub fn merge(&mut self, other: Self) {
+        self.eval_contaminated_dropped += other.eval_contaminated_dropped;
+        self.unverified_l1_dropped += other.unverified_l1_dropped;
+        self.external_teacher_dropped += other.external_teacher_dropped;
+        self.accepted += other.accepted;
+    }
+
+    /// Total rejected candidates across all purity guard categories.
+    #[inline]
+    pub const fn total_dropped(self) -> usize {
+        self.eval_contaminated_dropped
+            + self.unverified_l1_dropped
+            + self.external_teacher_dropped
+    }
+}
+
+/// Normalizes text deterministically for contamination hashing: strips all Unicode whitespace
+/// and lowercases so line-wrapping, indentation changes, or inserted spaces/newlines in
+/// Japanese/English/code prompts produce identical hashes.
+pub fn normalize_for_contamination_hash(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if !ch.is_whitespace() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash of `normalize_for_contamination_hash(text)`.
+pub fn deterministic_text_hash(text: &str) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let normalized = normalize_for_contamination_hash(text);
+    let mut hash = FNV_OFFSET_BASIS;
+    for b in normalized.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// Enforces Pure-Blood nighttime Sleep invariants:
+/// - **Zero external teacher models**: no external HTTP/LLM teacher endpoint is permitted
+///   inside Sleep (deterministic verification only: `calc` / `rustc` / exact rule checks).
+/// - **Base corpus replay floor**: `dream_base_mix_ratio >= 0.50`.
+pub fn verify_pure_sleep_invariants(
+    cfg: &SleepCycleConfig,
+    external_teacher_endpoint: Option<&str>,
+) -> Result<()> {
+    if SLEEP_ALLOW_EXTERNAL_TEACHER {
+        bail!("pure-blood sleep policy error: SLEEP_ALLOW_EXTERNAL_TEACHER must always be false");
+    }
+    if let Some(ep) = external_teacher_endpoint.filter(|s| !s.trim().is_empty()) {
+        bail!(
+            "pure-blood sleep invariant violated: external teacher endpoint '{ep}' is forbidden during nighttime Sleep (deterministic verification only: rustc / calc / exact rule)"
+        );
+    }
+    if !cfg.dream_base_mix_ratio.is_finite() || cfg.dream_base_mix_ratio < 0.50 {
+        bail!(
+            "pure-blood sleep invariant violated: dream_base_mix_ratio ({}) must be >= 0.50",
+            cfg.dream_base_mix_ratio
+        );
+    }
+    Ok(())
+}
+
+/// Candidate replay/dream sample inspected by [`DreamReplayPurityGuard`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SleepReplayCandidate {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub problem_id: Option<String>,
+    #[serde(default)]
+    pub eval_id: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub instruction: Option<String>,
+    #[serde(default)]
+    pub response: Option<String>,
+    #[serde(default)]
+    pub assistant: Option<String>,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub extra_texts: Vec<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub verified: Option<bool>,
+    #[serde(default)]
+    pub promoted: Option<bool>,
+    #[serde(default)]
+    pub teacher_model: Option<String>,
+    #[serde(default)]
+    pub teacher_endpoint: Option<String>,
+    #[serde(default)]
+    pub verifier: Option<String>,
+}
+
+impl SleepReplayCandidate {
+    /// Extracts a [`SleepReplayCandidate`] from an arbitrary JSON object (supports SFT JSONL,
+    /// multi-turn `turns`/`messages` JSONL, and SQLite L1/L2 memory dumps where `id` may be integer).
+    pub fn from_json_value(v: &serde_json::Value) -> Self {
+        let get_str = |k: &str| -> Option<String> {
+            v.get(k).and_then(|val| match val {
+                serde_json::Value::String(s) => Some(s.clone()),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+        };
+        let get_bool = |k: &str| -> Option<bool> {
+            v.get(k).and_then(|val| match val {
+                serde_json::Value::Bool(b) => Some(*b),
+                serde_json::Value::Number(n) => n.as_i64().map(|i| i != 0),
+                serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => Some(true),
+                    "false" | "0" | "no" => Some(false),
+                    _ => None,
+                },
+                _ => None,
+            })
+        };
+
+        let mut extra_texts = Vec::new();
+        for arr_key in ["turns", "messages"] {
+            if let Some(arr) = v.get(arr_key).and_then(|x| x.as_array()) {
+                for item in arr {
+                    if let Some(c) = item.get("content").and_then(|x| x.as_str()) {
+                        extra_texts.push(c.to_string());
+                    }
+                    if let Some(th) = item.get("think").and_then(|x| x.as_str()) {
+                        extra_texts.push(th.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(inp) = v.get("input").and_then(|x| x.as_str()) {
+            extra_texts.push(inp.to_string());
+        }
+        if let Some(th) = v.get("think").and_then(|x| x.as_str()) {
+            extra_texts.push(th.to_string());
+        }
+
+        Self {
+            id: get_str("id"),
+            problem_id: get_str("problem_id"),
+            eval_id: get_str("eval_id"),
+            prompt: get_str("prompt"),
+            user: get_str("user"),
+            instruction: get_str("instruction"),
+            response: get_str("response"),
+            assistant: get_str("assistant"),
+            output: get_str("output"),
+            content: get_str("content"),
+            extra_texts,
+            source: get_str("source"),
+            tier: get_str("tier"),
+            status: get_str("status"),
+            verified: get_bool("verified"),
+            promoted: get_bool("promoted"),
+            teacher_model: get_str("teacher_model"),
+            teacher_endpoint: get_str("teacher_endpoint"),
+            verifier: get_str("verifier"),
+        }
+    }
+
+    fn all_texts(&self) -> impl Iterator<Item = &str> {
+        [
+            self.prompt.as_deref(),
+            self.user.as_deref(),
+            self.instruction.as_deref(),
+            self.response.as_deref(),
+            self.assistant.as_deref(),
+            self.output.as_deref(),
+            self.content.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.extra_texts.iter().map(String::as_str))
+    }
+
+    fn all_ids(&self) -> impl Iterator<Item = &str> {
+        [
+            self.id.as_deref(),
+            self.problem_id.as_deref(),
+            self.eval_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// Deterministic contamination & purity guard for Pure-Blood nighttime Sleep replay / dream data.
+///
+/// Enforces three hard boundaries:
+/// 1. **Zero Eval Contamination**: blocks any candidate matching an evaluation problem ID,
+///    normalized prompt/solution hash, or embedded prompt/signature from `eval/eval_80.jsonl`
+///    (or any configured blocklist).
+/// 2. **Zero Unverified L1 Memory**: blocks any candidate with `source == "auto_salience"`,
+///    `tier == "L1"`, `verified == false`, `promoted == false`, or unverified status.
+/// 3. **Zero External Teacher**: blocks any candidate tagged with an external teacher model,
+///    HTTP endpoint, or LLM judge.
+#[derive(Clone, Debug, Default)]
+pub struct DreamReplayPurityGuard {
+    blocked_ids: HashSet<String>,
+    blocked_text_hashes: HashSet<u64>,
+    blocked_substrings: Vec<String>,
+}
+
+impl DreamReplayPurityGuard {
+    /// Creates an empty purity guard (still enforces unverified-L1 and zero-external-teacher rules).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Loads a contamination blocklist from a JSONL file (such as `eval/eval_80.jsonl`).
+    pub fn from_jsonl_file(path: impl AsRef<Path>) -> Result<Self> {
+        let path_ref = path.as_ref();
+        let raw = fs::read_to_string(path_ref).with_context(|| {
+            format!(
+                "failed to read Sleep eval blocklist '{}'",
+                path_ref.display()
+            )
+        })?;
+        Self::from_jsonl_str(&raw).with_context(|| {
+            format!(
+                "failed to parse Sleep eval blocklist '{}'",
+                path_ref.display()
+            )
+        })
+    }
+
+    /// Parses an evaluation contamination blocklist from JSONL content (e.g., `eval/eval_80.jsonl`).
+    pub fn from_jsonl_str(content: &str) -> Result<Self> {
+        let mut guard = Self::new();
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(trimmed).with_context(|| {
+                format!("invalid JSON on blocklist line {}", idx + 1)
+            })?;
+            for id_key in ["id", "problem_id", "eval_id"] {
+                if let Some(id_str) = val.get(id_key).and_then(|v| v.as_str()) {
+                    guard.add_blocked_id(id_str);
+                }
+            }
+            for prompt_key in ["prompt", "user", "instruction", "text"] {
+                if let Some(s) = val.get(prompt_key).and_then(|v| v.as_str()) {
+                    guard.add_blocked_text(s);
+                }
+            }
+            if let Some(sig) = val.get("expected_signature").and_then(|v| v.as_str()) {
+                let norm = normalize_for_contamination_hash(sig);
+                if norm.chars().count() >= 16 {
+                    guard.blocked_text_hashes.insert(deterministic_text_hash(sig));
+                    guard.blocked_substrings.push(norm);
+                }
+            }
+            // Only hash longer reference solutions (>= 24 chars) so single-word answers
+            // like "DENY" or "40" never trigger false positives on unrelated deterministic traces.
+            if let Some(sol) = val.get("reference_solution").and_then(|v| v.as_str()) {
+                let norm = normalize_for_contamination_hash(sol);
+                if norm.chars().count() >= 24 {
+                    guard.blocked_text_hashes.insert(deterministic_text_hash(sol));
+                }
+            }
+        }
+        Ok(guard)
+    }
+
+    /// Loads the configured `eval_blocklist_path` if set, otherwise auto-loads
+    /// `eval/eval_80.jsonl` (or `../../eval/eval_80.jsonl` when invoked inside `crates/snn-cli`)
+    /// if present on disk.
+    pub fn from_config_or_default(cfg: &SleepCycleConfig) -> Result<Self> {
+        if let Some(explicit) = cfg.eval_blocklist_path.as_deref() {
+            return Self::from_jsonl_file(explicit);
+        }
+        for candidate_path in [
+            Path::new(DEFAULT_EVAL_BLOCKLIST_PATH),
+            Path::new("../../eval/eval_80.jsonl"),
+        ] {
+            if candidate_path.exists() {
+                return Self::from_jsonl_file(candidate_path);
+            }
+        }
+        Ok(Self::new())
+    }
+
+    /// Registers an evaluation problem ID (normalized lowercase) on the contamination blocklist.
+    pub fn add_blocked_id(&mut self, id: &str) {
+        let norm = id.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            self.blocked_ids.insert(norm);
+        }
+    }
+
+    /// Registers an evaluation prompt/text string on the contamination blocklist by normalized hash
+    /// (and substring containment for texts `>= 24` chars).
+    pub fn add_blocked_text(&mut self, text: &str) {
+        let norm = normalize_for_contamination_hash(text);
+        if !norm.is_empty() {
+            self.blocked_text_hashes.insert(deterministic_text_hash(&norm));
+            if norm.chars().count() >= 24 {
+                self.blocked_substrings.push(norm);
+            }
+        }
+    }
+
+    /// Number of blocked evaluation problem IDs loaded.
+    #[inline]
+    pub fn blocked_id_count(&self) -> usize {
+        self.blocked_ids.len()
+    }
+
+    /// Number of blocked evaluation text hashes loaded.
+    #[inline]
+    pub fn blocked_hash_count(&self) -> usize {
+        self.blocked_text_hashes.len()
+    }
+
+    /// Validates a single [`SleepReplayCandidate`] against all Pure-Blood Sleep rules.
+    pub fn check_candidate(
+        &self,
+        candidate: &SleepReplayCandidate,
+    ) -> std::result::Result<(), PurityRejection> {
+        // 1. Zero external teacher / HTTP LLM teacher endpoint inside nighttime Sleep.
+        if let Some(tm) = candidate.teacher_model.as_deref().map(str::trim)
+            && !tm.is_empty()
+        {
+            return Err(PurityRejection::ExternalTeacherForbidden(format!(
+                "teacher_model={tm}"
+            )));
+        }
+        if let Some(ep) = candidate.teacher_endpoint.as_deref().map(str::trim)
+            && !ep.is_empty()
+        {
+            return Err(PurityRejection::ExternalTeacherForbidden(format!(
+                "teacher_endpoint={ep}"
+            )));
+        }
+        if let Some(src) = candidate.source.as_deref() {
+            let src_lc = src.trim().to_ascii_lowercase();
+            if src_lc.contains("external_teacher")
+                || src_lc.contains("llm_teacher")
+                || src_lc.contains("teacher_distill")
+                || src_lc.contains("openai")
+                || src_lc.contains("anthropic")
+                || src_lc.contains("http://")
+                || src_lc.contains("https://")
+            {
+                return Err(PurityRejection::ExternalTeacherForbidden(format!(
+                    "source={src}"
+                )));
+            }
+        }
+        if let Some(ver) = candidate.verifier.as_deref() {
+            let ver_lc = ver.trim().to_ascii_lowercase();
+            if matches!(
+                ver_lc.as_str(),
+                "llm_judge" | "external_llm" | "external_teacher" | "teacher"
+            ) {
+                return Err(PurityRejection::ExternalTeacherForbidden(format!(
+                    "verifier={ver}"
+                )));
+            }
+        }
+
+        // 2. Reject unverified L1 memory entries (`auto_salience`, `tier == "L1"`,
+        //    `verified == false`, `promoted == false`, or unverified status).
+        if let Some(src) = candidate.source.as_deref()
+            && src.trim().eq_ignore_ascii_case("auto_salience")
+        {
+            return Err(PurityRejection::UnverifiedL1Memory(
+                "source=auto_salience".to_string(),
+            ));
+        }
+        if let Some(tier) = candidate.tier.as_deref() {
+            let tier_lc = tier.trim().to_ascii_lowercase();
+            if tier_lc == "l1" || tier_lc == "l1_scratchpad" {
+                return Err(PurityRejection::UnverifiedL1Memory(format!("tier={tier}")));
+            }
+        }
+        if candidate.verified == Some(false) {
+            return Err(PurityRejection::UnverifiedL1Memory(
+                "verified=false".to_string(),
+            ));
+        }
+        if candidate.promoted == Some(false) {
+            return Err(PurityRejection::UnverifiedL1Memory(
+                "promoted=false".to_string(),
+            ));
+        }
+        if let Some(status) = candidate.status.as_deref() {
+            let st_lc = status.trim().to_ascii_lowercase();
+            if matches!(
+                st_lc.as_str(),
+                "unverified" | "pending" | "rejected" | "unpromoted" | "l1_only" | "draft"
+            ) {
+                return Err(PurityRejection::UnverifiedL1Memory(format!(
+                    "status={status}"
+                )));
+            }
+        }
+
+        // 3. Reject eval contamination by problem ID or normalized text hash / substring.
+        for id in candidate.all_ids() {
+            let id_lc = id.trim().to_ascii_lowercase();
+            if !id_lc.is_empty() && self.blocked_ids.contains(&id_lc) {
+                return Err(PurityRejection::EvalContaminatedId(id.to_string()));
+            }
+        }
+        for text in candidate.all_texts() {
+            let norm = normalize_for_contamination_hash(text);
+            if norm.is_empty() {
+                continue;
+            }
+            let h = deterministic_text_hash(&norm);
+            if self.blocked_text_hashes.contains(&h) {
+                return Err(PurityRejection::EvalContaminatedHash(h));
+            }
+            if norm.chars().count() >= 16 {
+                for sub in &self.blocked_substrings {
+                    if norm.contains(sub.as_str()) {
+                        return Err(PurityRejection::EvalContaminatedHash(
+                            deterministic_text_hash(sub),
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Checks a [`VerifiedDreamTrace`] against the contamination blocklist.
+    pub fn check_dream_trace(
+        &self,
+        trace: &VerifiedDreamTrace,
+    ) -> std::result::Result<(), PurityRejection> {
+        let cand = SleepReplayCandidate {
+            prompt: Some(trace.prompt.clone()),
+            response: Some(trace.response.clone()),
+            verified: Some(true),
+            promoted: Some(true),
+            ..Default::default()
+        };
+        self.check_candidate(&cand)
+    }
+
+    /// Filters a vector of [`VerifiedDreamTrace`]s through the purity guard, returning
+    /// `(pure_traces, stats)`.
+    pub fn filter_dream_traces(
+        &self,
+        traces: Vec<VerifiedDreamTrace>,
+    ) -> (Vec<VerifiedDreamTrace>, SleepPurityStats) {
+        let mut kept = Vec::with_capacity(traces.len());
+        let mut stats = SleepPurityStats::default();
+        for tr in traces {
+            match self.check_dream_trace(&tr) {
+                Ok(()) => {
+                    stats.accepted += 1;
+                    kept.push(tr);
+                }
+                Err(PurityRejection::EvalContaminatedId(_) | PurityRejection::EvalContaminatedHash(_)) => {
+                    stats.eval_contaminated_dropped += 1;
+                }
+                Err(PurityRejection::UnverifiedL1Memory(_)) => {
+                    stats.unverified_l1_dropped += 1;
+                }
+                Err(PurityRejection::ExternalTeacherForbidden(_)) => {
+                    stats.external_teacher_dropped += 1;
+                }
+            }
+        }
+        (kept, stats)
+    }
+
+    /// Filters an auxiliary replay JSONL string line-by-line, dropping any line that fails
+    /// Pure-Blood Sleep checks (eval contamination, unverified L1 / `auto_salience`, or
+    /// external teacher metadata) and returning `(clean_jsonl, stats)`.
+    pub fn filter_jsonl_str(&self, jsonl: &str) -> Result<(String, SleepPurityStats)> {
+        let mut kept_lines = Vec::new();
+        let mut stats = SleepPurityStats::default();
+
+        for (idx, line) in jsonl.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(trimmed).with_context(|| {
+                format!("invalid JSON on Sleep replay JSONL line {}", idx + 1)
+            })?;
+            let cand = SleepReplayCandidate::from_json_value(&val);
+            match self.check_candidate(&cand) {
+                Ok(()) => {
+                    stats.accepted += 1;
+                    kept_lines.push(trimmed);
+                }
+                Err(PurityRejection::EvalContaminatedId(_) | PurityRejection::EvalContaminatedHash(_)) => {
+                    stats.eval_contaminated_dropped += 1;
+                }
+                Err(PurityRejection::UnverifiedL1Memory(_)) => {
+                    stats.unverified_l1_dropped += 1;
+                }
+                Err(PurityRejection::ExternalTeacherForbidden(_)) => {
+                    stats.external_teacher_dropped += 1;
+                }
+            }
+        }
+
+        Ok((kept_lines.join("\n"), stats))
+    }
 }
 
 /// Runs a single training optimizer step (supports both `--train-fast` and standard forward/backward,
@@ -1250,13 +2166,45 @@ pub fn run_sleep_cycle(args: &CliArgs) -> Result<SleepCycleReport> {
         TrainingDataset::Lm(ds)
     };
 
+    verify_pure_sleep_invariants(&sleep_cfg, None)?;
+    let purity_guard = DreamReplayPurityGuard::from_config_or_default(&sleep_cfg)?;
+    let mut aux_purity_stats = SleepPurityStats::default();
     let aux_sft = match sleep_cfg.aux_jsonl.as_deref() {
-        Some(path) => Some(SftDataset::from_jsonl_file(path, &tokenizer, 0.0)?),
+        Some(path) => {
+            let raw = fs::read_to_string(path).with_context(|| {
+                format!(
+                    "failed to read auxiliary Sleep JSONL '{}'",
+                    path.display()
+                )
+            })?;
+            let (clean_jsonl, stats) = purity_guard.filter_jsonl_str(&raw).with_context(|| {
+                format!(
+                    "failed to filter auxiliary Sleep JSONL '{}'",
+                    path.display()
+                )
+            })?;
+            aux_purity_stats = stats;
+            if stats.total_dropped() > 0 {
+                eprintln!(
+                    "[pure-sleep] filtered aux_jsonl '{}': accepted={} dropped(eval={}, unverified_l1={}, ext_teacher={})",
+                    path.display(),
+                    stats.accepted,
+                    stats.eval_contaminated_dropped,
+                    stats.unverified_l1_dropped,
+                    stats.external_teacher_dropped,
+                );
+            }
+            if clean_jsonl.trim().is_empty() {
+                None
+            } else {
+                Some(SftDataset::from_jsonl_str(&clean_jsonl, &tokenizer, 0.0)?)
+            }
+        }
         None => None,
     };
 
     println!(
-        "snn-cli sleep-cycle | backend={backend_name} | ckpt_dir={} | max_params={} max_layers={} max_gens={} | min_survival={:.2} width_grow={:.0}% dream_rollouts={}",
+        "snn-cli sleep-cycle | backend={backend_name} | ckpt_dir={} | max_params={} max_layers={} max_gens={} | min_survival={:.2} width_grow={:.0}% dream_rollouts={} | pure_sleep=1(ext_teacher=OFF, eval_blocklist_ids={})",
         sleep_cfg.ckpt_dir.display(),
         sleep_cfg.max_params,
         sleep_cfg.max_layers,
@@ -1264,13 +2212,16 @@ pub fn run_sleep_cycle(args: &CliArgs) -> Result<SleepCycleReport> {
         sleep_cfg.min_survival,
         sleep_cfg.width_grow_ratio * 100.0,
         sleep_cfg.dream_rollouts,
+        purity_guard.blocked_id_count(),
     );
 
-    let report = run_sleep_cycle_inner(
+    let report = run_sleep_cycle_inner_with_purity(
         &sleep_cfg,
         &dataset,
         &tokenizer,
         aux_sft.as_ref(),
+        &purity_guard,
+        aux_purity_stats,
         &eval_device,
         backend_name,
         NightmareFaultInjection::None,
@@ -1280,6 +2231,7 @@ pub fn run_sleep_cycle(args: &CliArgs) -> Result<SleepCycleReport> {
 }
 
 /// Core Autonomous Growth / Biphasic Sleep execution engine (also callable directly by E2E tests).
+#[allow(dead_code)]
 pub(crate) fn run_sleep_cycle_inner(
     cfg: &SleepCycleConfig,
     dataset: &TrainingDataset,
@@ -1289,7 +2241,36 @@ pub(crate) fn run_sleep_cycle_inner(
     backend_name: &str,
     fault_injection: NightmareFaultInjection,
 ) -> Result<SleepCycleReport> {
+    let purity_guard = DreamReplayPurityGuard::from_config_or_default(cfg)?;
+    run_sleep_cycle_inner_with_purity(
+        cfg,
+        dataset,
+        tokenizer,
+        aux_sft,
+        &purity_guard,
+        SleepPurityStats::default(),
+        eval_device,
+        backend_name,
+        fault_injection,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sleep_cycle_inner_with_purity(
+    cfg: &SleepCycleConfig,
+    dataset: &TrainingDataset,
+    tokenizer: &TextTokenizer,
+    aux_sft: Option<&SftDataset>,
+    purity_guard: &DreamReplayPurityGuard,
+    aux_purity_stats: SleepPurityStats,
+    eval_device: &Device,
+    backend_name: &str,
+    fault_injection: NightmareFaultInjection,
+) -> Result<SleepCycleReport> {
     cfg.validate()?;
+    verify_pure_sleep_invariants(cfg, None)?;
+
+    let wake_seed = derive_wake_holdout_seed(cfg.seed);
 
     let init_ckpt_cfg = load_checkpoint_config(&cfg.ckpt_dir)?;
     let init_eval_model = {
@@ -1298,13 +2279,13 @@ pub(crate) fn run_sleep_cycle_inner(
         m
     };
     let initial_params = init_eval_model.num_params();
-    let (initial_val_loss, _, _, _) = evaluate_validation(
+    let (initial_val_loss, _, _, _) = evaluate_holdout_wake_validation(
         &init_eval_model,
         dataset,
         cfg.batch_size,
         cfg.seq_len,
         cfg.eval_batches,
-        cfg.seed.wrapping_add(100_000),
+        wake_seed,
         eval_device,
     )?;
 
@@ -1313,6 +2294,7 @@ pub(crate) fn run_sleep_cycle_inner(
     let mut generations: Vec<GenerationRecord> = Vec::new();
     let mut nightmares_aborted = 0usize;
     let mut generations_promoted = 0usize;
+    let mut total_purity_stats = aux_purity_stats;
     let mut stop_reason = String::new();
     let mut last_val_loss = initial_val_loss;
     let mut last_params = initial_params;
@@ -1368,18 +2350,19 @@ pub(crate) fn run_sleep_cycle_inner(
         let d_ffn_before = model.config().resolved_d_ffn_per_layer();
         let n_layers_before = model.config().n_layers;
         let params_before = model.num_params();
-        let eval_seed = cfg.seed.wrapping_add(100_000);
+        let cal_seed = derive_calibration_seed(cfg.seed, generation);
 
-        // Measure exact pre-wake baseline on fixed validation batches
-        let (val_loss_before, _fire_before, _w_zero_before, _eff_before) = evaluate_validation(
-            &model.valid(),
-            dataset,
-            cfg.batch_size,
-            cfg.seq_len,
-            cfg.eval_batches,
-            eval_seed,
-            eval_device,
-        )?;
+        // Measure exact pre-wake baseline on the strictly disjoint Holdout Wake Gate half
+        let (val_loss_before, _fire_before, _w_zero_before, _eff_before) =
+            evaluate_holdout_wake_validation(
+                &model.valid(),
+                dataset,
+                cfg.batch_size,
+                cfg.seq_len,
+                cfg.eval_batches,
+                wake_seed,
+                eval_device,
+            )?;
 
         let has_bitlinear = !model.config().use_dense_baseline
             && (model.config().use_bitlinear_v_proj
@@ -1400,19 +2383,25 @@ pub(crate) fn run_sleep_cycle_inner(
         let mut step_weight_cache = StepWeightCache::new();
         let mut rng = StdRng::seed_from_u64(cfg.seed.wrapping_add((generation as u64) * 7919));
 
-        // 2. REM Phase: Structural Growth + Optional Dream Rollouts + Cold-Start Boosted Training
-        let dream_traces = if cfg.dream_rollouts > 0 {
-            generate_verified_dream_rollouts(
+        // 2. REM Phase: Structural Growth + Pure-Blood Dream Rollouts + Cold-Start Boosted Training
+        let (dream_traces, dream_purity_stats) = if cfg.dream_rollouts > 0 {
+            let raw_traces = generate_verified_dream_rollouts(
                 &model.valid(),
                 tokenizer,
                 cfg.dream_rollouts,
                 cfg.dream_temperature,
                 cfg.dream_max_tokens,
                 cfg.seed.wrapping_add((generation as u64) * 313),
-            )?
+            )?;
+            purity_guard.filter_dream_traces(raw_traces)
         } else {
-            Vec::new()
+            (Vec::new(), SleepPurityStats::default())
         };
+        total_purity_stats.merge(dream_purity_stats);
+        let mut gen_purity_stats = dream_purity_stats;
+        if generation == 1 {
+            gen_purity_stats.merge(aux_purity_stats);
+        }
         let dream_verified_count = dream_traces.len();
 
         let mut boosted_param_ids: Vec<ParamId> = Vec::new();
@@ -1512,13 +2501,13 @@ pub(crate) fn run_sleep_cycle_inner(
             }
 
             if rem_step % rem_eval_interval == 0 {
-                let (mut probe_val, probe_fire, probe_w_zero, _) = evaluate_validation(
+                let (mut probe_val, probe_fire, probe_w_zero, _) = evaluate_holdout_wake_validation(
                     &model.valid(),
                     dataset,
                     cfg.batch_size,
                     cfg.seq_len,
                     cfg.eval_batches,
-                    eval_seed,
+                    wake_seed,
                     eval_device,
                 )?;
                 if let NightmareFaultInjection::InjectValLossSpike { extra_loss } = fault_injection {
@@ -1587,13 +2576,13 @@ pub(crate) fn run_sleep_cycle_inner(
         }
 
         if aborted_nightmare.is_none() {
-            // 3b. Importance Profiling & Physical Pruning
-            let profile_batches = collect_validation_token_batches(
+            // 3b. Importance Profiling & Physical Pruning (strictly on First Half / Calibration slice)
+            let profile_batches = collect_calibration_token_batches(
                 dataset,
                 cfg.batch_size,
                 cfg.seq_len,
                 cfg.profile_batches,
-                eval_seed,
+                cal_seed,
                 eval_device,
             )?;
             let eval_snapshot = model.valid();
@@ -1731,6 +2720,9 @@ pub(crate) fn run_sleep_cycle_inner(
                 wake_promoted: false,
                 next_action: SleepAction::Stop,
                 dream_verified_traces: dream_verified_count,
+                purity_eval_contaminated_dropped: gen_purity_stats.eval_contaminated_dropped,
+                purity_unverified_l1_dropped: gen_purity_stats.unverified_l1_dropped,
+                purity_external_teacher_dropped: gen_purity_stats.external_teacher_dropped,
             };
             append_sleep_history(&cfg.ckpt_dir, &rec)?;
             generations.push(rec);
@@ -1741,15 +2733,16 @@ pub(crate) fn run_sleep_cycle_inner(
         }
 
         let eval_after_model = model.valid();
-        let (mut val_loss_after, fire_after, w_zero_after, eff_ops_after) = evaluate_validation(
-            &eval_after_model,
-            dataset,
-            cfg.batch_size,
-            cfg.seq_len,
-            cfg.eval_batches,
-            eval_seed,
-            eval_device,
-        )?;
+        let (mut val_loss_after, fire_after, w_zero_after, eff_ops_after) =
+            evaluate_holdout_wake_validation(
+                &eval_after_model,
+                dataset,
+                cfg.batch_size,
+                cfg.seq_len,
+                cfg.eval_batches,
+                wake_seed,
+                eval_device,
+            )?;
         if let NightmareFaultInjection::InjectValLossSpike { extra_loss } = fault_injection {
             val_loss_after += extra_loss;
         }
@@ -1784,6 +2777,9 @@ pub(crate) fn run_sleep_cycle_inner(
                 wake_promoted: false,
                 next_action: SleepAction::Stop,
                 dream_verified_traces: dream_verified_count,
+                purity_eval_contaminated_dropped: gen_purity_stats.eval_contaminated_dropped,
+                purity_unverified_l1_dropped: gen_purity_stats.unverified_l1_dropped,
+                purity_external_teacher_dropped: gen_purity_stats.external_teacher_dropped,
             };
             append_sleep_history(&cfg.ckpt_dir, &rec)?;
             generations.push(rec);
@@ -1883,6 +2879,9 @@ pub(crate) fn run_sleep_cycle_inner(
             wake_promoted,
             next_action,
             dream_verified_traces: dream_verified_count,
+            purity_eval_contaminated_dropped: gen_purity_stats.eval_contaminated_dropped,
+            purity_unverified_l1_dropped: gen_purity_stats.unverified_l1_dropped,
+            purity_external_teacher_dropped: gen_purity_stats.external_teacher_dropped,
         };
         append_sleep_history(&cfg.ckpt_dir, &rec)?;
         generations.push(rec);
@@ -1913,6 +2912,9 @@ pub(crate) fn run_sleep_cycle_inner(
         generations_promoted,
         history_path,
         exported_snnp_path,
+        total_eval_contaminated_dropped: total_purity_stats.eval_contaminated_dropped,
+        total_unverified_l1_dropped: total_purity_stats.unverified_l1_dropped,
+        total_external_teacher_dropped: total_purity_stats.external_teacher_dropped,
     })
 }
 
@@ -1925,6 +2927,9 @@ mod tests {
     use snn_model::{PackedSpikingRwkv, SpikingRwkvConfig};
 
     static SLEEP_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+    // Burn's NdArray CPU backend uses a process-global RNG seed; serialize E2E sleep tests
+    // so concurrent test threads cannot race on `device.seed(...)`.
+    static SLEEP_E2E_SEED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn temp_sleep_dir(prefix: &str) -> PathBuf {
         let id = SLEEP_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1981,6 +2986,7 @@ mod tests {
             ce_chunk_tokens: 64,
             export_packed: None,
             aux_jsonl: None,
+            eval_blocklist_path: None,
         }
     }
 
@@ -2208,6 +3214,9 @@ mod tests {
 
     #[test]
     fn sleep_e2e_three_generation_autonomous_cycle_grow_prune_depth_stop_and_snnp() {
+        let _seed_guard = SLEEP_E2E_SEED_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = temp_sleep_dir("e2e_3gen");
         let snnp_path = dir.join("grown_final.snnp");
         let (eval_dev, backend) = crate::select_inference_device();
@@ -2314,6 +3323,9 @@ mod tests {
 
     #[test]
     fn sleep_e2e_nightmare_rollback_preserves_master_checkpoint_bit_for_bit() {
+        let _seed_guard = SLEEP_E2E_SEED_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for (label, fault) in [
             ("nan_loss", NightmareFaultInjection::InjectNaNStepLoss),
             (
@@ -2416,5 +3428,286 @@ mod tests {
 
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn disjoint_validation_partitions_have_zero_overlapping_token_indices() {
+        // 1. Undersized buffers MUST return explicit errors rather than silently overlapping.
+        assert!(
+            split_validation_disjoint_ranges(0, 16).is_err(),
+            "empty val buffer must fail"
+        );
+        assert!(
+            split_validation_disjoint_ranges(33, 16).is_err(),
+            "33 tokens < 2 * (16 + 1) = 34 must fail"
+        );
+        assert!(
+            split_validation_disjoint_ranges(64, 0).is_err(),
+            "seq_len == 0 must fail"
+        );
+        assert!(
+            split_sft_validation_disjoint_ranges(0).is_err()
+                && split_sft_validation_disjoint_ranges(1).is_err(),
+            "SFT val split with < 2 samples must fail"
+        );
+        let sft_min = split_sft_validation_disjoint_ranges(2).expect("2 SFT val samples ok");
+        assert_eq!(
+            (sft_min.calibration_start, sft_min.calibration_end),
+            (0, 1)
+        );
+        assert_eq!((sft_min.holdout_start, sft_min.holdout_end), (1, 2));
+
+        // 2. Across minimal, odd, medium, and large buffer sizes + multiple generations & seeds,
+        //    the union of touched token indices `[start .. start + seq_len + 1)` for Calibration
+        //    and Holdout Wake Gate MUST have an empty intersection (0 overlapping indices).
+        let cases = [
+            (10usize, 4usize),    // exact minimum: 2 * (4 + 1) = 10
+            (34, 16),             // exact minimum: 2 * (16 + 1) = 34
+            (35, 16),             // odd minimum + 1
+            (128, 16),            // small test dataset
+            (513, 32),            // odd medium dataset
+            (1728, 16),           // E2E repeating corpus val size
+            (10_000, 64),         // large dataset
+        ];
+
+        for (total_val_tokens, seq_len) in cases {
+            let ranges = split_validation_disjoint_ranges(total_val_tokens, seq_len)
+                .expect("disjoint validation ranges");
+            assert_eq!(ranges.calibration_start, 0);
+            assert_eq!(ranges.calibration_end, ranges.holdout_start);
+            assert_eq!(ranges.holdout_end, total_val_tokens);
+
+            for base_seed in [42u64, 1337, 99_999] {
+                let wake_seed = derive_wake_holdout_seed(base_seed);
+                let wake_offsets = sample_disjoint_validation_start_offsets(
+                    total_val_tokens,
+                    seq_len,
+                    ValidationPartition::HoldoutWakeGate,
+                    64,
+                    wake_seed,
+                )
+                .expect("sample holdout offsets");
+                let mut wake_indices: HashSet<usize> = HashSet::new();
+                for &s in &wake_offsets {
+                    assert!(s >= ranges.holdout_start);
+                    assert!(s + seq_len < ranges.holdout_end);
+                    for idx in s..(s + seq_len + 1) {
+                        wake_indices.insert(idx);
+                    }
+                }
+                assert!(!wake_indices.is_empty());
+
+                for generation in 1..=8 {
+                    let cal_seed = derive_calibration_seed(base_seed, generation);
+                    assert_ne!(
+                        cal_seed, wake_seed,
+                        "cal_seed and wake_seed must be domain-separated"
+                    );
+                    let cal_offsets = sample_disjoint_validation_start_offsets(
+                        total_val_tokens,
+                        seq_len,
+                        ValidationPartition::Calibration,
+                        64,
+                        cal_seed,
+                    )
+                    .expect("sample calibration offsets");
+                    let mut cal_indices: HashSet<usize> = HashSet::new();
+                    for &s in &cal_offsets {
+                        assert!(s >= ranges.calibration_start);
+                        assert!(s + seq_len < ranges.calibration_end);
+                        for idx in s..(s + seq_len + 1) {
+                            cal_indices.insert(idx);
+                        }
+                    }
+                    assert!(!cal_indices.is_empty());
+                    let overlap = cal_indices.intersection(&wake_indices).count();
+                    assert_eq!(
+                        overlap, 0,
+                        "token-index overlap must be strictly 0 (total={total_val_tokens}, seq_len={seq_len}, seed={base_seed}, gen={generation})"
+                    );
+                }
+            }
+        }
+
+        // 3. End-to-end tensor check: tag val first half with token IDs in [10..50)
+        //    and val second half with token IDs in [150..190), proving `collect_calibration_token_batches`
+        //    NEVER reads any token from the Holdout Wake Gate half.
+        let mut all_tokens: Vec<u32> = vec![1; 400]; // 80% train
+        for i in 0..50u32 {
+            all_tokens.push(10 + (i % 40)); // val first half [0..50): values in [10..50)
+        }
+        for i in 0..50u32 {
+            all_tokens.push(150 + (i % 40)); // val second half [50..100): values in [150..190)
+        }
+        let lm_ds = TokenDataset::from_tokens(all_tokens, 256, 0.2).expect("synthetic dataset");
+        assert_eq!(lm_ds.val_len(), 100);
+        let ds = TrainingDataset::Lm(lm_ds);
+        let (eval_dev, _) = crate::select_inference_device();
+
+        let cal_batches = collect_calibration_token_batches(
+            &ds,
+            4,
+            16,
+            8,
+            derive_calibration_seed(42, 1),
+            &eval_dev,
+        )
+        .expect("collect calibration batches");
+        assert_eq!(cal_batches.len(), 8);
+        for batch in &cal_batches {
+            let vals: Vec<i64> = batch
+                .to_data()
+                .convert::<i64>()
+                .try_to_vec::<i64>()
+                .expect("calibration batch i64");
+            assert!(
+                vals.iter().all(|&tok| (10..50).contains(&tok)),
+                "calibration batch leaked token outside first half: {vals:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pure_blood_sleep_guard_blocks_eval80_unverified_l1_and_external_teacher_while_passing_verified_traces()
+    {
+        // 1. Verify Pure-Blood Sleep invariant rejects any external HTTP / LLM teacher endpoint.
+        let cfg = base_test_sleep_cfg(PathBuf::from("unused"));
+        const { assert!(!SLEEP_ALLOW_EXTERNAL_TEACHER); }
+        assert!(verify_pure_sleep_invariants(&cfg, None).is_ok());
+        assert!(
+            verify_pure_sleep_invariants(&cfg, Some("https://api.openai.com/v1/chat/completions"))
+                .is_err(),
+            "external HTTP teacher endpoint MUST be forbidden in nighttime Sleep"
+        );
+        assert!(
+            verify_pure_sleep_invariants(&cfg, Some("claude-sonnet-teacher")).is_err(),
+            "external LLM teacher MUST be forbidden in nighttime Sleep"
+        );
+
+        // 2. Build guard from representative eval_80 entries (and also verify real eval/eval_80.jsonl if present).
+        let eval80_sample_jsonl = concat!(
+            r#"{"id":"rust_01","expected_signature":"pub fn sum_even(nums: &[i64]) -> i64","prompt":"次のRust関数を実装してください。\nシグネチャ: `pub fn sum_even(nums: &[i64]) -> i64`\n仕様: スライス `nums` に含まれる偶数の合計を返します。","reference_solution":"pub fn sum_even(nums: &[i64]) -> i64 {\n    nums.iter().copied().filter(|x| x % 2 == 0).sum()\n}"}"#,
+            "\n",
+            r#"{"id":"math_01","prompt":"りんご1個120円を4個、みかん1個80円を6個買い、1000円札を1枚出しました。おつりは何円ですか？","reference_solution":"最終回答: 40"}"#,
+            "\n"
+        );
+        let guard = DreamReplayPurityGuard::from_jsonl_str(eval80_sample_jsonl)
+            .expect("parse eval_80 sample blocklist");
+        assert_eq!(guard.blocked_id_count(), 2);
+        assert!(guard.blocked_hash_count() >= 3);
+
+        // Also confirm auto-discovery loads the real `eval/eval_80.jsonl` (80 benchmark problems) when available.
+        let real_eval80_candidates = [
+            PathBuf::from(DEFAULT_EVAL_BLOCKLIST_PATH),
+            PathBuf::from("../../eval/eval_80.jsonl"),
+        ];
+        if let Some(real_path) = real_eval80_candidates.iter().find(|p| p.exists()) {
+            let real_guard =
+                DreamReplayPurityGuard::from_jsonl_file(real_path).expect("load real eval_80.jsonl");
+            assert_eq!(
+                real_guard.blocked_id_count(),
+                80,
+                "real eval_80.jsonl must register all 80 problem IDs"
+            );
+            let rust01_id_cand = SleepReplayCandidate {
+                id: Some("rust_01".to_string()),
+                user: Some("unrelated text".to_string()),
+                assistant: Some("ok".to_string()),
+                ..Default::default()
+            };
+            assert!(matches!(
+                real_guard.check_candidate(&rust01_id_cand),
+                Err(PurityRejection::EvalContaminatedId(_))
+            ));
+        }
+
+        // 3. Batch filter a mixed JSONL stream containing:
+        //    - 3 eval_80 contaminated items (by ID, by normalized text hash with different whitespace, and by embedded signature)
+        //    - 4 unverified L1 memory entries (`auto_salience`, `tier: "L1"`, `promoted: false`, `status: "unverified"`)
+        //    - 1 forbidden external teacher item (`teacher_model`)
+        //    - 3 pure verified deterministic traces (`calc`, `rustc` / L2 verified, clean verified SFT)
+        let mixed_replay_jsonl = [
+            // Eval contaminated #1: matches eval_80 by problem ID (`rust_01`)
+            r#"{"id":"rust_01","user":"Write a helper function","assistant":"fn helper() {}"}"#,
+            // Eval contaminated #2: NO id, matches `math_01` prompt by normalized text hash (extra spaces + newlines)
+            r#"{"user":"  りんご1個120円を4個、みかん1個80円を6個買い、1000円札を1枚出しました。\n\t おつりは何円ですか？  ","assistant":"40"}"#,
+            // Eval contaminated #3: embeds `expected_signature` of `rust_01` inside a wrapper prompt
+            r#"{"user":"Please implement pub fn sum_even(nums: &[i64]) -> i64 in Rust","assistant":"done"}"#,
+            // Unverified L1 #1: `source == "auto_salience"`
+            r#"{"user":"remember key","assistant":"val","source":"auto_salience","tier":"L1","verified":false}"#,
+            // Unverified L1 #2: `tier == "L1"`
+            r#"{"user":"scratchpad note","assistant":"temp","tier":"L1"}"#,
+            // Unverified L1 #3: `promoted == false`
+            r#"{"user":"candidate fact","assistant":"unpromoted","promoted":false}"#,
+            // Unverified L1 #4: `status == "unverified"`
+            r#"{"user":"draft note","assistant":"pending check","status":"unverified"}"#,
+            // External teacher #1: forbidden LLM teacher tag
+            r#"{"user":"explain lifetimes","assistant":"lifetimes track borrows","teacher_model":"external-frontier-llm"}"#,
+            // PURE #1: verified deterministic calc trace (L2 promoted)
+            r#"{"user":"19 + 23 =","assistant":"42","source":"verified_tool","tier":"L2","verified":true,"promoted":true,"verifier":"calc"}"#,
+            // PURE #2: verified deterministic rustc trace
+            r#"{"user":"Write a Rust helper fn add_one(x: i32) -> i32","assistant":"pub fn add_one(x: i32) -> i32 { x + 1 }","source":"rust_check","tier":"L2","verified":true,"promoted":true,"verifier":"rustc"}"#,
+            // PURE #3: clean verified trace without contamination
+            r#"{"user":"Compute 8 * 9 =","assistant":"72","verifier":"exact_rule"}"#,
+        ]
+        .join("\n");
+
+        let (clean_jsonl, stats) = guard
+            .filter_jsonl_str(&mixed_replay_jsonl)
+            .expect("filter mixed Sleep replay JSONL");
+
+        assert_eq!(
+            stats.eval_contaminated_dropped, 3,
+            "must drop all 3 eval_80 contaminated entries (by ID, normalized hash, and signature)"
+        );
+        assert_eq!(
+            stats.unverified_l1_dropped, 4,
+            "must drop all 4 unverified L1 / auto_salience / unpromoted entries"
+        );
+        assert_eq!(
+            stats.external_teacher_dropped, 1,
+            "must drop external teacher entry"
+        );
+        assert_eq!(
+            stats.accepted, 3,
+            "must pass all 3 pure verified deterministic traces"
+        );
+        let kept_lines: Vec<&str> = clean_jsonl.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(kept_lines.len(), 3);
+        assert!(clean_jsonl.contains("19 + 23 ="));
+        assert!(clean_jsonl.contains("fn add_one"));
+        assert!(clean_jsonl.contains("Compute 8 * 9 ="));
+        assert!(!clean_jsonl.contains("auto_salience"));
+        assert!(!clean_jsonl.contains("rust_01"));
+        assert!(!clean_jsonl.contains("りんご1個120円"));
+
+        // 4. Verify `GenerationRecord` serde backward compatibility (legacy JSON without `purity_*` fields).
+        let legacy_json = r#"{
+            "generation": 1,
+            "action": "GrowWidth",
+            "d_ffn_per_layer_before": [128, 128],
+            "d_ffn_per_layer_after": [160, 160],
+            "n_layers_before": 2,
+            "n_layers_after": 2,
+            "params_before": 100000,
+            "params_after": 110000,
+            "val_loss_before": 2.5,
+            "val_loss_after": 2.4,
+            "delta_val_loss": -0.1,
+            "width_survival": 0.75,
+            "depth_contribution": null,
+            "fire_rate": 0.12,
+            "w_zero": 0.35,
+            "eff_ops": 0.15,
+            "nightmare": null,
+            "wake_promoted": true,
+            "next_action": "GrowDepth"
+        }"#;
+        let parsed: GenerationRecord =
+            serde_json::from_str(legacy_json).expect("legacy GenerationRecord must deserialize");
+        assert_eq!(parsed.dream_verified_traces, 0);
+        assert_eq!(parsed.purity_eval_contaminated_dropped, 0);
+        assert_eq!(parsed.purity_unverified_l1_dropped, 0);
+        assert_eq!(parsed.purity_external_teacher_dropped, 0);
     }
 }

@@ -20,6 +20,9 @@ pub use bit_linear::{
     Int8BitLinearConfig, PackedBitLinear, PackedInt8BitLinear,
 };
 pub use cpu_fast_engine::{CpuProfileAccumulator, CpuStepProfile, FastPackedSpikingRwkv};
+pub use gpu_fast_engine::{
+    FastGpuSpikingRwkv, GpuProfileAccumulator, GpuRwkvState, GpuStepProfile,
+};
 pub use presets::{
     BITPLANE_CHANNEL_ALIGN, FastVramOptions, GpuFitStatus, InferenceFootprint, ModelPreset,
     ModelPresetSpec, PRESET_MAX_SPIKE_LEVEL, PRESET_VOCAB_SIZE, ParamBreakdown, TargetGpuVerdict,
@@ -201,6 +204,210 @@ impl AmpPolicy {
     }
 }
 
+/// Input-channel sparsity masking mode applied immediately before `ChannelMix.k_proj`
+/// for zero-training quality verification (`int8-zero`, `teal`, `wina`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CmixKPruneMode {
+    /// Disabled (zero runtime overhead bypass).
+    #[default]
+    None,
+    /// Zeroes input channels whose per-token AbsMax INT8 quantization equals `0i8`
+    /// (bit-for-bit invariant against unmasked `Int8BitLinear`).
+    Int8Zero,
+    /// TEAL-style magnitude pruning: keeps top `(1 - sparsity)` channels by `|x_i|`.
+    Teal,
+    /// WINA-style weight-informed activation pruning: keeps top `(1 - sparsity)` channels by
+    /// `|x_i| * ||W_k[:, i]||_2` precomputed from `ChannelMix.k_proj` at load time.
+    Wina,
+}
+
+impl CmixKPruneMode {
+    /// Canonical lowercase kebab-case label (`"none"`, `"int8-zero"`, `"teal"`, `"wina"`).
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Int8Zero => "int8-zero",
+            Self::Teal => "teal",
+            Self::Wina => "wina",
+        }
+    }
+
+    /// Parses a pruning mode from CLI/config string (case-insensitive, trimmed).
+    /// Accepts `"none"`, `"int8-zero"`, `"int8_zero"`, `"teal"`, and `"wina"`.
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "int8-zero" | "int8_zero" => Some(Self::Int8Zero),
+            "teal" => Some(Self::Teal),
+            "wina" => Some(Self::Wina),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CmixKPruneMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Runtime configuration for `ChannelMix.k_proj` input-sparsity mask evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CmixKPruneConfig {
+    /// Masking policy (`None` bypasses with zero overhead).
+    #[serde(default)]
+    pub mode: CmixKPruneMode,
+    /// Target fraction of input channels zeroed in `[0.0, 1.0)` for `Teal` / `Wina`.
+    #[serde(default)]
+    pub sparsity: f32,
+}
+
+impl Default for CmixKPruneConfig {
+    fn default() -> Self {
+        Self {
+            mode: CmixKPruneMode::None,
+            sparsity: 0.0,
+        }
+    }
+}
+
+impl CmixKPruneConfig {
+    /// Creates a new [`CmixKPruneConfig`].
+    #[inline]
+    pub fn new(mode: CmixKPruneMode, sparsity: f32) -> Self {
+        Self { mode, sparsity }
+    }
+
+    /// Returns `true` when runtime masking is active (`Int8Zero`, or `Teal`/`Wina` with `sparsity > 0.0`).
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        match self.mode {
+            CmixKPruneMode::None => false,
+            CmixKPruneMode::Int8Zero => true,
+            CmixKPruneMode::Teal | CmixKPruneMode::Wina => self.sparsity > 0.0,
+        }
+    }
+
+    /// Validates that `sparsity` is finite and strictly inside `[0.0, 1.0)`.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.sparsity.is_finite() || !(0.0..1.0).contains(&self.sparsity) {
+            return Err(format!(
+                "invalid cmix_k_prune sparsity {} (expected finite value in [0.0, 1.0))",
+                self.sparsity
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Computes per-input-channel weight L2 norms `col_norm[i]` (`len == d_in`) of a packed
+/// `ChannelMix.k_proj` projection for [`CmixKPruneMode::Wina`].
+pub(crate) fn compute_cont_proj_col_norms(proj: &PackedContProj) -> Vec<f32> {
+    match proj {
+        PackedContProj::Int8Bit(b) => {
+            let d_in = b.d_in();
+            let d_out = b.d_out();
+            let wpc = b.words_per_col();
+            let pos = b.pos_masks();
+            let neg = b.neg_masks();
+            let gamma = b.gamma();
+            let mut nnz = vec![0u32; d_in];
+            for j in 0..d_out {
+                let base = j * wpc;
+                for w in 0..wpc {
+                    let mut mask = pos[base + w] | neg[base + w];
+                    let i_base = w * 32;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        let i = i_base + bit;
+                        if i < d_in {
+                            nnz[i] += 1;
+                        }
+                        mask &= mask - 1;
+                    }
+                }
+            }
+            nnz.into_iter()
+                .map(|c| (c as f32).sqrt() * gamma)
+                .collect()
+        }
+        PackedContProj::Dense(lin) => {
+            let mut norms = vec![0.0_f32; lin.d_in];
+            for (i, dst) in norms.iter_mut().enumerate() {
+                let row = &lin.weight[i * lin.d_out..(i + 1) * lin.d_out];
+                let sq: f32 = row.iter().map(|&w| w * w).sum();
+                *dst = sq.sqrt();
+            }
+            norms
+        }
+    }
+}
+
+/// Applies a [`CmixKPruneConfig`] input-sparsity mask in-place to `x` (`len == d_model`)
+/// immediately before `ChannelMix.k_proj`.
+///
+/// Returns the number of entries explicitly zeroed by the mask.
+pub fn apply_cmix_k_prune_mask(
+    x: &mut [f32],
+    cfg: CmixKPruneConfig,
+    wina_col_norms: Option<&[f32]>,
+) -> usize {
+    if !cfg.is_enabled() || x.is_empty() {
+        return 0;
+    }
+    match cfg.mode {
+        CmixKPruneMode::None => 0,
+        CmixKPruneMode::Int8Zero => {
+            let alpha = x
+                .iter()
+                .fold(0.0_f32, |m, &v| m.max(v.abs()))
+                .max(INT8_ACT_EPS);
+            let mut zeroed = 0usize;
+            for v in x.iter_mut() {
+                let q = ((*v * INT8_ACT_QMAX) / alpha)
+                    .round_ties_even()
+                    .clamp(-128.0_f32, 127.0_f32) as i8;
+                if q == 0 {
+                    *v = 0.0_f32;
+                    zeroed += 1;
+                }
+            }
+            zeroed
+        }
+        CmixKPruneMode::Teal | CmixKPruneMode::Wina => {
+            let n = x.len();
+            let n_zero = ((cfg.sparsity as f64) * (n as f64)).floor() as usize;
+            let n_zero = n_zero.min(n);
+            if n_zero == 0 {
+                return 0;
+            }
+            let mut scored: Vec<(f32, usize)> = if matches!(cfg.mode, CmixKPruneMode::Wina) {
+                let norms = wina_col_norms
+                    .expect("WINA pruning requires precomputed ChannelMix.k_proj column norms");
+                assert_eq!(norms.len(), n);
+                x.iter()
+                    .zip(norms.iter())
+                    .enumerate()
+                    .map(|(i, (&v, &cn))| (v.abs() * cn, i))
+                    .collect()
+            } else {
+                x.iter().enumerate().map(|(i, &v)| (v.abs(), i)).collect()
+            };
+            if n_zero < n {
+                scored.select_nth_unstable_by(n_zero, |a, b| {
+                    a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+                });
+            }
+            for &(_, idx) in &scored[..n_zero] {
+                x[idx] = 0.0_f32;
+            }
+            n_zero
+        }
+    }
+}
+
 /// Top-level configuration for [`SpikingRwkv`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpikingRwkvConfig {
@@ -252,6 +459,13 @@ pub struct SpikingRwkvConfig {
     /// Defaults to `false` for backward compatibility.
     #[serde(default)]
     pub use_dense_baseline: bool,
+    /// P0 ablation mode: Non-Spiking Ternary RWKV. When `true` (and `use_dense_baseline == false`),
+    /// keeps ALL ternary weight quantization `{-1, 0, +1}` intact while replacing LIF spiking in
+    /// both `SpikingTimeMix` and `SpikingChannelMix` with continuous `silu` activation and routing
+    /// `o_proj` and `v_proj` through `Int8BitLinear` instead of binary-spike `BitLinear`.
+    /// Defaults to `false` for 100% backward compatibility.
+    #[serde(default)]
+    pub no_spike_ternary: bool,
     /// Fixed-Anchor Multiscale Decay: when `true`, `SpikingTimeMix::time_decay_raw` stores
     /// learnable deltas around the fixed multiscale anchor `w_c = -0.37 .. -5.50`
     /// (`effective_w_c = base_w_c + delta_c`), so AdamW weight decay pulls deltas toward `0`
@@ -277,6 +491,9 @@ pub struct SpikingRwkvConfig {
     pub d_ffn_per_layer: Option<Vec<usize>>,
 }
 
+/// Convenient crate-root alias for [`SpikingRwkvConfig`].
+pub type RwkvConfig = SpikingRwkvConfig;
+
 impl Default for SpikingRwkvConfig {
     fn default() -> Self {
         Self::new(256, 256, 4)
@@ -300,6 +517,7 @@ impl SpikingRwkvConfig {
             tie_embeddings: false,
             grad_checkpoint: false,
             use_dense_baseline: false,
+            no_spike_ternary: false,
             anchored_decay: false,
             mixed_precision_bf16: false,
             d_ffn_per_layer: None,
@@ -365,6 +583,20 @@ impl SpikingRwkvConfig {
     pub fn with_dense_baseline(mut self, enabled: bool) -> Self {
         self.use_dense_baseline = enabled;
         self
+    }
+
+    /// Enables or disables Non-Spiking Ternary RWKV ablation mode (`silu` + `Int8BitLinear` on
+    /// `o_proj`/`v_proj`, preserving all ternary weights `{-1, 0, +1}`).
+    pub fn with_no_spike_ternary(mut self, enabled: bool) -> Self {
+        self.no_spike_ternary = enabled;
+        self
+    }
+
+    /// Returns `true` when Non-Spiking Ternary RWKV mode is active
+    /// (`no_spike_ternary == true && !use_dense_baseline`).
+    #[inline]
+    pub const fn is_no_spike_ternary(&self) -> bool {
+        self.no_spike_ternary && !self.use_dense_baseline
     }
 
     /// Enables or disables Fixed-Anchor Multiscale Decay (`anchored_decay`).
@@ -869,15 +1101,18 @@ pub(crate) fn build_decay_diagnostics_report(
     }
 }
 
-/// Projection layer accepting LIF spikes, configurable between ternary [`BitLinear`]
-/// and dense [`Linear`] for ablation studies.
+/// Projection layer accepting LIF spikes (or continuous SiLU activations under
+/// `no_spike_ternary`), configurable between ternary [`BitLinear`], ternary continuous
+/// [`Int8BitLinear`], and dense [`Linear`] for ablation studies.
 ///
 /// Uses explicit `Option` slots so Burn's `SafetensorsStore` snapshot keys remain
 /// deterministic and flat across checkpoint save/load roundtrips.
 #[derive(Module, Debug)]
 pub struct SpikeProj {
-    /// Ternary BitNet b1.58 projection (active when `use_bitlinear == true`).
+    /// Ternary BitNet b1.58 spike projection (active when `use_bitlinear && !no_spike_ternary`).
     pub bit: Option<BitLinear>,
+    /// Ternary BitNet b1.58 INT8-activation projection (active when `use_bitlinear && no_spike_ternary`).
+    pub int8_bit: Option<Int8BitLinear>,
     /// Dense FP32 linear projection (active when `use_bitlinear == false`).
     pub dense: Option<Linear>,
     #[module(skip)]
@@ -889,9 +1124,30 @@ pub struct SpikeProj {
 impl SpikeProj {
     /// Initializes either a [`BitLinear`] or a bias-free [`Linear`] projection.
     pub fn new(d_in: usize, d_out: usize, use_bitlinear: bool, device: &Device) -> Self {
-        if use_bitlinear {
+        Self::new_with_mode(d_in, d_out, use_bitlinear, false, device)
+    }
+
+    /// Initializes a [`SpikeProj`] as [`BitLinear`], [`Int8BitLinear`] (when `use_bitlinear && use_int8_bitlinear`),
+    /// or bias-free dense [`Linear`].
+    pub fn new_with_mode(
+        d_in: usize,
+        d_out: usize,
+        use_bitlinear: bool,
+        use_int8_bitlinear: bool,
+        device: &Device,
+    ) -> Self {
+        if use_bitlinear && use_int8_bitlinear {
+            Self {
+                bit: None,
+                int8_bit: Some(Int8BitLinear::new(d_in, d_out, device)),
+                dense: None,
+                d_in,
+                d_out,
+            }
+        } else if use_bitlinear {
             Self {
                 bit: Some(BitLinear::new(d_in, d_out, device)),
+                int8_bit: None,
                 dense: None,
                 d_in,
                 d_out,
@@ -899,6 +1155,7 @@ impl SpikeProj {
         } else {
             Self {
                 bit: None,
+                int8_bit: None,
                 dense: Some(
                     LinearConfig::new(d_in, d_out)
                         .with_bias(false)
@@ -910,10 +1167,17 @@ impl SpikeProj {
         }
     }
 
-    /// Returns `true` if this projection uses [`BitLinear`].
+    /// Returns `true` if this projection uses ternary weights ([`BitLinear`] or [`Int8BitLinear`]).
     #[inline]
     pub fn is_bitlinear(&self) -> bool {
-        self.bit.is_some()
+        self.bit.is_some() || self.int8_bit.is_some()
+    }
+
+    /// Returns `true` if this projection uses continuous-activation [`Int8BitLinear`]
+    /// (`no_spike_ternary` mode).
+    #[inline]
+    pub fn is_int8_bitlinear(&self) -> bool {
+        self.int8_bit.is_some()
     }
 
     /// Returns total number of weight parameters (`d_in * d_out`).
@@ -936,15 +1200,18 @@ impl SpikeProj {
         if let Some(bit) = &self.bit {
             let (y, wz) = bit.forward_3d_with_zero_tensor_precision(x, use_bf16);
             (y, Some(wz))
+        } else if let Some(int8_bit) = &self.int8_bit {
+            let (y, wz) = int8_bit.forward_3d_with_zero_tensor_precision(x, use_bf16);
+            (y, Some(wz))
         } else if let Some(dense) = &self.dense {
             (linear_forward_precision(dense, x, use_bf16), None)
         } else {
-            unreachable!("SpikeProj must hold either bit or dense")
+            unreachable!("SpikeProj must hold bit, int8_bit, or dense")
         }
     }
 
     /// Fast training sequence forward `[B, T, d_in] -> ([B, T, d_out], Option<w_zero_tensor>)`
-    /// using [`StepWeightCache`] when `self.bit` is active.
+    /// using [`StepWeightCache`] when `self.bit` or `self.int8_bit` is active.
     pub fn forward_3d_fast(
         &self,
         x: Tensor<3>,
@@ -954,10 +1221,13 @@ impl SpikeProj {
         if let Some(bit) = &self.bit {
             let (y, wz) = bit.forward_3d_fast(x, cache, use_bf16);
             (y, Some(wz))
+        } else if let Some(int8_bit) = &self.int8_bit {
+            let (y, wz) = int8_bit.forward_3d_fast(x, cache, use_bf16);
+            (y, Some(wz))
         } else if let Some(dense) = &self.dense {
             (linear_forward_precision(dense, x, use_bf16), None)
         } else {
-            unreachable!("SpikeProj must hold either bit or dense")
+            unreachable!("SpikeProj must hold bit, int8_bit, or dense")
         }
     }
 
@@ -970,20 +1240,24 @@ impl SpikeProj {
     pub fn forward_2d_precision(&self, x: Tensor<2>, use_bf16: bool) -> Tensor<2> {
         if let Some(bit) = &self.bit {
             bit.forward_2d_precision(x, use_bf16)
+        } else if let Some(int8_bit) = &self.int8_bit {
+            int8_bit.forward_2d_precision(x, use_bf16)
         } else if let Some(dense) = &self.dense {
             linear_forward_precision(dense, x, use_bf16)
         } else {
-            unreachable!("SpikeProj must hold either bit or dense")
+            unreachable!("SpikeProj must hold bit, int8_bit, or dense")
         }
     }
 
     fn to_packed(&self) -> PackedSpikeProj {
         if let Some(bit) = &self.bit {
             PackedSpikeProj::Bit(PackedBitLinear::from_bit_linear(bit))
+        } else if let Some(int8_bit) = &self.int8_bit {
+            PackedSpikeProj::Int8Bit(PackedInt8BitLinear::from_int8_bit_linear(int8_bit))
         } else if let Some(dense) = &self.dense {
             PackedSpikeProj::Dense(CpuLinear::from_burn_linear(dense))
         } else {
-            unreachable!("SpikeProj must hold either bit or dense")
+            unreachable!("SpikeProj must hold bit, int8_bit, or dense")
         }
     }
 }
@@ -1191,6 +1465,10 @@ pub struct SpikingTimeMix {
     /// When `true`, replaces LIF spiking with continuous `silu` for dense RWKV baseline ablation.
     #[module(skip)]
     pub use_dense_baseline: bool,
+    /// When `true` (and `!use_dense_baseline`), replaces LIF spiking with continuous `silu`
+    /// while preserving ternary weights (`o_proj` uses `Int8BitLinear`).
+    #[module(skip)]
+    pub no_spike_ternary: bool,
     /// When `true`, `time_decay_raw` stores learnable deltas around `multiscale_decay_raw_vec(d_model)`.
     #[module(skip)]
     pub anchored_decay: bool,
@@ -1320,6 +1598,36 @@ impl SpikingTimeMix {
         anchored_decay: bool,
         device: &Device,
     ) -> Self {
+        Self::new_with_ablation_options(
+            d_model,
+            lif,
+            use_bitlinear_o_proj,
+            use_bitlinear_all,
+            use_dynamic_decay,
+            decay_lora_rank,
+            use_dense_baseline,
+            false,
+            anchored_decay,
+            device,
+        )
+    }
+
+    /// Initializes a [`SpikingTimeMix`] layer with full TerSpike v2 + P0 ablation options
+    /// (`use_dense_baseline`, `no_spike_ternary`, and `anchored_decay`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_ablation_options(
+        d_model: usize,
+        lif: LifConfig,
+        use_bitlinear_o_proj: bool,
+        use_bitlinear_all: bool,
+        use_dynamic_decay: bool,
+        decay_lora_rank: usize,
+        use_dense_baseline: bool,
+        no_spike_ternary: bool,
+        anchored_decay: bool,
+        device: &Device,
+    ) -> Self {
+        let effective_no_spike_ternary = no_spike_ternary && !use_dense_baseline;
         let effective_bitlinear_o = use_bitlinear_o_proj && !use_dense_baseline;
         let effective_bitlinear_all = use_bitlinear_all && !use_dense_baseline;
         lif.validate();
@@ -1407,7 +1715,13 @@ impl SpikingTimeMix {
                     None,
                 )
             };
-        let o_proj = SpikeProj::new(d_model, d_model, effective_bitlinear_o, device);
+        let o_proj = SpikeProj::new_with_mode(
+            d_model,
+            d_model,
+            effective_bitlinear_o,
+            effective_no_spike_ternary,
+            device,
+        );
 
         Self {
             time_decay_raw,
@@ -1427,6 +1741,7 @@ impl SpikingTimeMix {
             lif,
             d_model,
             use_dense_baseline,
+            no_spike_ternary: effective_no_spike_ternary,
             anchored_decay,
             mixed_precision_bf16: false,
         }
@@ -1563,7 +1878,7 @@ impl SpikingTimeMix {
             state_seq * norm_scale
         };
 
-        let (act, fire_rate_tensor) = if self.use_dense_baseline {
+        let (act, fire_rate_tensor) = if self.use_dense_baseline || self.no_spike_ternary {
             (silu(lif_in), Tensor::<1>::ones([1], &device))
         } else {
             let spikes = fused_lif_forward_seq(lif_in, &self.lif);
@@ -1661,7 +1976,7 @@ impl SpikingTimeMix {
             state_seq * norm_scale
         };
 
-        let (act, fire_rate_tensor) = if self.use_dense_baseline {
+        let (act, fire_rate_tensor) = if self.use_dense_baseline || self.no_spike_ternary {
             let inner_dev = x.clone().without_autodiff().device();
             (silu(lif_in), Tensor::<1>::ones([1], &inner_dev))
         } else {
@@ -1742,9 +2057,10 @@ impl SpikingTimeMix {
             (next_state, lif_in)
         };
 
-        let (act, next_lif_v, fire_rate_tensor) = if self.use_dense_baseline {
-            (silu(lif_in), lif_v, Tensor::<1>::ones([1], &device))
-        } else {
+        let (act, next_lif_v, fire_rate_tensor) =
+            if self.use_dense_baseline || self.no_spike_ternary {
+                (silu(lif_in), lif_v, Tensor::<1>::ones([1], &device))
+            } else {
             let (spikes, next_v) = lif_step(lif_in, lif_v, &self.lif);
             let fr = firing_rate_tensor(&spikes).cast(FloatDType::F32);
             (spikes, next_v, fr)
@@ -1797,6 +2113,10 @@ pub struct SpikingChannelMix {
     /// When `true`, replaces LIF spiking with continuous `relu(x)^2` for dense RWKV baseline ablation.
     #[module(skip)]
     pub use_dense_baseline: bool,
+    /// When `true` (and `!use_dense_baseline`), replaces LIF spiking with continuous `silu`
+    /// while preserving ternary weights (`v_proj` uses `Int8BitLinear`).
+    #[module(skip)]
+    pub no_spike_ternary: bool,
     /// When `true`, enables BF16 mixed-precision autocast on matmuls and FFN LIF activations.
     #[module(skip)]
     pub mixed_precision_bf16: bool,
@@ -1871,6 +2191,32 @@ impl SpikingChannelMix {
         use_dense_baseline: bool,
         device: &Device,
     ) -> Self {
+        Self::new_with_ablation_options(
+            d_model,
+            d_ffn,
+            lif,
+            use_bitlinear_v_proj,
+            use_bitlinear_all,
+            use_dense_baseline,
+            false,
+            device,
+        )
+    }
+
+    /// Initializes a [`SpikingChannelMix`] layer with full TerSpike v2 + P0 ablation options
+    /// (`use_dense_baseline` and `no_spike_ternary`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_ablation_options(
+        d_model: usize,
+        d_ffn: usize,
+        lif: LifConfig,
+        use_bitlinear_v_proj: bool,
+        use_bitlinear_all: bool,
+        use_dense_baseline: bool,
+        no_spike_ternary: bool,
+        device: &Device,
+    ) -> Self {
+        let effective_no_spike_ternary = no_spike_ternary && !use_dense_baseline;
         let effective_bitlinear_v = use_bitlinear_v_proj && !use_dense_baseline;
         let effective_bitlinear_all = use_bitlinear_all && !use_dense_baseline;
         lif.validate();
@@ -1899,7 +2245,13 @@ impl SpikingChannelMix {
                 None,
             )
         };
-        let v_proj = SpikeProj::new(d_ffn, d_model, effective_bitlinear_v, device);
+        let v_proj = SpikeProj::new_with_mode(
+            d_ffn,
+            d_model,
+            effective_bitlinear_v,
+            effective_no_spike_ternary,
+            device,
+        );
 
         Self {
             time_mix_k,
@@ -1913,6 +2265,7 @@ impl SpikingChannelMix {
             d_model,
             d_ffn,
             use_dense_baseline,
+            no_spike_ternary: effective_no_spike_ternary,
             mixed_precision_bf16: false,
         }
     }
@@ -1948,6 +2301,8 @@ impl SpikingChannelMix {
         let (k, k_wz) = forward_cont_3d_precision(&self.k_proj, &self.k_proj_bit, xk, use_bf16);
         let (act, fire_rate_tensor) = if self.use_dense_baseline {
             (relu(k).powi_scalar(2), Tensor::<1>::ones([1], &device))
+        } else if self.no_spike_ternary {
+            (silu(k), Tensor::<1>::ones([1], &device))
         } else {
             let spikes = fused_lif_forward_seq(k, &self.lif);
             let fr = firing_rate_tensor(&spikes).cast(FloatDType::F32);
@@ -1997,6 +2352,22 @@ impl SpikingChannelMix {
                 .into_data()
                 .try_to_vec::<f32>()
                 .expect("dense channel fire_sum must convert to Vec<f32>");
+            (a, counts)
+        } else if self.no_spike_ternary {
+            let a = silu(k);
+            let counts = a
+                .clone()
+                .detach()
+                .abs()
+                .greater_elem(0.0)
+                .float()
+                .cast(FloatDType::F32)
+                .sum_dim(0)
+                .sum_dim(1)
+                .reshape([self.d_ffn])
+                .into_data()
+                .try_to_vec::<f32>()
+                .expect("no_spike_ternary channel fire_sum must convert to Vec<f32>");
             (a, counts)
         } else {
             let spikes = fused_lif_forward_seq(k, &self.lif);
@@ -2054,6 +2425,9 @@ impl SpikingChannelMix {
         let (act, fire_rate_tensor) = if self.use_dense_baseline {
             let inner_dev = x.clone().without_autodiff().device();
             (relu(k).powi_scalar(2), Tensor::<1>::ones([1], &inner_dev))
+        } else if self.no_spike_ternary {
+            let inner_dev = x.clone().without_autodiff().device();
+            (silu(k), Tensor::<1>::ones([1], &inner_dev))
         } else {
             let spikes = fused_lif_forward_seq(k, &self.lif);
             let fr = firing_rate_tensor(&spikes.clone().without_autodiff()).cast(FloatDType::F32);
@@ -2098,6 +2472,8 @@ impl SpikingChannelMix {
             .cast(FloatDType::F32);
         let (act, next_lif_v, fire_rate_tensor) = if self.use_dense_baseline {
             (relu(k).powi_scalar(2), lif_v, Tensor::<1>::ones([1], &device))
+        } else if self.no_spike_ternary {
+            (silu(k), lif_v, Tensor::<1>::ones([1], &device))
         } else {
             let (spikes, next_v) = lif_step(k, lif_v, &self.lif);
             let fr = firing_rate_tensor(&spikes).cast(FloatDType::F32);
@@ -2169,7 +2545,7 @@ impl SpikingRwkvBlock {
         device: &Device,
     ) -> Self {
         let d_model = config.d_model;
-        let mut time_mix = SpikingTimeMix::new_with_all_options(
+        let mut time_mix = SpikingTimeMix::new_with_ablation_options(
             d_model,
             config.lif.clone(),
             config.use_bitlinear_o_proj,
@@ -2177,17 +2553,19 @@ impl SpikingRwkvBlock {
             config.use_dynamic_decay,
             config.decay_lora_rank,
             config.use_dense_baseline,
+            config.no_spike_ternary,
             config.anchored_decay,
             device,
         );
         time_mix.mixed_precision_bf16 = config.mixed_precision_bf16;
-        let mut channel_mix = SpikingChannelMix::new_with_options(
+        let mut channel_mix = SpikingChannelMix::new_with_ablation_options(
             d_model,
             d_ffn,
             config.lif.clone(),
             config.use_bitlinear_v_proj,
             config.use_bitlinear_all,
             config.use_dense_baseline,
+            config.no_spike_ternary,
             device,
         );
         channel_mix.mixed_precision_bf16 = config.mixed_precision_bf16;
@@ -3262,6 +3640,7 @@ impl CpuLayerNorm {
 #[derive(Clone, Debug)]
 pub(crate) enum PackedSpikeProj {
     Bit(PackedBitLinear),
+    Int8Bit(PackedInt8BitLinear),
     Dense(CpuLinear),
 }
 
@@ -3275,14 +3654,21 @@ impl PackedSpikeProj {
                     packed.forward_spikes(spikes, max_spike_level)
                 }
             }
+            Self::Int8Bit(packed) => packed.forward_packed_int8(spikes),
             Self::Dense(dense) => dense.forward_vec(spikes),
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_int8_bit(&self) -> bool {
+        matches!(self, Self::Int8Bit(_))
     }
 
     #[inline]
     fn num_params(&self) -> usize {
         match self {
             Self::Bit(packed) => packed.d_in() * packed.d_out(),
+            Self::Int8Bit(packed) => packed.d_in() * packed.d_out(),
             Self::Dense(dense) => dense.num_params(),
         }
     }
@@ -3291,6 +3677,7 @@ impl PackedSpikeProj {
     fn ternary_params(&self) -> usize {
         match self {
             Self::Bit(packed) => packed.d_in() * packed.d_out(),
+            Self::Int8Bit(packed) => packed.d_in() * packed.d_out(),
             Self::Dense(_) => 0,
         }
     }
@@ -3299,6 +3686,7 @@ impl PackedSpikeProj {
     fn packed_bytes(&self) -> usize {
         match self {
             Self::Bit(packed) => packed.packed_bytes(),
+            Self::Int8Bit(packed) => packed.packed_bytes(),
             Self::Dense(_) => 0,
         }
     }
@@ -3307,6 +3695,9 @@ impl PackedSpikeProj {
     fn weight_zero_info(&self) -> Option<(f32, usize)> {
         match self {
             Self::Bit(packed) => Some((packed.weight_zero_ratio(), packed.d_in() * packed.d_out())),
+            Self::Int8Bit(packed) => {
+                Some((packed.weight_zero_ratio(), packed.d_in() * packed.d_out()))
+            }
             Self::Dense(_) => None,
         }
     }
@@ -3640,6 +4031,10 @@ pub struct PackedSpikingRwkv {
     pub(crate) ln_out: CpuLayerNorm,
     /// Untied LM head (`None` when `config.tie_embeddings == true`, reusing `embed_weight`).
     pub(crate) lm_head: Option<CpuLinear>,
+    /// Runtime `ChannelMix.k_proj` input-sparsity mask verification hook (default: `None`).
+    pub(crate) cmix_k_prune: CmixKPruneConfig,
+    /// Precomputed per-layer `ChannelMix.k_proj` input-column L2 norms for WINA masking.
+    pub(crate) cmix_k_col_norms: Vec<Vec<f32>>,
 }
 
 impl PackedSpikingRwkv {
@@ -3653,7 +4048,7 @@ impl PackedSpikingRwkv {
             .try_to_vec::<f32>()
             .expect("Embedding weight must convert to Vec<f32>");
 
-        let blocks = model
+        let blocks: Vec<PackedRwkvBlock> = model
             .blocks
             .iter()
             .map(|b| {
@@ -3752,13 +4147,34 @@ impl PackedSpikingRwkv {
         let ln_out = CpuLayerNorm::from_burn_layer_norm(&model.ln_out);
         let lm_head = model.lm_head.as_ref().map(CpuLinear::from_burn_linear);
 
+        let cmix_k_col_norms: Vec<Vec<f32>> = blocks
+            .iter()
+            .map(|b| compute_cont_proj_col_norms(&b.channel_mix.k_proj))
+            .collect();
+
         Self {
             config: model.config.clone(),
             embed_weight,
             blocks,
             ln_out,
             lm_head,
+            cmix_k_prune: CmixKPruneConfig::default(),
+            cmix_k_col_norms,
         }
+    }
+
+    /// Configures the runtime `ChannelMix.k_proj` input-sparsity mask verification hook.
+    pub fn set_cmix_k_prune_config(&mut self, cfg: CmixKPruneConfig) {
+        if let Err(msg) = cfg.validate() {
+            panic!("{msg}");
+        }
+        self.cmix_k_prune = cfg;
+    }
+
+    /// Returns the active `ChannelMix.k_proj` input-sparsity mask configuration.
+    #[inline]
+    pub fn cmix_k_prune_config(&self) -> CmixKPruneConfig {
+        self.cmix_k_prune
     }
 
     /// Returns a reference to the model configuration.
@@ -4197,12 +4613,19 @@ impl PackedSpikingRwkv {
             Some(read_cpu_linear(&mut r, d_model, vocab_size)?)
         };
 
+        let cmix_k_col_norms: Vec<Vec<f32>> = blocks
+            .iter()
+            .map(|b| compute_cont_proj_col_norms(&b.channel_mix.k_proj))
+            .collect();
+
         Ok(Self {
             config,
             embed_weight,
             blocks,
             ln_out,
             lm_head,
+            cmix_k_prune: CmixKPruneConfig::default(),
+            cmix_k_col_norms,
         })
     }
 
@@ -4273,7 +4696,12 @@ impl PackedSpikingRwkv {
         let mut time_spikes = vec![0.0f32; d_model];
         let mut chan_spikes = vec![0.0f32; max_d_ffn];
 
-        for (block, layer_state) in self.blocks.iter().zip(state.layers.iter_mut()) {
+        let use_tm_silu = self.config.use_dense_baseline || self.config.no_spike_ternary;
+        let use_cm_silu = self.config.is_no_spike_ternary();
+
+        for (layer_idx, (block, layer_state)) in
+            self.blocks.iter().zip(state.layers.iter_mut()).enumerate()
+        {
             // 1. SpikingTimeMix
             let h1 = block.ln1.forward_vec(&x);
             let tm = &block.time_mix;
@@ -4316,7 +4744,7 @@ impl PackedSpikingRwkv {
                 let t_lif = Instant::now();
                 for c in 0..d_model {
                     let lif_in = lif_in_buf[c];
-                    if self.config.use_dense_baseline {
+                    if use_tm_silu {
                         time_spikes[c] = lif_in * sigmoid_f32(lif_in);
                         active_spikes += 1;
                     } else {
@@ -4335,7 +4763,7 @@ impl PackedSpikingRwkv {
                         layer_state.time_state[c] * decay_slice[c] + sigmoid_f32(k_raw[c]) * v[c];
                     layer_state.time_state[c] = next_s;
                     let lif_in = next_s * scale_slice[c];
-                    if self.config.use_dense_baseline {
+                    if use_tm_silu {
                         time_spikes[c] = lif_in * sigmoid_f32(lif_in);
                         active_spikes += 1;
                     } else {
@@ -4357,7 +4785,12 @@ impl PackedSpikingRwkv {
                 lif.bipolar,
             );
             if let Some(t0) = t_bit_o {
-                prof.bit_linear_us += t0.elapsed().as_secs_f64() * 1e6;
+                let us = t0.elapsed().as_secs_f64() * 1e6;
+                if tm.o_proj.is_int8_bit() {
+                    prof.int8_bit_linear_us += us;
+                } else {
+                    prof.bit_linear_us += us;
+                }
             }
 
             let t_gate_tm = PROFILED.then(Instant::now);
@@ -4372,7 +4805,7 @@ impl PackedSpikingRwkv {
             let h2 = block.ln2.forward_vec(&x);
 
             let t_ch_shift = PROFILED.then(Instant::now);
-            let ch_xk = mix_vec_cpu(
+            let mut ch_xk = mix_vec_cpu(
                 &h2,
                 &layer_state.channel_prev_x,
                 &block.channel_mix.time_mix_k,
@@ -4383,6 +4816,13 @@ impl PackedSpikingRwkv {
                 &block.channel_mix.time_mix_r,
             );
             layer_state.channel_prev_x.copy_from_slice(&h2);
+            if self.cmix_k_prune.is_enabled() {
+                let _ = apply_cmix_k_prune_mask(
+                    &mut ch_xk,
+                    self.cmix_k_prune,
+                    Some(&self.cmix_k_col_norms[layer_idx]),
+                );
+            }
             if let Some(t0) = t_ch_shift {
                 prof.rwkv_state_us += t0.elapsed().as_secs_f64() * 1e6;
             }
@@ -4401,6 +4841,9 @@ impl PackedSpikingRwkv {
                 if self.config.use_dense_baseline {
                     let r = k_ffn[c].max(0.0);
                     chan_spikes[c] = r * r;
+                    active_spikes += 1;
+                } else if use_cm_silu {
+                    chan_spikes[c] = k_ffn[c] * sigmoid_f32(k_ffn[c]);
                     active_spikes += 1;
                 } else {
                     let (s, next_v) = lif_step_scalar(k_ffn[c], layer_state.channel_lif_v[c], lif);
@@ -4423,7 +4866,12 @@ impl PackedSpikingRwkv {
                 lif.bipolar,
             );
             if let Some(t0) = t_bit_v {
-                prof.bit_linear_us += t0.elapsed().as_secs_f64() * 1e6;
+                let us = t0.elapsed().as_secs_f64() * 1e6;
+                if block.channel_mix.v_proj.is_int8_bit() {
+                    prof.int8_bit_linear_us += us;
+                } else {
+                    prof.bit_linear_us += us;
+                }
             }
 
             let t_gate_ch = PROFILED.then(Instant::now);
@@ -4499,6 +4947,17 @@ impl PackedSpikingRwkv {
                         b.neg_masks(),
                     )))
                 }
+                PackedSpikeProj::Int8Bit(b) => {
+                    GpuSpikeProj::Int8Bit(Box::new(GpuPackedInt8BitLinear::from_packed_parts(
+                        client.clone(),
+                        b.d_in(),
+                        b.d_out(),
+                        b.words_per_col(),
+                        b.gamma(),
+                        b.pos_masks(),
+                        b.neg_masks(),
+                    )))
+                }
                 PackedSpikeProj::Dense(d) => GpuSpikeProj::Dense(d.clone()),
             }
         };
@@ -4561,6 +5020,8 @@ impl PackedSpikingRwkv {
             blocks,
             ln_out: self.ln_out.clone(),
             lm_head: self.lm_head.clone(),
+            cmix_k_prune: self.cmix_k_prune,
+            cmix_k_col_norms: self.cmix_k_col_norms.clone(),
         })
     }
 }
@@ -4572,6 +5033,7 @@ impl PackedSpikingRwkv {
 #[derive(Clone, Debug)]
 enum GpuSpikeProj {
     Bit(Box<GpuPackedBitLinear>),
+    Int8Bit(Box<GpuPackedInt8BitLinear>),
     Dense(CpuLinear),
 }
 
@@ -4593,6 +5055,7 @@ impl GpuSpikeProj {
                     gpu.forward_spikes(spikes, max_spike_level)
                 }
             }
+            Self::Int8Bit(gpu) => gpu.forward(spikes),
             Self::Dense(dense) => dense.forward_vec(spikes),
         }
     }
@@ -4601,6 +5064,7 @@ impl GpuSpikeProj {
     fn packed_bytes(&self) -> usize {
         match self {
             Self::Bit(gpu) => gpu.packed_bytes(),
+            Self::Int8Bit(gpu) => gpu.packed_bytes(),
             Self::Dense(_) => 0,
         }
     }
@@ -4679,9 +5143,24 @@ pub struct GpuPackedSpikingRwkv {
     blocks: Vec<GpuPackedRwkvBlock>,
     ln_out: CpuLayerNorm,
     lm_head: Option<CpuLinear>,
+    cmix_k_prune: CmixKPruneConfig,
+    cmix_k_col_norms: Vec<Vec<f32>>,
 }
 
 impl GpuPackedSpikingRwkv {
+    /// Configures the runtime `ChannelMix.k_proj` input-sparsity mask verification hook.
+    pub fn set_cmix_k_prune_config(&mut self, cfg: CmixKPruneConfig) {
+        if let Err(msg) = cfg.validate() {
+            panic!("{msg}");
+        }
+        self.cmix_k_prune = cfg;
+    }
+
+    /// Returns the active `ChannelMix.k_proj` input-sparsity mask configuration.
+    #[inline]
+    pub fn cmix_k_prune_config(&self) -> CmixKPruneConfig {
+        self.cmix_k_prune
+    }
     /// Returns a reference to the model configuration.
     #[inline]
     pub fn config(&self) -> &SpikingRwkvConfig {
@@ -4777,7 +5256,9 @@ impl GpuPackedSpikingRwkv {
         let mut time_spikes = vec![0.0f32; d_model];
         let mut chan_spikes = vec![0.0f32; max_d_ffn];
 
-        for (block, layer_state) in self.blocks.iter().zip(state.layers.iter_mut()) {
+        for (layer_idx, (block, layer_state)) in
+            self.blocks.iter().zip(state.layers.iter_mut()).enumerate()
+        {
             // 1. SpikingTimeMix
             let h1 = block.ln1.forward_vec(&x);
             let tm = &block.time_mix;
@@ -4804,7 +5285,7 @@ impl GpuPackedSpikingRwkv {
                     layer_state.time_state[c] * decay_slice[c] + sigmoid_f32(k_raw[c]) * v[c];
                 layer_state.time_state[c] = next_s;
                 let lif_in = next_s * scale_slice[c];
-                if self.config.use_dense_baseline {
+                if self.config.use_dense_baseline || self.config.no_spike_ternary {
                     time_spikes[c] = lif_in * sigmoid_f32(lif_in);
                     active_spikes += 1;
                 } else {
@@ -4829,7 +5310,7 @@ impl GpuPackedSpikingRwkv {
 
             // 2. SpikingChannelMix
             let h2 = block.ln2.forward_vec(&x);
-            let ch_xk = mix_vec_cpu(
+            let mut ch_xk = mix_vec_cpu(
                 &h2,
                 &layer_state.channel_prev_x,
                 &block.channel_mix.time_mix_k,
@@ -4840,6 +5321,13 @@ impl GpuPackedSpikingRwkv {
                 &block.channel_mix.time_mix_r,
             );
             layer_state.channel_prev_x.copy_from_slice(&h2);
+            if self.cmix_k_prune.is_enabled() {
+                let _ = apply_cmix_k_prune_mask(
+                    &mut ch_xk,
+                    self.cmix_k_prune,
+                    Some(&self.cmix_k_col_norms[layer_idx]),
+                );
+            }
 
             let k_ffn = block.channel_mix.k_proj.forward_vec(&ch_xk);
             let d_ffn = k_ffn.len();
@@ -4848,6 +5336,9 @@ impl GpuPackedSpikingRwkv {
                 if self.config.use_dense_baseline {
                     let r = k_ffn[c].max(0.0);
                     chan_spikes[c] = r * r;
+                    active_spikes += 1;
+                } else if self.config.is_no_spike_ternary() {
+                    chan_spikes[c] = k_ffn[c] * sigmoid_f32(k_ffn[c]);
                     active_spikes += 1;
                 } else {
                     let (s, next_v) = lif_step_scalar(k_ffn[c], layer_state.channel_lif_v[c], lif);
@@ -4902,6 +5393,7 @@ impl GpuPackedSpikingRwkv {
 
 const PROJ_TAG_DENSE: u8 = 0;
 const PROJ_TAG_TERNARY: u8 = 1;
+const PROJ_TAG_INT8_TERNARY: u8 = 2;
 
 fn write_u8(w: &mut impl Write, v: u8) -> io::Result<()> {
     w.write_all(&[v])
@@ -5168,6 +5660,18 @@ fn write_spike_proj(w: &mut impl Write, proj: &PackedSpikeProj) -> io::Result<()
                 bit.neg_masks(),
             )
         }
+        PackedSpikeProj::Int8Bit(bit) => {
+            write_u8(w, PROJ_TAG_INT8_TERNARY)?;
+            write_bitplane_payload(
+                w,
+                bit.d_in(),
+                bit.d_out(),
+                bit.words_per_col(),
+                bit.gamma(),
+                bit.pos_masks(),
+                bit.neg_masks(),
+            )
+        }
     }
 }
 
@@ -5191,6 +5695,18 @@ fn read_spike_proj(
                 p.pos_masks,
                 p.neg_masks,
             )))
+        }
+        PROJ_TAG_INT8_TERNARY => {
+            let p = read_bitplane_payload(r, expected_d_in, expected_d_out)?;
+            Ok(PackedSpikeProj::Int8Bit(
+                PackedInt8BitLinear::from_raw_parts(
+                    p.d_in,
+                    p.d_out,
+                    p.gamma,
+                    p.pos_masks,
+                    p.neg_masks,
+                ),
+            ))
         }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -8334,5 +8850,341 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn no_spike_ternary_weights_grads_train_fast_parity_and_snnp_roundtrip() {
+        // 1. Backward-compatible serde default (`no_spike_ternary` defaults to false)
+        let legacy_json = r#"{"vocab_size":32,"d_model":32,"n_layers":2}"#;
+        let legacy_cfg: RwkvConfig =
+            serde_json::from_str(legacy_json).expect("legacy config JSON must deserialize");
+        assert!(!legacy_cfg.no_spike_ternary);
+        assert!(!legacy_cfg.is_no_spike_ternary());
+
+        // 2. Guardrail: use_dense_baseline takes precedence over no_spike_ternary
+        let dev = test_device();
+        let conflict_cfg = SpikingRwkvConfig::new(32, 32, 1)
+            .with_ffn_mult(2)
+            .with_bitlinear_all(true)
+            .with_no_spike_ternary(true)
+            .with_dense_baseline(true);
+        assert!(!conflict_cfg.is_no_spike_ternary());
+        let conflict_model = conflict_cfg.init(&dev);
+        assert!(conflict_model.blocks[0].time_mix.o_proj.dense.is_some());
+        assert!(conflict_model.blocks[0].time_mix.o_proj.int8_bit.is_none());
+        assert!(conflict_model.blocks[0].channel_mix.v_proj.dense.is_some());
+
+        // 3. Full Non-Spiking Ternary RWKV: ternary {-1,0,+1} weights + SiLU + Int8BitLinear o/v
+        let ad_dev = test_device().autodiff();
+        let cfg = SpikingRwkvConfig::new(64, 32, 2)
+            .with_ffn_mult(2)
+            .with_bitlinear_all(true)
+            .with_dynamic_decay(true)
+            .with_decay_lora_rank(8)
+            .with_anchored_decay(true)
+            .with_tie_embeddings(true)
+            .with_no_spike_ternary(true);
+        assert!(cfg.is_no_spike_ternary());
+
+        let model = cfg.init(&ad_dev);
+        for blk in &model.blocks {
+            assert!(blk.time_mix.o_proj.bit.is_none());
+            assert!(blk.time_mix.o_proj.int8_bit.is_some());
+            assert!(blk.time_mix.o_proj.is_bitlinear());
+            assert!(blk.time_mix.o_proj.is_int8_bitlinear());
+            assert!(blk.channel_mix.v_proj.bit.is_none());
+            assert!(blk.channel_mix.v_proj.int8_bit.is_some());
+            assert!(blk.channel_mix.v_proj.is_bitlinear());
+            assert!(blk.channel_mix.v_proj.is_int8_bitlinear());
+
+            // Verify quantized weights of o_proj and v_proj are strictly in {-1, 0, +1}
+            for w_q in [
+                blk.time_mix
+                    .o_proj
+                    .int8_bit
+                    .as_ref()
+                    .unwrap()
+                    .ternary_weights_and_gamma()
+                    .0,
+                blk.channel_mix
+                    .v_proj
+                    .int8_bit
+                    .as_ref()
+                    .unwrap()
+                    .ternary_weights_and_gamma()
+                    .0,
+            ] {
+                let vals = w_q.into_data().try_to_vec::<f32>().expect("w_q vec");
+                assert!(
+                    vals.iter()
+                        .all(|&v| v == -1.0 || v == 0.0 || v == 1.0),
+                    "quantized weights must be strictly ternary {{-1, 0, +1}}"
+                );
+            }
+        }
+
+        // 4. Forward + Backward gradients finite & non-zero on o_proj / v_proj / r_proj / embed
+        let tokens = Tensor::<2, Int>::from_data(
+            TensorData::new(vec![1i64, 5, 11, 23, 3, 9, 17, 31], [2, 4]),
+            &ad_dev,
+        );
+        let out = model.forward(tokens.clone());
+        assert!(out.avg_w_zero > 0.0 && out.avg_w_zero < 1.0);
+        let loss = out.logits.powi_scalar(2).mean();
+        let grads = loss.backward();
+        for (l, blk) in model.blocks.iter().enumerate() {
+            let g_o = blk
+                .time_mix
+                .o_proj
+                .int8_bit
+                .as_ref()
+                .unwrap()
+                .weight
+                .grad(&grads)
+                .expect("o_proj.int8_bit must receive gradient");
+            let g_v = blk
+                .channel_mix
+                .v_proj
+                .int8_bit
+                .as_ref()
+                .unwrap()
+                .weight
+                .grad(&grads)
+                .expect("v_proj.int8_bit must receive gradient");
+            let go_vec = g_o.into_data().try_to_vec::<f32>().unwrap();
+            let gv_vec = g_v.into_data().try_to_vec::<f32>().unwrap();
+            assert!(go_vec.iter().all(|v| v.is_finite()), "layer {l} o_proj grad non-finite");
+            assert!(gv_vec.iter().all(|v| v.is_finite()), "layer {l} v_proj grad non-finite");
+            assert!(
+                go_vec.iter().any(|&v| v.abs() > 1e-8),
+                "layer {l} o_proj grad must be non-zero"
+            );
+            assert!(
+                gv_vec.iter().any(|&v| v.abs() > 1e-8),
+                "layer {l} v_proj grad must be non-zero"
+            );
+        }
+
+        // 5. StepWeightCache + train_fast caches all 7 ternary projections/layer with 0 misses
+        let mut cache = StepWeightCache::new();
+        cache.refresh(&model);
+        assert_eq!(cache.len(), cfg.n_layers * 7);
+        let quant_before = cache.quantize_call_count();
+        let targets = Tensor::<2, Int>::from_data(
+            TensorData::new(vec![5i64, 11, 23, 2, 9, 17, 31, 4], [2, 4]),
+            &ad_dev,
+        );
+        let tf_out = model.forward_backward_train_fast(tokens, targets, None, &cache, 4, 1.0);
+        assert_eq!(
+            cache.quantize_call_count(),
+            quant_before,
+            "train_fast must have zero cache misses for no_spike_ternary"
+        );
+        let tf_loss = tf_out.loss_tensor.into_scalar::<f32>();
+        assert!(tf_loss.is_finite() && tf_loss > 0.0);
+
+        // 6. Parity across Burn forward_step, PackedSpikingRwkv, SNNP0002 roundtrip, FastPacked, FastGpu
+        let valid_model = model.valid();
+        let packed = valid_model.into_packed_inference();
+        let tmp_snnp = std::env::temp_dir().join(format!(
+            "snn_model_no_spike_ternary_{}.snnp",
+            std::process::id()
+        ));
+        packed.save_packed(&tmp_snnp).expect("save SNNP0002");
+        let reloaded = PackedSpikingRwkv::load_packed(&tmp_snnp).expect("load SNNP0002");
+        let _ = std::fs::remove_file(&tmp_snnp);
+        assert!(reloaded.config().no_spike_ternary);
+
+        let fast_cpu = reloaded.into_cpu_fast(2, false);
+        let fast_gpu = FastGpuSpikingRwkv::from_packed_cpu_sim(&reloaded, false);
+
+        let mut st_burn = valid_model.init_state(1, &dev);
+        let mut st_packed = packed.init_packed_state();
+        let mut st_reload = reloaded.init_packed_state();
+        let mut st_fcpu = fast_cpu.init_packed_state();
+        let mut st_fgpu = fast_gpu.init_state();
+
+        for step in 0..8 {
+            let tok = (step * 7 + 3) % cfg.vocab_size;
+            let burn_out = valid_model.forward_step(
+                Tensor::<1, Int>::from_data(TensorData::new(vec![tok as i64], [1]), &dev),
+                &mut st_burn,
+            );
+            let l_burn = burn_out
+                .logits
+                .into_data()
+                .try_to_vec::<f32>()
+                .expect("burn logits");
+            let (l_packed, _) = packed.forward_step_packed(tok, &mut st_packed);
+            let (l_reload, _) = reloaded.forward_step_packed(tok, &mut st_reload);
+            let (l_fcpu, _) = fast_cpu.forward_step_packed(tok, &mut st_fcpu);
+            let (l_fgpu, _) = fast_gpu.forward_step(tok, &mut st_fgpu);
+
+            let max_d = |a: &[f32], b: &[f32]| -> f32 {
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0_f32, f32::max)
+            };
+            assert_eq!(max_d(&l_packed, &l_reload), 0.0, "SNNP0002 roundtrip mismatch");
+            assert!(
+                max_d(&l_burn, &l_packed) < 1e-4,
+                "Burn vs Packed mismatch at step {step}: {}",
+                max_d(&l_burn, &l_packed)
+            );
+            assert!(
+                max_d(&l_packed, &l_fcpu) < 1e-4,
+                "Packed vs FastCpu mismatch at step {step}: {}",
+                max_d(&l_packed, &l_fcpu)
+            );
+            assert!(
+                max_d(&l_packed, &l_fgpu) < 1e-4,
+                "Packed vs FastGpu mismatch at step {step}: {}",
+                max_d(&l_packed, &l_fgpu)
+            );
+        }
+    }
+
+    #[test]
+    fn cmix_k_prune_modes_validation_int8zero_exactness_and_teal_wina_sparsity() {
+        // 1. Mode parsing & validation
+        assert_eq!(CmixKPruneMode::from_str_opt("none"), Some(CmixKPruneMode::None));
+        assert_eq!(
+            CmixKPruneMode::from_str_opt("int8-zero"),
+            Some(CmixKPruneMode::Int8Zero)
+        );
+        assert_eq!(
+            CmixKPruneMode::from_str_opt("INT8_ZERO"),
+            Some(CmixKPruneMode::Int8Zero)
+        );
+        assert_eq!(CmixKPruneMode::from_str_opt("TeAl"), Some(CmixKPruneMode::Teal));
+        assert_eq!(CmixKPruneMode::from_str_opt("wina"), Some(CmixKPruneMode::Wina));
+        assert_eq!(CmixKPruneMode::from_str_opt("unknown"), None);
+        assert_eq!(CmixKPruneMode::Int8Zero.to_string(), "int8-zero");
+
+        assert!(CmixKPruneConfig::default().validate().is_ok());
+        assert!(!CmixKPruneConfig::default().is_enabled());
+        assert!(CmixKPruneConfig::new(CmixKPruneMode::Int8Zero, 0.0).is_enabled());
+        assert!(!CmixKPruneConfig::new(CmixKPruneMode::Teal, 0.0).is_enabled());
+        assert!(CmixKPruneConfig::new(CmixKPruneMode::Teal, 0.25).is_enabled());
+        assert!(CmixKPruneConfig::new(CmixKPruneMode::Teal, -0.1).validate().is_err());
+        assert!(CmixKPruneConfig::new(CmixKPruneMode::Teal, 1.0).validate().is_err());
+        assert!(CmixKPruneConfig::new(CmixKPruneMode::Wina, f32::NAN).validate().is_err());
+        assert!(CmixKPruneConfig::new(CmixKPruneMode::Wina, f32::INFINITY).validate().is_err());
+
+        // 2. Unit test on helper: exact fraction zeroed by Teal & Wina, and 0.0 is no-op
+        let orig: Vec<f32> = (0..32).map(|i| ((i as f32) - 15.5) * 0.13).collect();
+        let norms: Vec<f32> = (0..32).map(|i| 0.5 + ((31 - i) as f32) * 0.1).collect();
+
+        let mut x_teal0 = orig.clone();
+        assert_eq!(
+            apply_cmix_k_prune_mask(&mut x_teal0, CmixKPruneConfig::new(CmixKPruneMode::Teal, 0.0), None),
+            0
+        );
+        assert_eq!(x_teal0, orig);
+
+        let mut x_teal25 = orig.clone();
+        let z_teal = apply_cmix_k_prune_mask(
+            &mut x_teal25,
+            CmixKPruneConfig::new(CmixKPruneMode::Teal, 0.25),
+            None,
+        );
+        assert_eq!(z_teal, 8);
+        assert_eq!(x_teal25.iter().filter(|&&v| v == 0.0).count(), 8);
+
+        let mut x_wina375 = orig.clone();
+        let z_wina = apply_cmix_k_prune_mask(
+            &mut x_wina375,
+            CmixKPruneConfig::new(CmixKPruneMode::Wina, 0.375),
+            Some(&norms),
+        );
+        assert_eq!(z_wina, 12);
+        assert_eq!(x_wina375.iter().filter(|&&v| v == 0.0).count(), 12);
+        assert_ne!(x_teal25, x_wina375);
+
+        // 3. End-to-end across PackedSpikingRwkv, FastPackedSpikingRwkv, and FastGpuSpikingRwkv:
+        //    Int8Zero MUST match unmasked baseline bit-for-bit (< 1e-6), and Teal/Wina match across all 3 engines!
+        let dev = test_device();
+        let cfg = SpikingRwkvConfig::new(64, 32, 2)
+            .with_ffn_mult(2)
+            .with_lif(LifConfig::default().with_max_spike_level(2))
+            .with_bitlinear_all(true)
+            .with_dynamic_decay(true)
+            .with_decay_lora_rank(8)
+            .with_tie_embeddings(true);
+        let model = cfg.init(&dev);
+        let base_packed = model.into_packed_inference();
+
+        let mut packed_i8z = base_packed.clone();
+        packed_i8z.set_cmix_k_prune_config(CmixKPruneConfig::new(CmixKPruneMode::Int8Zero, 0.0));
+        let mut fast_cpu_i8z = base_packed.into_cpu_fast(2, false);
+        fast_cpu_i8z.set_cmix_k_prune_config(CmixKPruneConfig::new(CmixKPruneMode::Int8Zero, 0.0));
+        let mut fast_gpu_i8z = FastGpuSpikingRwkv::from_packed_cpu_sim(&base_packed, false);
+        fast_gpu_i8z.set_cmix_k_prune_config(CmixKPruneConfig::new(CmixKPruneMode::Int8Zero, 0.0));
+
+        let mut st_base = base_packed.init_packed_state();
+        let mut st_pi8z = packed_i8z.init_packed_state();
+        let mut st_fci8z = fast_cpu_i8z.init_packed_state();
+        let mut st_fgi8z = fast_gpu_i8z.init_state();
+
+        let max_d = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f32, f32::max)
+        };
+
+        for step in 0..6 {
+            let tok = (step * 9 + 1) % cfg.vocab_size;
+            let (l_base, _) = base_packed.forward_step_packed(tok, &mut st_base);
+            let (l_pi8z, _) = packed_i8z.forward_step_packed(tok, &mut st_pi8z);
+            let (l_fci8z, _) = fast_cpu_i8z.forward_step_packed(tok, &mut st_fci8z);
+            let (l_fgi8z, _) = fast_gpu_i8z.forward_step(tok, &mut st_fgi8z);
+
+            assert!(
+                max_d(&l_base, &l_pi8z) < 1e-6,
+                "Packed Int8Zero must match baseline bit-for-bit: diff={}",
+                max_d(&l_base, &l_pi8z)
+            );
+            assert!(
+                max_d(&l_base, &l_fci8z) < 1e-5,
+                "FastCpu Int8Zero mismatch: diff={}",
+                max_d(&l_base, &l_fci8z)
+            );
+            assert!(
+                max_d(&l_base, &l_fgi8z) < 1e-4,
+                "FastGpu Int8Zero mismatch: diff={}",
+                max_d(&l_base, &l_fgi8z)
+            );
+        }
+
+        // Cross-engine parity for Teal(0.25) and Wina(0.25) and sparsity=0.0
+        for prune_cfg in [
+            CmixKPruneConfig::new(CmixKPruneMode::Teal, 0.0),
+            CmixKPruneConfig::new(CmixKPruneMode::Teal, 0.25),
+            CmixKPruneConfig::new(CmixKPruneMode::Wina, 0.25),
+        ] {
+            let mut p = base_packed.clone();
+            p.set_cmix_k_prune_config(prune_cfg);
+            assert_eq!(p.cmix_k_prune_config(), prune_cfg);
+            let mut fc = p.into_cpu_fast(2, false);
+            assert_eq!(fc.cmix_k_prune_config(), prune_cfg);
+            fc.set_cmix_k_prune_config(prune_cfg);
+            let mut fg = FastGpuSpikingRwkv::from_packed_cpu_sim(&p, false);
+            assert_eq!(fg.cmix_k_prune_config(), prune_cfg);
+            fg.set_cmix_k_prune_config(prune_cfg);
+
+            let mut sp = p.init_packed_state();
+            let mut sfc = fc.init_packed_state();
+            let mut sfg = fg.init_state();
+            for step in 0..4 {
+                let tok = (step * 5 + 2) % cfg.vocab_size;
+                let (lp, _) = p.forward_step_packed(tok, &mut sp);
+                let (lfc, _) = fc.forward_step_packed(tok, &mut sfc);
+                let (lfg, _) = fg.forward_step(tok, &mut sfg);
+                assert!(max_d(&lp, &lfc) < 1e-4, "Teal/Wina FastCpu mismatch for {prune_cfg:?}");
+                assert!(max_d(&lp, &lfg) < 1e-4, "Teal/Wina FastGpu mismatch for {prune_cfg:?}");
+            }
+        }
     }
 }

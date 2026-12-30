@@ -44,7 +44,9 @@ use snn_kernels::cpu_fast::default_cpu_threads;
 use snn_kernels::{
     GemvBenchResult, active_backend_name, benchmark_int8_gemv_suite, benchmark_scale_gemv_suite,
 };
-use snn_model::gpu_fast_engine::{FastGpuSpikingRwkv, GpuProfileAccumulator, GpuRwkvState};
+use snn_model::gpu_fast_engine::{
+    FastGpuSpikingRwkv, GpuProfileAccumulator, GpuRwkvState, GpuStepProfile,
+};
 use snn_model::presets::{
     FastVramOptions, estimate_memory_with_fast, format_vram_report_with_ddp,
     format_vram_report_with_ddp_and_fast,
@@ -53,10 +55,10 @@ use snn_model::train_fast_ctx::{
     DEFAULT_CE_CHUNK_TOKENS, DeviceMetricsAccumulator, StepWeightCache,
 };
 use snn_model::{
-    AmpPolicy, CpuProfileAccumulator, DecayDiagnosticsReport, FastPackedSpikingRwkv,
-    GpuPackedSpikingRwkv, HALF_LIFE_BUCKET_LABELS, ModelPreset, PackedMemoryReport,
-    PackedRwkvState, PackedSpikingRwkv, PrecisionMode, ScaleMemoryEstimate, SpikingRwkv,
-    SpikingRwkvConfig, VramEstimate,
+    AmpPolicy, CmixKPruneConfig, CmixKPruneMode, CpuProfileAccumulator, DecayDiagnosticsReport,
+    FastPackedSpikingRwkv, GpuPackedSpikingRwkv, HALF_LIFE_BUCKET_LABELS, ModelPreset,
+    PackedMemoryReport, PackedRwkvState, PackedSpikingRwkv, PrecisionMode, ScaleMemoryEstimate,
+    SpikingRwkv, SpikingRwkvConfig, VramEstimate,
 };
 
 use crate::data::{
@@ -448,6 +450,11 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false)]
     pub dense_rwkv: bool,
 
+    /// Enable Non-Spiking Ternary RWKV ablation (`silu` TimeMix + `relu(x)^2` ChannelMix with
+    /// ternary BitNet b1.58 weights and no LIF spiking). Mutually exclusive with `--dense-rwkv`.
+    #[arg(long, default_value_t = false)]
+    pub no_spike_ternary: bool,
+
     /// Enable Task 7 Stage B GRPO (RLVR) post-training mode.
     #[arg(long, default_value_t = false)]
     pub grpo: bool,
@@ -552,6 +559,12 @@ pub struct CliArgs {
         action = clap::ArgAction::Set
     )]
     pub stop_on_eos: Option<bool>,
+
+    /// Disable ALL CLI-side assists (`auto_salience`, `symbol_virtualize`, `trie_bias`,
+    /// `auto_recall`, auto-pinning, symbol substitution, and trie logit bias) so pure-model
+    /// evaluation and ablation benchmarks are 100% isolated and fair.
+    #[arg(long, alias = "pure-model", default_value_t = false)]
+    pub no_cli_assist: bool,
 
     /// Enable Semantic Salience Auto-Pinning into L1 SQLite memory during Prefill
     /// (enabled by default; pass `--no-auto-salience` or `--auto-salience=false` to disable).
@@ -713,6 +726,33 @@ pub struct CliArgs {
     /// when running `--gpu-fast`.
     #[arg(long, default_value_t = false)]
     pub profile_gpu: bool,
+
+    /// ChannelMix `k_proj` runtime column-selection pruning mode (`none`, `int8-zero`, `teal`,
+    /// `wina`) applied across packed/fast inference engines (`--generate`, `--chat`,
+    /// `--bench-context`, `--eval-ppl`).
+    #[arg(long, default_value = "none")]
+    pub cmix_k_prune_mode: String,
+
+    /// Target sparsity ratio in `[0.0, 1.0)` for `--cmix-k-prune-mode` (e.g. `0.125`, `0.25`,
+    /// `0.375`, `0.50`). Must be `0.0` when `--cmix-k-prune-mode none`.
+    #[arg(long, default_value_t = 0.0)]
+    pub cmix_k_sparsity: f32,
+
+    /// Evaluate deterministic fixed-window validation perplexity (`--eval-ppl`) over `--data-bin`
+    /// or `--data` using the selected inference engine (`--packed`, `--cpu-fast`, `--packed-gpu`,
+    /// `--gpu-fast`, `--lm-head-int8`, and optional `--cmix-k-prune-mode`).
+    #[arg(long, default_value_t = false)]
+    pub eval_ppl: bool,
+
+    /// Maximum number of validation tokens evaluated in `--eval-ppl` (default `2048`).
+    #[arg(long, default_value_t = 2048)]
+    pub eval_ppl_tokens: usize,
+
+    /// Optional JSON output path for benchmark/profile telemetry across `--generate`, `--chat`,
+    /// `--bench-context`, and `--eval-ppl` (records `no_cli_assist`, effective assist flags,
+    /// `cmix_k_prune_mode`, `cmix_k_sparsity`, latency p50/p95, and expanded `GpuStepProfile`).
+    #[arg(long, alias = "bench-json")]
+    pub profile_json: Option<PathBuf>,
 
     /// During `--generate`, run both standard and packed inference side-by-side and
     /// report maximum logit difference and token match rate.
@@ -880,18 +920,62 @@ pub struct CliArgs {
 
 impl CliArgs {
     /// Returns whether Semantic Salience Auto-Pinning is enabled for Prefill.
+    /// Forced `false` when `--no-cli-assist` / `--pure-model` is active.
     pub fn auto_salience_enabled(&self) -> bool {
-        self.auto_salience && !self.no_auto_salience
+        !self.no_cli_assist && self.auto_salience && !self.no_auto_salience
     }
 
     /// Returns whether Layer A lossless Symbol Virtualization is enabled.
+    /// Forced `false` when `--no-cli-assist` / `--pure-model` is active.
     pub fn symbol_virtualize_enabled(&self) -> bool {
-        self.symbol_virtualize && !self.no_symbol_virtualize
+        !self.no_cli_assist && self.symbol_virtualize && !self.no_symbol_virtualize
     }
 
     /// Returns whether Layer B Entropy-Gated Token Trie logit biasing is enabled.
+    /// Forced `false` when `--no-cli-assist` / `--pure-model` is active.
     pub fn trie_bias_enabled(&self) -> bool {
-        self.trie_bias && !self.no_trie_bias
+        !self.no_cli_assist && self.trie_bias && !self.no_trie_bias
+    }
+
+    /// Returns whether Layer C Hesitation-Triggered Auto-Recall is enabled.
+    /// Forced `false` when `--no-cli-assist` / `--pure-model` is active.
+    pub fn auto_recall_enabled(&self) -> bool {
+        !self.no_cli_assist && self.auto_recall
+    }
+
+    /// Parses and validates `--cmix-k-prune-mode` and `--cmix-k-sparsity` into a
+    /// [`CmixKPruneConfig`].
+    pub fn resolve_cmix_k_prune_config(&self) -> Result<CmixKPruneConfig> {
+        let mode = CmixKPruneMode::from_str_opt(self.cmix_k_prune_mode.trim()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid --cmix-k-prune-mode '{}' (expected one of: none, int8-zero, teal, wina)",
+                self.cmix_k_prune_mode
+            )
+        })?;
+        if !self.cmix_k_sparsity.is_finite()
+            || self.cmix_k_sparsity < 0.0
+            || self.cmix_k_sparsity >= 1.0
+        {
+            bail!(
+                "--cmix-k-sparsity must be finite and in [0.0, 1.0), got {}",
+                self.cmix_k_sparsity
+            );
+        }
+        if mode == CmixKPruneMode::None && self.cmix_k_sparsity > 0.0 {
+            bail!(
+                "--cmix-k-sparsity ({}) requires a non-'none' --cmix-k-prune-mode (int8-zero, teal, or wina)",
+                self.cmix_k_sparsity
+            );
+        }
+        let cfg = CmixKPruneConfig::new(mode, self.cmix_k_sparsity);
+        cfg.validate().map_err(|msg| {
+            anyhow::anyhow!(
+                "invalid --cmix-k-prune-mode/--cmix-k-sparsity ({}, {}): {msg}",
+                mode,
+                self.cmix_k_sparsity
+            )
+        })?;
+        Ok(cfg)
     }
 
     /// Returns whether the event-driven 2-bit GPU fast engine (`FastGpuSpikingRwkv`) is enabled
@@ -1036,6 +1120,9 @@ impl CliArgs {
         let dynamic_decay = self.resolved_dynamic_decay();
         let decay_lora_rank = self.resolved_decay_lora_rank();
 
+        if self.dense_rwkv && self.no_spike_ternary {
+            bail!("--dense-rwkv and --no-spike-ternary are mutually exclusive; specify only one");
+        }
         if vocab_size == 0 {
             bail!("--vocab-size must be >= 1");
         }
@@ -1071,6 +1158,7 @@ impl CliArgs {
             .with_tie_embeddings(self.resolved_tie_embeddings())
             .with_grad_checkpoint(self.grad_checkpoint)
             .with_dense_baseline(self.dense_rwkv)
+            .with_no_spike_ternary(self.no_spike_ternary)
             .with_anchored_decay(self.resolved_anchored_decay())
             .with_precision(precision);
         cfg.validate();
@@ -1119,6 +1207,12 @@ pub fn run_dry_run_vram(args: &CliArgs) -> Result<VramEstimate> {
         print!(
             "{}",
             format_vram_report_with_ddp(&est, &devices, args.grad_accum)
+        );
+    }
+    if model_cfg.use_dense_baseline || model_cfg.no_spike_ternary {
+        println!(
+            "ablation_mode: dense_rwkv={} no_spike_ternary={}",
+            model_cfg.use_dense_baseline, model_cfg.no_spike_ternary
         );
     }
     Ok(est)
@@ -1297,9 +1391,33 @@ pub struct TrainSummary {
     pub train_profile: Option<TrainProfileAccumulator>,
 }
 
+/// Effective CLI-side assist flags after applying `--no-cli-assist` (`--pure-model`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveCliAssistFlags {
+    pub no_cli_assist: bool,
+    pub auto_salience: bool,
+    pub symbol_virtualize: bool,
+    pub trie_bias: bool,
+    pub auto_recall: bool,
+}
+
+impl EffectiveCliAssistFlags {
+    pub fn from_cli(args: &CliArgs) -> Self {
+        Self {
+            no_cli_assist: args.no_cli_assist,
+            auto_salience: args.auto_salience_enabled(),
+            symbol_virtualize: args.symbol_virtualize_enabled(),
+            trie_bias: args.trie_bias_enabled(),
+            auto_recall: args.auto_recall_enabled(),
+        }
+    }
+}
+
 /// Telemetry counters for the 3-layer Software KV-Assist stack (Layers A / B / C).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KvAssistStats {
+    pub no_cli_assist: bool,
+    pub auto_salience_enabled: bool,
     pub symbol_virtualize_enabled: bool,
     pub virtualized_symbols: usize,
     pub trie_bias_enabled: bool,
@@ -1340,7 +1458,7 @@ pub struct AutoRecallConfig {
 impl AutoRecallConfig {
     pub fn from_cli(args: &CliArgs) -> Self {
         Self {
-            enabled: args.auto_recall,
+            enabled: args.auto_recall_enabled(),
             entropy_threshold: args.auto_recall_entropy,
             rel_delta_bits: args.auto_recall_rel_delta,
             min_gain_bits: args.auto_recall_min_gain,
@@ -1448,6 +1566,96 @@ pub struct ChatSummary {
     pub l1_entries: Vec<MemoryEntry>,
     pub cpu_profile: Option<CpuProfileAccumulator>,
     pub gpu_profile: Option<GpuProfileAccumulator>,
+}
+
+/// Structured JSON telemetry written when `--profile-json <PATH>` (or `--bench-json`) is passed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileJsonReport {
+    pub command: String,
+    pub backend: String,
+    pub mode: String,
+    pub no_cli_assist: bool,
+    pub cli_assist: EffectiveCliAssistFlags,
+    pub cmix_k_prune_mode: String,
+    pub cmix_k_sparsity: f32,
+    pub lm_head_int8: bool,
+    pub prefill_ms: Option<f64>,
+    pub decode_ms: Option<f64>,
+    pub tokens_per_sec: Option<f64>,
+    pub latency_p50_ms: Option<f64>,
+    pub latency_p95_ms: Option<f64>,
+    pub avg_fire_rate: Option<f32>,
+    pub avg_w_zero: Option<f32>,
+    pub eff_ops: Option<f32>,
+    pub eval_tokens: Option<usize>,
+    pub eval_loss: Option<f64>,
+    pub eval_ppl: Option<f64>,
+    pub state_bytes_o1: Option<usize>,
+    pub gpu_profile_steps: Option<usize>,
+    pub gpu_step_profile: Option<GpuStepProfile>,
+    pub kv_assist: Option<KvAssistStats>,
+}
+
+/// Result summary from deterministic fixed-window perplexity evaluation (`--eval-ppl`).
+#[derive(Debug, Clone)]
+pub struct EvalPplSummary {
+    pub eval_tokens: usize,
+    pub val_loss: f64,
+    pub ppl: f64,
+    pub avg_fire_rate: f32,
+    pub avg_w_zero: f32,
+    pub eff_ops: f32,
+    pub tokens_per_sec: f64,
+    pub latency_p50_ms: f64,
+    pub latency_p95_ms: f64,
+    pub cmix_k_prune: CmixKPruneConfig,
+    pub cpu_profile: Option<CpuProfileAccumulator>,
+    pub gpu_profile: Option<GpuProfileAccumulator>,
+}
+
+/// Computes an empirical percentile (e.g. `0.50` for p50, `0.95` for p95) over latency samples (ms).
+pub fn compute_percentile_ms(samples: &[f64], q: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let rank = ((sorted.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
+    sorted[rank.min(sorted.len() - 1)]
+}
+
+/// Atomically writes a [`ProfileJsonReport`] to `path` (creating parent directories if needed).
+pub fn write_profile_json(path: &Path, report: &ProfileJsonReport) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create profile JSON parent directory '{}'",
+                parent.display()
+            )
+        })?;
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    let json = serde_json::to_string_pretty(report)
+        .context("failed to serialize ProfileJsonReport to JSON")?;
+    fs::write(&tmp_path, json).with_context(|| {
+        format!(
+            "failed to write temporary profile JSON '{}'",
+            tmp_path.display()
+        )
+    })?;
+    fs::rename(&tmp_path, path).with_context(|| {
+        format!(
+            "failed to atomically rename '{}' to '{}'",
+            tmp_path.display(),
+            path.display()
+        )
+    })?;
+    println!("wrote profile JSON -> {}", path.display());
+    Ok(())
 }
 
 /// Result summary from `--bench-scale` (also inspected by tests).
@@ -2841,13 +3049,14 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
     log_amp_policy_warning(amp_policy, backend_name);
 
     println!(
-        "model: d_model={} n_layers={} ffn_mult={} params={} | precision={} | dense_rwkv={} bitlinear(v={}, o={}) bitlinear_all={} | dynamic_decay={} (rank={}) tie_embeddings={} grad_checkpoint={} anchored_decay={} | lif(beta={}, v_th={}, D={}, hard_reset={}) bipolar={} | lr={} (sched={}, warmup={}, min_ratio={}{})",
+        "model: d_model={} n_layers={} ffn_mult={} params={} | precision={} | dense_rwkv={} no_spike_ternary={} bitlinear(v={}, o={}) bitlinear_all={} | dynamic_decay={} (rank={}) tie_embeddings={} grad_checkpoint={} anchored_decay={} | lif(beta={}, v_th={}, D={}, hard_reset={}) bipolar={} | lr={} (sched={}, warmup={}, min_ratio={}{})",
         model_cfg.d_model,
         model_cfg.n_layers,
         model_cfg.ffn_mult,
         model.num_params(),
         amp_policy.label(),
         model_cfg.use_dense_baseline,
+        model_cfg.no_spike_ternary,
         model_cfg.use_bitlinear_v_proj,
         model_cfg.use_bitlinear_o_proj,
         model_cfg.use_bitlinear_all,
@@ -3452,9 +3661,10 @@ enum PackedRunner {
 }
 
 impl PackedRunner {
-    fn from_cpu(packed: PackedSpikingRwkv, args: &CliArgs) -> Result<Self> {
+    fn from_cpu(mut packed: PackedSpikingRwkv, args: &CliArgs) -> Result<Self> {
         let use_gpu_fast = args.gpu_fast_enabled();
         let use_cpu_fast = args.cpu_fast_enabled();
+        let cmix_prune = args.resolve_cmix_k_prune_config()?;
         if args.packed_gpu && use_gpu_fast {
             bail!("--packed-gpu cannot be combined with --gpu-fast or --verify-gpu-fast");
         }
@@ -3464,14 +3674,19 @@ impl PackedRunner {
         if args.packed_gpu && (use_cpu_fast || args.lm_head_int8) {
             bail!("--packed-gpu cannot be combined with --cpu-fast or --lm-head-int8");
         }
+        if args.packed_gpu && cmix_prune.is_enabled() {
+            bail!(
+                "--cmix-k-prune-mode ({}) is supported on --packed, --cpu-fast, and --gpu-fast (not --packed-gpu)",
+                cmix_prune.mode
+            );
+        }
         if let Some(0) = args.threads {
             bail!("--threads must be >= 1");
         }
         if use_gpu_fast {
-            Ok(Self::GpuFast(Box::new(FastGpuSpikingRwkv::from_packed(
-                &packed,
-                args.lm_head_int8,
-            ))))
+            let mut gpu_fast = FastGpuSpikingRwkv::from_packed(&packed, args.lm_head_int8);
+            gpu_fast.set_cmix_k_prune_config(cmix_prune);
+            Ok(Self::GpuFast(Box::new(gpu_fast)))
         } else if args.packed_gpu {
             let gpu = packed.into_gpu_packed().ok_or_else(|| {
                 anyhow::anyhow!(
@@ -3485,11 +3700,21 @@ impl PackedRunner {
                 eprintln!("[info] --lm-head-int8 automatically enabled --cpu-fast");
             }
             let num_threads = args.threads.unwrap_or_else(default_cpu_threads);
-            Ok(Self::CpuFast(Box::new(
-                packed.into_cpu_fast(num_threads, args.lm_head_int8),
-            )))
+            let mut fast = packed.into_cpu_fast(num_threads, args.lm_head_int8);
+            fast.set_cmix_k_prune_config(cmix_prune);
+            Ok(Self::CpuFast(Box::new(fast)))
         } else {
+            packed.set_cmix_k_prune_config(cmix_prune);
             Ok(Self::Cpu(packed))
+        }
+    }
+
+    fn cmix_k_prune_config(&self) -> CmixKPruneConfig {
+        match self {
+            Self::Cpu(p) => p.cmix_k_prune_config(),
+            Self::CpuFast(f) => f.cmix_k_prune_config(),
+            Self::Gpu(_) => CmixKPruneConfig::new(CmixKPruneMode::None, 0.0),
+            Self::GpuFast(g) => g.cmix_k_prune_config(),
         }
     }
 
@@ -3998,6 +4223,7 @@ pub fn run_generate(args: &CliArgs) -> Result<GenerationSummary> {
         );
     }
     validate_kv_assist_args(args)?;
+    let cmix_prune = args.resolve_cmix_k_prune_config()?;
     let verify_gpu_fast = args.verify_gpu_fast;
     let verify = args.verify_packed || verify_gpu_fast;
     let precision_override = resolve_precision_override(args)?;
@@ -4051,7 +4277,11 @@ pub fn run_generate(args: &CliArgs) -> Result<GenerationSummary> {
                     && use_cpu_fast
                     && (args.packed || !args.ckpt_dir.join(WEIGHTS_FILENAME).exists()));
 
-            let baseline_ref = verify_against_baseline_packed.then(|| cpu_packed.clone());
+            let baseline_ref = verify_against_baseline_packed.then(|| {
+                let mut b = cpu_packed.clone();
+                b.set_cmix_k_prune_config(cmix_prune);
+                b
+            });
             let runner = PackedRunner::from_cpu(cpu_packed, args)?;
 
             if verify && !verify_against_baseline_packed {
@@ -4091,7 +4321,9 @@ pub fn run_generate(args: &CliArgs) -> Result<GenerationSummary> {
                     export_packed_checkpoint(&cpu_packed, export_path)?;
                 }
                 if verify_gpu_fast {
-                    baseline_ref = Some(cpu_packed.clone());
+                    let mut b = cpu_packed.clone();
+                    b.set_cmix_k_prune_config(cmix_prune);
+                    baseline_ref = Some(b);
                 }
                 Some(PackedRunner::from_cpu(cpu_packed, args)?)
             } else {
@@ -4260,6 +4492,8 @@ pub fn run_generate(args: &CliArgs) -> Result<GenerationSummary> {
         }
     }
 
+    let prefill_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+
     let salience_spans = if track_salience {
         salience_tracker.extract_spans()
     } else {
@@ -4309,6 +4543,8 @@ pub fn run_generate(args: &CliArgs) -> Result<GenerationSummary> {
     let recall_cfg = AutoRecallConfig::from_cli(args);
     let mut recall_gate = RecallGate::new(recall_cfg.gate_config());
     let mut kv_assist = KvAssistStats {
+        no_cli_assist: args.no_cli_assist,
+        auto_salience_enabled: args.auto_salience_enabled(),
         symbol_virtualize_enabled: symbol_virtualize,
         virtualized_symbols: symbol_table.len(),
         trie_bias_enabled,
@@ -4325,6 +4561,7 @@ pub fn run_generate(args: &CliArgs) -> Result<GenerationSummary> {
 
     // 2. Autoregressive token generation.
     let mut generated_tokens = Vec::with_capacity(effective_max_tokens);
+    let mut decode_latencies_ms = Vec::with_capacity(effective_max_tokens);
     let mut history_tokens = prompt_tokens.clone();
     let mut stream_expander = StreamExpander::new();
     let mut stream_decoder = IncrementalStreamDecoder::new();
@@ -4335,6 +4572,7 @@ pub fn run_generate(args: &CliArgs) -> Result<GenerationSummary> {
     let gen_start = Instant::now();
 
     for _ in 0..effective_max_tokens {
+        let step_t0 = Instant::now();
         // Layer C: Hesitation-triggered auto-recall via O(1) state fork + strict entropy gate.
         if recall_cfg.enabled
             && use_packed
@@ -4509,9 +4747,13 @@ pub fn run_generate(args: &CliArgs) -> Result<GenerationSummary> {
                 max_logits_diff = diff;
             }
         }
+        decode_latencies_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
     }
 
     let gen_elapsed = gen_start.elapsed().as_secs_f64().max(1e-9);
+    let decode_ms = gen_elapsed * 1000.0;
+    let latency_p50_ms = compute_percentile_ms(&decode_latencies_ms, 0.50);
+    let latency_p95_ms = compute_percentile_ms(&decode_latencies_ms, 0.95);
     let total_elapsed = start_time.elapsed().as_secs_f64().max(1e-9);
     let tokens_per_sec = if !generated_tokens.is_empty() {
         (generated_tokens.len() as f64) / gen_elapsed
@@ -4555,8 +4797,11 @@ pub fn run_generate(args: &CliArgs) -> Result<GenerationSummary> {
     } else {
         "standard"
     };
+    let effective_cmix_prune = packed_model
+        .as_ref()
+        .map_or(cmix_prune, PackedRunner::cmix_k_prune_config);
     println!(
-        "snn-cli generate | backend={} | mode={} | tokenizer={} (vocab={}) | fire {:.2}% | sparsity {:.2}% | w_zero {:.2}% | eff_ops {:.2}% | {:.1} tok/s",
+        "snn-cli generate | backend={} | mode={} | tokenizer={} (vocab={}) | fire {:.2}% | sparsity {:.2}% | w_zero {:.2}% | eff_ops {:.2}% | {:.1} tok/s | no_cli_assist={} | cmix_k_prune={}({:.3})",
         backend_name,
         mode_label,
         tokenizer.kind_name(),
@@ -4566,6 +4811,13 @@ pub fn run_generate(args: &CliArgs) -> Result<GenerationSummary> {
         avg_w_zero * 100.0,
         eff_ops * 100.0,
         tokens_per_sec,
+        args.no_cli_assist,
+        effective_cmix_prune.mode.as_str(),
+        effective_cmix_prune.sparsity,
+    );
+    println!(
+        "gen_timing | prefill_ms={:.3} | decode_ms={:.3} | p50_ms={:.3} | p95_ms={:.3} | decode_tok_s={:.2}",
+        prefill_ms, decode_ms, latency_p50_ms, latency_p95_ms, tokens_per_sec
     );
     if let Some(bytes) = packed_bytes {
         println!("packed_bitlinear_bytes={bytes}");
@@ -4602,6 +4854,34 @@ pub fn run_generate(args: &CliArgs) -> Result<GenerationSummary> {
     }
     if let Some(ref gprof) = gpu_profile {
         print!("{}", gprof.format_table(&backend_name, mode_label));
+    }
+    if let Some(json_path) = args.profile_json.as_deref() {
+        let report = ProfileJsonReport {
+            command: "generate".to_string(),
+            backend: backend_name.clone(),
+            mode: mode_label.to_string(),
+            no_cli_assist: args.no_cli_assist,
+            cli_assist: EffectiveCliAssistFlags::from_cli(args),
+            cmix_k_prune_mode: effective_cmix_prune.mode.as_str().to_string(),
+            cmix_k_sparsity: effective_cmix_prune.sparsity,
+            lm_head_int8: args.lm_head_int8,
+            prefill_ms: Some(prefill_ms),
+            decode_ms: Some(decode_ms),
+            tokens_per_sec: Some(tokens_per_sec),
+            latency_p50_ms: Some(latency_p50_ms),
+            latency_p95_ms: Some(latency_p95_ms),
+            avg_fire_rate: Some(avg_fire_rate),
+            avg_w_zero: Some(avg_w_zero),
+            eff_ops: Some(eff_ops),
+            eval_tokens: None,
+            eval_loss: None,
+            eval_ppl: None,
+            state_bytes_o1: packed_state.as_ref().map(RunnerState::memory_bytes),
+            gpu_profile_steps: gpu_profile.as_ref().map(GpuProfileAccumulator::steps),
+            gpu_step_profile: gpu_profile.as_ref().map(GpuProfileAccumulator::mean_profile),
+            kv_assist: Some(kv_assist.clone()),
+        };
+        write_profile_json(json_path, &report)?;
     }
     println!("--- output ---");
     println!("{full_text}");
@@ -4784,9 +5064,10 @@ pub fn run_chat_with_memory_and_io<R: BufRead, W: Write>(
     // Layer C: Stateful trigger gate (relative EMA entropy + function-word filter + per-turn fork cap).
     let mut recall_gate = RecallGate::new(recall_cfg.gate_config());
 
+    let cmix_prune = runner.cmix_k_prune_config();
     writeln!(
         writer,
-        "snn-cli chat | backend={} | mode={} | source={} | tokenizer={} (vocab={}) | state_o1_bytes={} | show_think={} | stop_on_eos={} | auto_salience={} | commands: /reset, /mem, /clear-symbols, /quit",
+        "snn-cli chat | backend={} | mode={} | source={} | tokenizer={} (vocab={}) | state_o1_bytes={} | show_think={} | stop_on_eos={} | no_cli_assist={} | auto_salience={} | symbol_virtualize={} | trie_bias={} | auto_recall={} | cmix_k_prune={}({:.3}) | commands: /reset, /mem, /clear-symbols, /quit",
         runner.backend_label(),
         runner.mode_label(),
         source_label,
@@ -4795,7 +5076,13 @@ pub fn run_chat_with_memory_and_io<R: BufRead, W: Write>(
         state_bytes_o1,
         args.show_think,
         stop_on_eos,
+        args.no_cli_assist,
         auto_salience,
+        symbol_virtualize,
+        trie_bias_enabled,
+        recall_cfg.enabled,
+        cmix_prune.mode.as_str(),
+        cmix_prune.sparsity,
     )?;
     writer.flush()?;
 
@@ -4976,6 +5263,8 @@ pub fn run_chat_with_memory_and_io<R: BufRead, W: Write>(
 
         recall_gate.reset_turn();
         let mut turn_kv_assist = KvAssistStats {
+            no_cli_assist: args.no_cli_assist,
+            auto_salience_enabled: auto_salience,
             symbol_virtualize_enabled: symbol_virtualize,
             virtualized_symbols: symbol_table.len(),
             trie_bias_enabled,
@@ -5173,6 +5462,35 @@ pub fn run_chat_with_memory_and_io<R: BufRead, W: Write>(
         )?;
         writer.flush()?;
     }
+    if let Some(json_path) = args.profile_json.as_deref() {
+        let last_tok_s = turns.last().map(|t| t.tokens_per_sec);
+        let report = ProfileJsonReport {
+            command: "chat".to_string(),
+            backend: runner.backend_label(),
+            mode: runner.mode_label().to_string(),
+            no_cli_assist: args.no_cli_assist,
+            cli_assist: EffectiveCliAssistFlags::from_cli(args),
+            cmix_k_prune_mode: cmix_prune.mode.as_str().to_string(),
+            cmix_k_sparsity: cmix_prune.sparsity,
+            lm_head_int8: args.lm_head_int8,
+            prefill_ms: None,
+            decode_ms: None,
+            tokens_per_sec: last_tok_s,
+            latency_p50_ms: None,
+            latency_p95_ms: None,
+            avg_fire_rate: None,
+            avg_w_zero: Some(runner.avg_w_zero()),
+            eff_ops: None,
+            eval_tokens: None,
+            eval_loss: None,
+            eval_ppl: None,
+            state_bytes_o1: Some(state_bytes_o1),
+            gpu_profile_steps: gpu_profile.as_ref().map(GpuProfileAccumulator::steps),
+            gpu_step_profile: gpu_profile.as_ref().map(GpuProfileAccumulator::mean_profile),
+            kv_assist: turns.last().map(|t| t.kv_assist.clone()),
+        };
+        write_profile_json(json_path, &report)?;
+    }
 
     let l1_entries = memory.l1_list()?;
 
@@ -5245,8 +5563,9 @@ pub fn run_bench_context(args: &CliArgs) -> Result<ContextBenchSummary> {
         None
     };
 
+    let cmix_prune = runner.cmix_k_prune_config();
     println!(
-        "snn-cli bench-context | backend={} | mode={} | source={} | d_model={} n_layers={} ffn_mult={} vocab={} | bitlinear(v={}, o={}) bitlinear_all={} | dynamic_decay={} (rank={}) tie_embeddings={} anchored_decay={} | context_len={}",
+        "snn-cli bench-context | backend={} | mode={} | source={} | d_model={} n_layers={} ffn_mult={} vocab={} | dense_rwkv={} no_spike_ternary={} bitlinear(v={}, o={}) bitlinear_all={} | dynamic_decay={} (rank={}) tie_embeddings={} anchored_decay={} | context_len={} | no_cli_assist={} | cmix_k_prune={}({:.3})",
         runner.backend_label(),
         runner.mode_label(),
         source_label,
@@ -5254,6 +5573,8 @@ pub fn run_bench_context(args: &CliArgs) -> Result<ContextBenchSummary> {
         cfg.n_layers,
         cfg.ffn_mult,
         cfg.vocab_size,
+        cfg.use_dense_baseline,
+        cfg.no_spike_ternary,
         cfg.use_bitlinear_v_proj,
         cfg.use_bitlinear_o_proj,
         cfg.use_bitlinear_all,
@@ -5262,6 +5583,9 @@ pub fn run_bench_context(args: &CliArgs) -> Result<ContextBenchSummary> {
         cfg.tie_embeddings,
         cfg.anchored_decay,
         args.context_len,
+        args.no_cli_assist,
+        cmix_prune.mode.as_str(),
+        cmix_prune.sparsity,
     );
     print_packed_memory_report("packed_memory_report", &report);
     println!(
@@ -5331,6 +5655,35 @@ pub fn run_bench_context(args: &CliArgs) -> Result<ContextBenchSummary> {
             gprof.format_table(&runner.backend_label(), runner.mode_label())
         );
     }
+    if let Some(json_path) = args.profile_json.as_deref() {
+        let last_tok_s = results.last().map(|p| p.window_tok_s);
+        let report = ProfileJsonReport {
+            command: "bench-context".to_string(),
+            backend: runner.backend_label(),
+            mode: runner.mode_label().to_string(),
+            no_cli_assist: args.no_cli_assist,
+            cli_assist: EffectiveCliAssistFlags::from_cli(args),
+            cmix_k_prune_mode: cmix_prune.mode.as_str().to_string(),
+            cmix_k_sparsity: cmix_prune.sparsity,
+            lm_head_int8: args.lm_head_int8,
+            prefill_ms: None,
+            decode_ms: None,
+            tokens_per_sec: last_tok_s,
+            latency_p50_ms: None,
+            latency_p95_ms: None,
+            avg_fire_rate: None,
+            avg_w_zero: Some(runner.avg_w_zero()),
+            eff_ops: None,
+            eval_tokens: Some(args.context_len),
+            eval_loss: None,
+            eval_ppl: None,
+            state_bytes_o1: Some(initial_state_bytes),
+            gpu_profile_steps: gpu_profile.as_ref().map(GpuProfileAccumulator::steps),
+            gpu_step_profile: gpu_profile.as_ref().map(GpuProfileAccumulator::mean_profile),
+            kv_assist: None,
+        };
+        write_profile_json(json_path, &report)?;
+    }
 
     Ok(ContextBenchSummary {
         context_len: args.context_len,
@@ -5338,6 +5691,200 @@ pub fn run_bench_context(args: &CliArgs) -> Result<ContextBenchSummary> {
         state_bytes_constant,
         checkpoints: results,
         memory_report: report,
+        gpu_profile,
+    })
+}
+
+/// Evaluates deterministic fixed-window teacher-forced perplexity (`--eval-ppl`) over the
+/// validation split of `--data-bin` or `--data` via [`PackedRunner`] (supporting `--packed`,
+/// `--cpu-fast`, `--packed-gpu`, `--gpu-fast`, `--lm-head-int8`, `--cmix-k-prune-mode`,
+/// `--cmix-k-sparsity`, `--profile-cpu`, `--profile-gpu`, and `--profile-json`).
+pub fn run_eval_ppl(args: &CliArgs) -> Result<EvalPplSummary> {
+    if args.eval_ppl_tokens < 2 {
+        bail!(
+            "--eval-ppl-tokens must be >= 2, got {}",
+            args.eval_ppl_tokens
+        );
+    }
+    let data_path = args
+        .data_bin
+        .as_deref()
+        .or(args.data.as_deref())
+        .context("--eval-ppl requires --data-bin <path.bin> or --data <path>")?;
+
+    let (cpu_packed, tokenizer, source_label) = if let Some(snnp_path) = args.load_packed.as_deref()
+    {
+        let packed = PackedSpikingRwkv::load_packed(snnp_path).with_context(|| {
+            format!("failed to load packed checkpoint '{}'", snnp_path.display())
+        })?;
+        let tok = resolve_packed_tokenizer(
+            args.tokenizer.as_deref(),
+            &args.ckpt_dir,
+            Some(snnp_path),
+            packed.config(),
+        )?;
+        (packed, tok, format!("load_packed({})", snnp_path.display()))
+    } else {
+        let (device, _) = select_inference_device();
+        device.seed(args.seed);
+        let (model, ckpt_cfg) = load_checkpoint(&args.ckpt_dir, &device)?;
+        let tok = resolve_generation_tokenizer(args.tokenizer.as_deref(), &ckpt_cfg)?;
+        (
+            model.into_packed_inference(),
+            tok,
+            format!("ckpt_dir({})", args.ckpt_dir.display()),
+        )
+    };
+
+    let dataset = if args.data_bin.is_some() || is_bin_dataset_file(data_path) {
+        let (ds, _vocab) = TokenDataset::from_bin_file(data_path, args.val_ratio as f32)?;
+        ds
+    } else {
+        TokenDataset::from_file(data_path, &tokenizer, args.val_ratio)?
+    };
+
+    let slice = if dataset.val_tokens().len() >= 2 {
+        dataset.val_tokens()
+    } else {
+        dataset.train_tokens()
+    };
+    let n_tokens = slice.len().min(args.eval_ppl_tokens);
+    if n_tokens < 2 {
+        bail!("--eval-ppl dataset split has fewer than 2 tokens");
+    }
+
+    let runner = PackedRunner::from_cpu(cpu_packed, args)?;
+    let cmix_prune = runner.cmix_k_prune_config();
+    let vocab_size = runner.config().vocab_size;
+    let avg_w_zero = runner.avg_w_zero();
+    let mut state = runner.init_state();
+    let state_bytes_o1 = state.memory_bytes();
+    let mut cpu_profile = (args.profile_cpu && runner.supports_cpu_profile())
+        .then(CpuProfileAccumulator::new);
+    let mut gpu_profile = if args.profile_gpu && runner.supports_gpu_profile() {
+        runner.init_gpu_profile()
+    } else {
+        None
+    };
+
+    let eval_steps = n_tokens - 1;
+    let mut latencies_ms = Vec::with_capacity(eval_steps);
+    let mut total_nll = 0.0f64;
+    let mut total_fire = 0.0f64;
+    let t_start = Instant::now();
+
+    for idx in 0..eval_steps {
+        let tok_in = slice.get_u32(idx) as usize;
+        let tok_target = slice.get_u32(idx + 1) as usize;
+        if tok_in >= vocab_size || tok_target >= vocab_size {
+            bail!(
+                "token id out of model vocab range ({vocab_size}) during --eval-ppl at pos {idx}: in={tok_in}, target={tok_target}"
+            );
+        }
+        let step_t0 = Instant::now();
+        let (logits, fire) = runner.forward_step_profiled(
+            tok_in,
+            &mut state,
+            cpu_profile.as_mut(),
+            gpu_profile.as_mut(),
+        );
+        latencies_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
+
+        let max_l = logits
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max) as f64;
+        let sum_exp: f64 = logits.iter().map(|&x| ((x as f64) - max_l).exp()).sum();
+        let log_z = max_l + sum_exp.ln();
+        let nll = -((logits[tok_target] as f64) - log_z);
+        total_nll += nll;
+        total_fire += fire as f64;
+    }
+
+    let elapsed_secs = t_start.elapsed().as_secs_f64().max(1e-9);
+    let val_loss = total_nll / (eval_steps as f64);
+    let ppl = val_loss.exp();
+    let avg_fire_rate = (total_fire / (eval_steps as f64)) as f32;
+    let eff_ops = effective_synapse_rate(avg_fire_rate, avg_w_zero);
+    let tokens_per_sec = (eval_steps as f64) / elapsed_secs;
+    let latency_p50_ms = compute_percentile_ms(&latencies_ms, 0.50);
+    let latency_p95_ms = compute_percentile_ms(&latencies_ms, 0.95);
+
+    println!(
+        "snn-cli eval-ppl | backend={} | mode={} | source={} | tokens={} | val_loss={:.6} | ppl={:.4} | fire {:.2}% | w_zero {:.2}% | eff_ops {:.2}% | {:.1} tok/s | p50_ms={:.3} | p95_ms={:.3} | no_cli_assist={} | cmix_k_prune={}({:.3})",
+        runner.backend_label(),
+        runner.mode_label(),
+        source_label,
+        eval_steps,
+        val_loss,
+        ppl,
+        avg_fire_rate * 100.0,
+        avg_w_zero * 100.0,
+        eff_ops * 100.0,
+        tokens_per_sec,
+        latency_p50_ms,
+        latency_p95_ms,
+        args.no_cli_assist,
+        cmix_prune.mode.as_str(),
+        cmix_prune.sparsity,
+    );
+    if let Some(ref prof) = cpu_profile
+        && prof.tokens > 0
+    {
+        print!(
+            "{}",
+            prof.format_table(&format!("{} | {}", runner.backend_label(), runner.mode_label()))
+        );
+    }
+    if let Some(ref gprof) = gpu_profile
+        && gprof.steps() > 0
+    {
+        print!(
+            "{}",
+            gprof.format_table(&runner.backend_label(), runner.mode_label())
+        );
+    }
+    if let Some(json_path) = args.profile_json.as_deref() {
+        let report = ProfileJsonReport {
+            command: "eval-ppl".to_string(),
+            backend: runner.backend_label(),
+            mode: runner.mode_label().to_string(),
+            no_cli_assist: args.no_cli_assist,
+            cli_assist: EffectiveCliAssistFlags::from_cli(args),
+            cmix_k_prune_mode: cmix_prune.mode.as_str().to_string(),
+            cmix_k_sparsity: cmix_prune.sparsity,
+            lm_head_int8: args.lm_head_int8,
+            prefill_ms: None,
+            decode_ms: Some(elapsed_secs * 1000.0),
+            tokens_per_sec: Some(tokens_per_sec),
+            latency_p50_ms: Some(latency_p50_ms),
+            latency_p95_ms: Some(latency_p95_ms),
+            avg_fire_rate: Some(avg_fire_rate),
+            avg_w_zero: Some(avg_w_zero),
+            eff_ops: Some(eff_ops),
+            eval_tokens: Some(eval_steps),
+            eval_loss: Some(val_loss),
+            eval_ppl: Some(ppl),
+            state_bytes_o1: Some(state_bytes_o1),
+            gpu_profile_steps: gpu_profile.as_ref().map(GpuProfileAccumulator::steps),
+            gpu_step_profile: gpu_profile.as_ref().map(GpuProfileAccumulator::mean_profile),
+            kv_assist: None,
+        };
+        write_profile_json(json_path, &report)?;
+    }
+
+    Ok(EvalPplSummary {
+        eval_tokens: eval_steps,
+        val_loss,
+        ppl,
+        avg_fire_rate,
+        avg_w_zero,
+        eff_ops,
+        tokens_per_sec,
+        latency_p50_ms,
+        latency_p95_ms,
+        cmix_k_prune: cmix_prune,
+        cpu_profile,
         gpu_profile,
     })
 }
@@ -6056,6 +6603,7 @@ Multiplication-free Spiking-RWKV × BitNet b1.58 language model exported by `snn
 | Anchored Multiscale Decay (`anchored_decay`) | `{anchored_decay}` |\n\
 | Tied Embeddings (`tie_embeddings`) | `{tie_emb}` |\n\
 | Dense RWKV Baseline (`use_dense_baseline`) | `{dense_rwkv}` |\n\
+| Non-Spiking Ternary Ablation (`no_spike_ternary`) | `{no_spike_ternary}` |\n\
 | LIF Config | `beta={beta}`, `v_th={v_th}`, `D={max_d}`, `hard_reset={hard_reset}`, `bipolar={bipolar}` |\n\
 | Packed 2-Bit Model Size | **{snnp_mb:.2} MiB** (vs {fp32_mb:.2} MiB FP32, **{comp:.2}x** compression) |\n\
 | $O(1)$ Recurrent State Size | **{state_bytes} bytes** ({state_kb:.1} KiB, constant for any context length) |\n\
@@ -6088,6 +6636,7 @@ snn-harness --load-packed model.snnp{tok_arg} --port 8080\n\
         anchored_decay = cfg.anchored_decay,
         tie_emb = cfg.tie_embeddings,
         dense_rwkv = cfg.use_dense_baseline,
+        no_spike_ternary = cfg.no_spike_ternary,
         beta = cfg.lif.beta,
         v_th = cfg.lif.v_th,
         max_d = cfg.lif.max_spike_level,
@@ -6159,6 +6708,8 @@ fn run_main() -> Result<()> {
         run_bench_scale(&args)?;
     } else if args.bench_context {
         run_bench_context(&args)?;
+    } else if args.eval_ppl {
+        run_eval_ppl(&args)?;
     } else if args.chat {
         run_chat(&args)?;
     } else if args.generate || args.verify_gpu_fast {
@@ -6266,6 +6817,7 @@ mod tests {
             bf16: false,
             precision: None,
             dense_rwkv: false,
+            no_spike_ternary: false,
             grpo: false,
             grpo_data: None,
             grpo_group_size: 4,
@@ -6288,6 +6840,7 @@ mod tests {
             chat: false,
             show_think: true,
             stop_on_eos: None,
+            no_cli_assist: false,
             auto_salience: true,
             no_auto_salience: false,
             show_salience: false,
@@ -6316,6 +6869,11 @@ mod tests {
             gpu_fast: false,
             verify_gpu_fast: false,
             profile_gpu: false,
+            cmix_k_prune_mode: "none".to_string(),
+            cmix_k_sparsity: 0.0,
+            eval_ppl: false,
+            eval_ppl_tokens: 2048,
+            profile_json: None,
             verify_packed: false,
             export_packed: None,
             load_packed: None,
@@ -9279,5 +9837,263 @@ mod tests {
                 e_fast.total_training_vram_bytes
             );
         }
+    }
+
+    #[test]
+    fn cli_no_cli_assist_and_pure_model_disable_all_assists() {
+        let defaults = CliArgs::try_parse_from(["snn-cli"]).unwrap();
+        assert!(!defaults.no_cli_assist);
+        assert!(defaults.auto_salience_enabled());
+        assert!(defaults.symbol_virtualize_enabled());
+        assert!(defaults.trie_bias_enabled());
+        assert!(!defaults.auto_recall_enabled());
+
+        for flag in ["--no-cli-assist", "--pure-model"] {
+            let bare = CliArgs::try_parse_from(["snn-cli", flag]).unwrap();
+            assert!(bare.no_cli_assist, "{flag} must set no_cli_assist=true");
+            assert!(!bare.auto_salience_enabled());
+            assert!(!bare.symbol_virtualize_enabled());
+            assert!(!bare.trie_bias_enabled());
+            assert!(!bare.auto_recall_enabled());
+            assert!(!AutoRecallConfig::from_cli(&bare).enabled);
+
+            // Must override even when every assist is explicitly requested on the command line!
+            let forced_off = CliArgs::try_parse_from([
+                "snn-cli",
+                flag,
+                "--auto-salience=true",
+                "--symbol-virtualize=true",
+                "--trie-bias=true",
+                "--auto-recall",
+            ])
+            .unwrap();
+            assert!(forced_off.no_cli_assist);
+            let eff = EffectiveCliAssistFlags::from_cli(&forced_off);
+            assert_eq!(
+                eff,
+                EffectiveCliAssistFlags {
+                    no_cli_assist: true,
+                    auto_salience: false,
+                    symbol_virtualize: false,
+                    trie_bias: false,
+                    auto_recall: false,
+                }
+            );
+            assert!(!AutoRecallConfig::from_cli(&forced_off).enabled);
+        }
+    }
+
+    #[test]
+    fn cli_no_spike_ternary_and_cmix_k_prune_parsing_and_validation() {
+        // 1. `--no-spike-ternary` wires cleanly into SpikingRwkvConfig & `--dry-run-vram`
+        let nst = CliArgs::try_parse_from([
+            "snn-cli",
+            "--preset",
+            "115m",
+            "--no-spike-ternary",
+            "--dry-run-vram",
+        ])
+        .unwrap();
+        assert!(nst.no_spike_ternary);
+        assert!(!nst.dense_rwkv);
+        let cfg = nst
+            .build_model_config(16_384, PrecisionMode::Bf16)
+            .expect("build_model_config with --no-spike-ternary must succeed");
+        assert!(cfg.no_spike_ternary);
+        assert!(!cfg.use_dense_baseline);
+        run_dry_run_vram(&nst).expect("--preset 115m --no-spike-ternary --dry-run-vram");
+
+        // 2. Conflicting `--dense-rwkv --no-spike-ternary` rejected with clear error
+        let conflict = CliArgs::try_parse_from([
+            "snn-cli",
+            "--preset",
+            "115m",
+            "--dense-rwkv",
+            "--no-spike-ternary",
+            "--dry-run-vram",
+        ])
+        .unwrap();
+        let err = conflict
+            .build_model_config(16_384, PrecisionMode::Fp32)
+            .expect_err("--dense-rwkv --no-spike-ternary must be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("--dense-rwkv") && msg.contains("--no-spike-ternary"),
+            "unexpected conflict error message: {msg}"
+        );
+        assert!(run_dry_run_vram(&conflict).is_err());
+
+        // 3. Valid `--cmix-k-prune-mode` + `--cmix-k-sparsity` combinations
+        for (mode_str, sp_str, expected_mode, expected_enabled) in [
+            ("none", "0.0", CmixKPruneMode::None, false),
+            ("int8-zero", "0.125", CmixKPruneMode::Int8Zero, true),
+            ("teal", "0.25", CmixKPruneMode::Teal, true),
+            ("wina", "0.50", CmixKPruneMode::Wina, true),
+        ] {
+            let parsed = CliArgs::try_parse_from([
+                "snn-cli",
+                "--cmix-k-prune-mode",
+                mode_str,
+                "--cmix-k-sparsity",
+                sp_str,
+            ])
+            .unwrap();
+            let pcfg = parsed
+                .resolve_cmix_k_prune_config()
+                .expect("valid cmix-k-prune config");
+            assert_eq!(pcfg.mode, expected_mode);
+            assert_eq!(pcfg.is_enabled(), expected_enabled);
+        }
+
+        // 4. Invalid mode, sparsity >= 1.0, negative sparsity, NaN, and mode=none with sparsity > 0
+        for bad_args in [
+            vec!["snn-cli", "--cmix-k-prune-mode", "bogus", "--cmix-k-sparsity", "0.25"],
+            vec!["snn-cli", "--cmix-k-prune-mode", "teal", "--cmix-k-sparsity", "1.0"],
+            vec!["snn-cli", "--cmix-k-prune-mode", "wina", "--cmix-k-sparsity", "1.5"],
+            vec!["snn-cli", "--cmix-k-prune-mode", "teal", "--cmix-k-sparsity=-0.1"],
+            vec!["snn-cli", "--cmix-k-prune-mode", "none", "--cmix-k-sparsity", "0.25"],
+        ] {
+            let parsed = CliArgs::try_parse_from(&bad_args).unwrap();
+            assert!(
+                parsed.resolve_cmix_k_prune_config().is_err(),
+                "expected invalid cmix-k-prune args to fail: {bad_args:?}"
+            );
+        }
+        let mut nan_args = CliArgs::try_parse_from(["snn-cli", "--cmix-k-prune-mode", "teal"]).unwrap();
+        nan_args.cmix_k_sparsity = f32::NAN;
+        assert!(nan_args.resolve_cmix_k_prune_config().is_err());
+    }
+
+    #[test]
+    fn e2e_no_cli_assist_cmix_k_prune_eval_ppl_and_profile_json() {
+        let tmp = unique_temp_dir("no_cli_assist_cmix_prune");
+        let corpus_path = tmp.join("corpus.txt");
+        let ckpt_dir = tmp.join("ckpt");
+        let snnp_path = tmp.join("model.snnp");
+        let gen_json_path = tmp.join("gen_profile.json");
+        let ppl_json_path = tmp.join("ppl_profile.json");
+
+        fs::write(
+            &corpus_path,
+            "TerSpike pure-model --no-cli-assist and ChannelMix.k_proj pruning test corpus.\n"
+                .repeat(32),
+        )
+        .expect("write corpus");
+
+        let mut train_args = base_args(ckpt_dir.clone());
+        train_args.data = Some(corpus_path.clone());
+        train_args.steps = 2;
+        train_args.d_model = Some(32);
+        train_args.n_layers = Some(2);
+        train_args.ffn_mult = Some(2);
+        train_args.bitlinear_all = Some(true);
+        train_args.dynamic_decay = Some(true);
+        train_args.decay_lora_rank = Some(8);
+        train_args.anchored_decay = Some(true);
+        train_args.tie_embeddings = Some(true);
+        train_args.max_spike_level = Some(2);
+        train_args.export_packed = Some(snnp_path.clone());
+        run_train(&train_args).expect("train + export .snnp");
+
+        // 1. `--generate --no-cli-assist --auto-recall --profile-json` isolates pure model completely
+        let uuid = "9a4b7c12-1e3f-48c0-b123-456789abcdef";
+        let mut gen_args = base_args(tmp.join("no_ckpt"));
+        gen_args.generate = true;
+        gen_args.load_packed = Some(snnp_path.clone());
+        gen_args.no_cli_assist = true;
+        gen_args.auto_salience = true;
+        gen_args.symbol_virtualize = true;
+        gen_args.trie_bias = true;
+        gen_args.auto_recall = true;
+        gen_args.prompt = format!("Check uuid={uuid} fn calculate_decay ");
+        gen_args.max_tokens = 8;
+        gen_args.temperature = 0.0;
+        gen_args.cmix_k_prune_mode = "wina".to_string();
+        gen_args.cmix_k_sparsity = 0.25;
+        gen_args.profile_json = Some(gen_json_path.clone());
+        let gen_sum = run_generate(&gen_args).expect("--generate --no-cli-assist must succeed");
+        assert!(gen_sum.kv_assist.no_cli_assist);
+        assert!(!gen_sum.kv_assist.auto_salience_enabled);
+        assert!(!gen_sum.kv_assist.symbol_virtualize_enabled);
+        assert_eq!(gen_sum.kv_assist.virtualized_symbols, 0);
+        assert!(!gen_sum.kv_assist.trie_bias_enabled);
+        assert_eq!(gen_sum.kv_assist.trie_entries, 0);
+        assert!(!gen_sum.kv_assist.auto_recall_enabled);
+        assert!(gen_sum.l1_pinned_entries.is_empty());
+
+        let gen_json_raw = fs::read_to_string(&gen_json_path).expect("read gen_profile.json");
+        let gen_val: serde_json::Value =
+            serde_json::from_str(&gen_json_raw).expect("parse gen_profile.json");
+        assert_eq!(gen_val["no_cli_assist"], serde_json::json!(true));
+        assert_eq!(gen_val["cli_assist"]["auto_salience"], serde_json::json!(false));
+        assert_eq!(gen_val["cli_assist"]["symbol_virtualize"], serde_json::json!(false));
+        assert_eq!(gen_val["cli_assist"]["trie_bias"], serde_json::json!(false));
+        assert_eq!(gen_val["cli_assist"]["auto_recall"], serde_json::json!(false));
+        assert_eq!(gen_val["cmix_k_prune_mode"], serde_json::json!("wina"));
+        assert!(gen_val["prefill_ms"].as_f64().is_some());
+        assert!(gen_val["latency_p50_ms"].as_f64().is_some());
+        assert!(gen_val["latency_p95_ms"].as_f64().is_some());
+
+        // 2. `--chat --pure-model` startup banner records no_cli_assist=true and all assists false
+        let mut chat_args = base_args(ckpt_dir);
+        chat_args.chat = true;
+        chat_args.load_packed = Some(snnp_path.clone());
+        chat_args.cpu_fast = true;
+        chat_args.no_cli_assist = true;
+        chat_args.auto_recall = true;
+        chat_args.cmix_k_prune_mode = "int8-zero".to_string();
+        chat_args.cmix_k_sparsity = 0.125;
+        chat_args.max_tokens = 4;
+        let script = format!("Ping {uuid}\n/quit\n");
+        let mut reader = io::Cursor::new(script.as_bytes());
+        let mut chat_out = Vec::new();
+        let chat_sum =
+            run_chat_with_io(&chat_args, &mut reader, &mut chat_out, false).expect("--chat pure");
+        assert_eq!(chat_sum.turns.len(), 1);
+        assert_eq!(chat_sum.turns[0].kv_assist.virtualized_symbols, 0);
+        assert_eq!(chat_sum.turns[0].l1_pinned_count, 0);
+        let banner = String::from_utf8(chat_out).expect("utf8 chat output");
+        assert!(banner.contains("no_cli_assist=true"));
+        assert!(banner.contains("auto_salience=false"));
+        assert!(banner.contains("symbol_virtualize=false"));
+        assert!(banner.contains("trie_bias=false"));
+        assert!(banner.contains("auto_recall=false"));
+        assert!(banner.contains("cmix_k_prune=int8-zero(0.125)"));
+
+        // 3. `--eval-ppl --gpu-fast --lm-head-int8 --profile-gpu --cmix-k-prune-mode teal --profile-json`
+        let mut ppl_args = base_args(tmp.join("no_ckpt_2"));
+        ppl_args.eval_ppl = true;
+        ppl_args.eval_ppl_tokens = 48;
+        ppl_args.data = Some(corpus_path);
+        ppl_args.load_packed = Some(snnp_path);
+        ppl_args.gpu_fast = true;
+        ppl_args.lm_head_int8 = true;
+        ppl_args.profile_gpu = true;
+        ppl_args.no_cli_assist = true;
+        ppl_args.cmix_k_prune_mode = "teal".to_string();
+        ppl_args.cmix_k_sparsity = 0.25;
+        ppl_args.profile_json = Some(ppl_json_path.clone());
+        let ppl_sum = run_eval_ppl(&ppl_args).expect("--eval-ppl --gpu-fast must succeed");
+        assert!(ppl_sum.val_loss.is_finite() && ppl_sum.ppl.is_finite() && ppl_sum.ppl > 0.0);
+        assert_eq!(
+            ppl_sum.cmix_k_prune,
+            CmixKPruneConfig::new(CmixKPruneMode::Teal, 0.25)
+        );
+        let ppl_json_raw = fs::read_to_string(&ppl_json_path).expect("read ppl_profile.json");
+        let ppl_val: serde_json::Value =
+            serde_json::from_str(&ppl_json_raw).expect("parse ppl_profile.json");
+        assert_eq!(ppl_val["command"], serde_json::json!("eval-ppl"));
+        assert_eq!(ppl_val["no_cli_assist"], serde_json::json!(true));
+        assert_eq!(ppl_val["cmix_k_prune_mode"], serde_json::json!("teal"));
+        assert_eq!(ppl_val["cmix_k_sparsity"], serde_json::json!(0.25));
+        let gp = &ppl_val["gpu_step_profile"];
+        assert!(gp["dispatch_us"].as_f64().is_some());
+        assert!(gp["cmix_k_proj_us"].as_f64().is_some());
+        assert!(gp["d2h_sync_us"].as_f64().is_some());
+        assert_eq!(gp["lm_head_is_int8"], serde_json::json!(true));
+        assert!(gp["layer_fire_rates"].as_array().is_some_and(|a| !a.is_empty()));
+        assert!(gp["effective_vram_read_mb_per_tok"].as_f64().is_some());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -159,3 +159,98 @@ Verify the full 80-item pipeline (real `rustc`, mock local HTTP judge, `--rejudg
 ```bash
 python eval/test_eval_80_e2e.py
 ```
+
+---
+
+# 64-Incident Interleaved Multi-Session & Energy Benchmark
+
+Alongside Golden Eval 80 (which measures single-turn coding, math, harness tags, and Japanese prose quality), this repository provides a deterministic **1 → 8 → 64 interleaved operational incident benchmark** ([`eval/generate_64_incidents.py`](./generate_64_incidents.py) + [`eval/bench_64_sessions.py`](./bench_64_sessions.py)) designed to measure **$O(1)$-state operational reliability, cross-session isolation, and energy efficiency (`J/success`)** under realistic multi-session churn—including session switching, state save/restore, and full recurrent-state `/reset`-then-resume.
+
+See [Roadmap v1.1](../docs/ROADMAP_v1_1.md) for how this benchmark anchors TerSpike's long-context evaluation strategy (Principle 5).
+
+## 1. Deterministic Dataset Generator (`eval/generate_64_incidents.py`)
+
+Generates fixed-seed, machine-verifiable JSONL timelines for `1`, `8`, or `64` interleaved incidents using pure Python 3 stdlib:
+
+```bash
+python eval/generate_64_incidents.py --num-sessions 64 --seed 20260401 --out eval/tmp_inc64.jsonl
+```
+
+### Interleaved Events & Timeline Checkpoints
+- **Operational Events**:
+  - `incident_open`: initial incident creation (`owner`, `config_key=value`, `LOG-XXX-01`)
+  - `owner_handover` (担当者変更): structured handovers and Japanese natural-language retraction/correction handovers
+  - `deploy_defer` / `deploy_resume` (デプロイ延期と再開): structured and natural-language status updates
+  - `config_update` (設定値の訂正・上書き): structured `config=k=v` updates plus natural-language correction/retraction phrasing (isolating genuine model understanding over naive regex parsers)
+  - `outage_recovery` (障害復旧): transitions to recovery verification
+  - `missing_evidence` (根拠欠損・矛盾): explicit `[MISSING_RECORD]` and subtle `[AUDIT_WARN]` ambiguous reports where guessing is forbidden and ground-truth `next_action` MUST be `"hold"`
+- **Lifecycle Checkpoints**: `state_save`, `session_switch`, `state_restore`, and `reset_and_resume` (wipes volatile in-model state while retaining external SQLite L1/L2 memory).
+- **100% Deterministic Ground Truth**: Every `query` carries exact `current_owner`, `latest_config_value`, `evidence_log_id`, `next_action` (exact tool call with arguments, or `"hold"`), plus strictly disjoint `other_session_entities` (`owners`, `config_values`, `log_ids`, `session_ids`, `service_names`) for zero-false-positive cross-session contamination checks.
+
+## 2. Multi-Session & Energy Benchmark Runner (`eval/bench_64_sessions.py`)
+
+Evaluates session counts `1 -> 8 -> 64` across **4 controlled conditions** on identical ground-truth tasks:
+
+| Condition | ID | Description | Purpose |
+| :--- | :--- | :--- | :--- |
+| **Condition 0** | `rule_sqlite` | Pure deterministic rule parser + SQLite DB (zero LLM) | Isolates LLM value-add on natural-language retractions & ambiguous holds |
+| **Condition 1** | `model_only` | Model alone (`--no-cli-assist`, external memory & tools OFF) | Measures raw model behavior across `/reset` and 64-session churn |
+| **Condition 2** | `model_memory` | Model + External Memory (Salience L1 + Verified L2 SQLite) | Measures $O(1)$ state + persistent external memory recovery |
+| **Condition 3** | `model_memory_tools` | Model + External Memory + fixed 4-tool set (`--tool-budget` cap) | Measures full agent reliability (`mem_get_latest`, `mem_search`, `verify_evidence`, `check_action_policy`) |
+
+### Fair Transformer Comparison Adapter (`--backend`)
+
+Every backend receives the **exact same** SQLite search corpus, 4-tool JSON schema, and per-query `--tool-budget` cap:
+
+- `--backend mock`: Deterministic CPU-only behavioral simulator for `--self-test` and CI.
+- `--backend snn-cli`: Runs TerSpike `snn-cli` (automatically passes `--no-cli-assist` in Condition 1).
+- `--backend openai-http`: Calls any local/LAN OpenAI-compatible server (e.g., `Qwen2.5-0.5B-Instruct` via `llama-server`, `vLLM`, `mlx_lm.server`, or `Ollama`) with the same strict No-Cloud-API localhost/`.local`/RFC1918 URL guardrail as Golden Eval 80.
+- `--backend cmd`: Generic CLI wrapper receiving standardized JSON on stdin and returning JSON on stdout.
+
+Example — TerSpike (`snn-cli`) vs local `Qwen2.5-0.5B-Instruct` (`openai-http`):
+
+```bash
+# TerSpike (GPU fast inference + nvidia-smi power telemetry)
+python eval/bench_64_sessions.py \
+  --backend snn-cli \
+  --snn-cli ./target/release/snn-cli \
+  --model-snnp /path/to/model.snnp \
+  --tokenizer /path/to/v2_bpe16k.json \
+  --snn-exec-mode gpu-fast \
+  --lm-head-int8 \
+  --session-counts 1,8,64 \
+  --tool-budget 4 \
+  --gpu-power-mode nvidia-smi \
+  --system-power-mode auto \
+  --out-json eval/results/terspike_64sess.json \
+  --out-md eval/results/terspike_64sess.md
+
+# Fair Small-Transformer Baseline (exact same SQLite corpus & --tool-budget 4)
+python eval/bench_64_sessions.py \
+  --backend openai-http \
+  --openai-url http://127.0.0.1:8080/v1 \
+  --openai-model Qwen2.5-0.5B-Instruct \
+  --session-counts 1,8,64 \
+  --tool-budget 4 \
+  --gpu-power-mode nvidia-smi \
+  --system-power-mode auto \
+  --out-json eval/results/qwen05b_64sess.json \
+  --out-md eval/results/qwen05b_64sess.md
+```
+
+### Required Output Metrics (JSON + Markdown Summary Table)
+
+1. **Cross-session contamination count** (target `0`): automated scan of predicted fields + raw output against disjoint `other_session_entities`.
+2. **Latest-value exact match rate**: exact match on `latest_config_value` (alongside `current_owner`, `evidence_log_id`, `next_action`, and strict all-fields `task_success_rate`).
+3. **Hold-on-missing-evidence accuracy**: exact `"hold"` accuracy on missing/ambiguous evidence queries (plus `false_hold_rate`).
+4. **Total memory footprint incl. external memory**: `total_ram_mib` (breaking out `process_rss_mib`, `model_state_ram_mib`, and SQLite `external_memory_ram_mib`) + `vram_mib`.
+5. **Latency `p50` & `p95` (ms)** across `1 / 8 / 64` sessions.
+6. **Energy per successful task (`J/success`)**: total Joules across **all attempts including failures and retries** divided by `success_count`, explicitly reporting **`N/A`** whenever `success_count == 0` or telemetry is unavailable; separates **GPU-only power** (`nvidia-smi`) and **System/Device power** (Linux RAPL / external `--system-power-cmd` / `N/A`).
+
+### CPU-Only Self-Test (Zero GPU Required)
+
+Runs 1 / 8 / 64 dataset generation, all 4 conditions (`rule_sqlite`, `model_only`, `model_memory`, `model_memory_tools`), an intentional 0-success edge case verifying `J/success == "N/A"`, an intentional cross-session leak test verifying contamination detection, the local-only URL guardrail, and JSON + Markdown report rendering in a temporary directory:
+
+```bash
+python eval/bench_64_sessions.py --self-test
+```

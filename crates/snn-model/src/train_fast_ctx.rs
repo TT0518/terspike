@@ -162,6 +162,9 @@ impl StepWeightCache {
             if let Some(o_bit) = &tm.o_proj.bit {
                 insert_param(o_bit.weight.id, o_bit.weight.val());
             }
+            if let Some(o_int8) = &tm.o_proj.int8_bit {
+                insert_param(o_int8.weight.id, o_int8.weight.val());
+            }
             let cm = &block.channel_mix;
             if let Some(k_bit) = &cm.k_proj_bit {
                 insert_param(k_bit.weight.id, k_bit.weight.val());
@@ -171,6 +174,9 @@ impl StepWeightCache {
             }
             if let Some(v_bit) = &cm.v_proj.bit {
                 insert_param(v_bit.weight.id, v_bit.weight.val());
+            }
+            if let Some(v_int8) = &cm.v_proj.int8_bit {
+                insert_param(v_int8.weight.id, v_int8.weight.val());
             }
         }
 

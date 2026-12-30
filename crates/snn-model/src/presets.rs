@@ -544,14 +544,23 @@ pub fn count_parameters(config: &SpikingRwkvConfig) -> ParamBreakdown {
         total_ch_dense_proj = sum_v_proj_ch_params.saturating_add(sum_ch_cont_proj_params);
     } else {
         if config.use_bitlinear_o_proj {
-            tm_spike_ternary = tm_spike_ternary.saturating_add(o_proj_params);
+            if config.no_spike_ternary {
+                tm_int8_ternary = tm_int8_ternary.saturating_add(o_proj_params);
+            } else {
+                tm_spike_ternary = tm_spike_ternary.saturating_add(o_proj_params);
+            }
             tm_ternary_projs += 1;
         } else {
             tm_dense_proj = tm_dense_proj.saturating_add(o_proj_params);
         }
 
         if config.use_bitlinear_v_proj {
-            total_ch_spike_ternary = total_ch_spike_ternary.saturating_add(sum_v_proj_ch_params);
+            if config.no_spike_ternary {
+                total_ch_int8_ternary = total_ch_int8_ternary.saturating_add(sum_v_proj_ch_params);
+            } else {
+                total_ch_spike_ternary =
+                    total_ch_spike_ternary.saturating_add(sum_v_proj_ch_params);
+            }
             ch_ternary_projs += 1;
         } else {
             total_ch_dense_proj = total_ch_dense_proj.saturating_add(sum_v_proj_ch_params);
@@ -1132,7 +1141,7 @@ fn format_vram_report_inner(
         cfg.vocab_size,
     ));
     out.push_str(&format!(
-        "Model Flags  : bitlinear_all={} | bitlinear(v={}, o={}) | dynamic_decay={} (rank={}) | anchored_decay={} | tie_embeddings={} | max_spike_level={} | dense_rwkv={}\n",
+        "Model Flags  : bitlinear_all={} | bitlinear(v={}, o={}) | dynamic_decay={} (rank={}) | anchored_decay={} | tie_embeddings={} | max_spike_level={} | dense_rwkv={} | no_spike_ternary={}\n",
         cfg.use_bitlinear_all,
         cfg.use_bitlinear_v_proj,
         cfg.use_bitlinear_o_proj,
@@ -1142,6 +1151,7 @@ fn format_vram_report_inner(
         cfg.tie_embeddings,
         cfg.lif.max_spike_level,
         cfg.use_dense_baseline,
+        cfg.is_no_spike_ternary(),
     ));
     out.push_str(&format!(
         "Train Setup  : precision={} | grad_checkpoint={} | batch_size={} | seq_len={} (tokens/micro_batch={})\n",
@@ -1805,5 +1815,43 @@ mod tests {
                 e_both.training_activations.total_activation_bytes as f64 / GIB,
             );
         }
+    }
+
+    #[test]
+    fn presets_no_spike_ternary_param_breakdown_and_vram_report() {
+        let base_115m = ModelPreset::P115m.to_config();
+        let nst_115m = base_115m.clone().with_no_spike_ternary(true);
+
+        let p_base = count_parameters(&base_115m);
+        let p_nst = count_parameters(&nst_115m);
+
+        // Total params, ternary total params, and projection count stay identical,
+        // while o_proj & v_proj shift from Spike BitLinear to INT8-act BitLinear.
+        assert_eq!(p_nst.total_params, p_base.total_params);
+        assert_eq!(p_nst.ternary_total_params, p_base.ternary_total_params);
+        assert_eq!(p_nst.num_ternary_projections, p_base.num_ternary_projections);
+        assert_eq!(p_nst.ternary_spike_bitlinear_params, 0);
+        assert_eq!(p_nst.ternary_int8_bitlinear_params, p_nst.ternary_total_params);
+
+        let est = estimate_memory(&nst_115m, 2, 128, Some(ModelPreset::P115m));
+        let report = format_vram_report(&est);
+        assert!(report.contains("no_spike_ternary=true"));
+
+        // Match live instantiated small model + PackedMemoryReport
+        let small = SpikingRwkvConfig::new(128, 32, 2)
+            .with_ffn_mult(2)
+            .with_bitlinear_all(true)
+            .with_tie_embeddings(true)
+            .with_no_spike_ternary(true);
+        let dev = Device::default();
+        let model = small.init(&dev);
+        let p_small = count_parameters(&small);
+        assert_eq!(p_small.total_params, model.num_params() as u64);
+        assert_eq!(p_small.ternary_spike_bitlinear_params, 0);
+        assert_eq!(p_small.ternary_int8_bitlinear_params, p_small.ternary_total_params);
+        let packed = model.into_packed_inference();
+        let live = packed.memory_report();
+        assert_eq!(p_small.total_params, live.total_params as u64);
+        assert_eq!(p_small.ternary_total_params, live.ternary_params as u64);
     }
 }

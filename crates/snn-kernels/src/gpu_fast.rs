@@ -1687,32 +1687,42 @@ pub fn rwkv_lif_step_fused_cpu(
     k_active
 }
 
-/// Strictly FP32 CPU equivalent of [`channel_mix_lif_step_fused_kernel`].
-///
-/// Updates `channel_lif_v[0..d_ffn]` in-place, writes `spikes_out[0..d_ffn]`, compacts active
-/// integer spikes into `(active_idx_out[0..K], active_val_out[0..K])`, and returns `K`.
-pub fn channel_mix_lif_step_fused_cpu(
+/// ChannelMix activation mode: standard LIF spiking (`use_dense_baseline=false, no_spike_ternary=false`).
+pub const CMIX_ACT_LIF: u32 = 0;
+/// ChannelMix activation mode: continuous `relu(x)^2` (`use_dense_baseline=true`).
+pub const CMIX_ACT_RELU_SQ: u32 = 1;
+/// ChannelMix activation mode: continuous `silu(x) = x * sigmoid(x)` (`no_spike_ternary=true, use_dense_baseline=false`).
+pub const CMIX_ACT_SILU: u32 = 2;
+
+/// Strictly FP32 CPU equivalent of [`channel_mix_lif_step_fused_kernel`] supporting all three
+/// activation modes (`CMIX_ACT_LIF`, `CMIX_ACT_RELU_SQ`, `CMIX_ACT_SILU`).
+#[allow(clippy::too_many_arguments)]
+pub fn channel_mix_lif_step_fused_cpu_with_act(
     k_ffn: &[f32],
     channel_lif_v: &mut [f32],
     spikes_out: &mut [f32],
     active_idx_out: &mut [u32],
     active_val_out: &mut [i32],
     lif: &LifConfig,
-    dense_baseline: bool,
+    act_mode: u32,
 ) -> usize {
     let d_ffn = k_ffn.len();
     assert_eq!(channel_lif_v.len(), d_ffn);
     assert_eq!(spikes_out.len(), d_ffn);
-    if !dense_baseline {
+    if act_mode == CMIX_ACT_LIF {
         assert!(active_idx_out.len() >= d_ffn);
         assert!(active_val_out.len() >= d_ffn);
     }
 
     let mut k_active = 0usize;
     for c in 0..d_ffn {
-        if dense_baseline {
+        if act_mode == CMIX_ACT_RELU_SQ {
             let r = k_ffn[c].max(0.0_f32);
             spikes_out[c] = r * r;
+            k_active += 1;
+        } else if act_mode == CMIX_ACT_SILU {
+            let v = k_ffn[c];
+            spikes_out[c] = v * sigmoid_scalar_f32(v);
             k_active += 1;
         } else {
             let (s, next_v) = lif_step_scalar_exact(k_ffn[c], channel_lif_v[c], lif);
@@ -1727,6 +1737,35 @@ pub fn channel_mix_lif_step_fused_cpu(
         }
     }
     k_active
+}
+
+/// Strictly FP32 CPU equivalent of [`channel_mix_lif_step_fused_kernel`].
+///
+/// Updates `channel_lif_v[0..d_ffn]` in-place, writes `spikes_out[0..d_ffn]`, compacts active
+/// integer spikes into `(active_idx_out[0..K], active_val_out[0..K])`, and returns `K`.
+pub fn channel_mix_lif_step_fused_cpu(
+    k_ffn: &[f32],
+    channel_lif_v: &mut [f32],
+    spikes_out: &mut [f32],
+    active_idx_out: &mut [u32],
+    active_val_out: &mut [i32],
+    lif: &LifConfig,
+    dense_baseline: bool,
+) -> usize {
+    let act_mode = if dense_baseline {
+        CMIX_ACT_RELU_SQ
+    } else {
+        CMIX_ACT_LIF
+    };
+    channel_mix_lif_step_fused_cpu_with_act(
+        k_ffn,
+        channel_lif_v,
+        spikes_out,
+        active_idx_out,
+        active_val_out,
+        lif,
+        act_mode,
+    )
 }
 
 /// CubeCL 0.11.4 Kernel 3: Strictly FP32 Fused RWKV Decay + Recurrent State + LIF Update +
@@ -2135,6 +2174,212 @@ pub fn channel_mix_lif_step_fused_kernel(
             active_idx_and_counts[total_offset as usize] += total_k;
         }
     }
+}
+
+/// CubeCL 0.11.4 Fused ChannelMix Activation + Spike Compaction Kernel supporting all three
+/// activation modes (`CMIX_ACT_LIF = 0`, `CMIX_ACT_RELU_SQ = 1`, `CMIX_ACT_SILU = 2`).
+#[cube(launch)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::manual_div_ceil,
+    clippy::collapsible_if,
+    clippy::assign_op_pattern
+)]
+pub fn channel_mix_lif_step_fused_act_kernel(
+    k_ffn: &[f32],
+    state_buf: &mut [f32],
+    spikes_f32: &mut [f32],
+    active_idx_and_counts: &mut [u32],
+    active_val: &mut [i32],
+    d_ffn: u32,
+    chan_lif_v_offset: u32,
+    count_offset: u32,
+    total_offset: u32,
+    idx_offset: u32,
+    beta: f32,
+    v_th: f32,
+    #[comptime] hard_reset: bool,
+    #[comptime] max_spike_level: u32,
+    #[comptime] bipolar: bool,
+    #[comptime] act_mode: u32,
+    #[comptime] accum_total_spikes: bool,
+) {
+    let mut s_scan = Shared::<[u32]>::new_slice(256usize);
+    let mut s_running = Shared::<[u32]>::new_slice(1usize);
+
+    let tid = UNIT_POS as usize;
+    let n = d_ffn as usize;
+    let clv_off = chan_lif_v_offset as usize;
+    let num_tiles = (n + 255usize) / 256usize;
+
+    if tid == 0usize {
+        s_running[0usize] = 0u32;
+    }
+    sync_cube();
+
+    let zero_f = f32::new(0.0_f32);
+    let one_f = f32::new(1.0_f32);
+
+    for tile in 0..num_tiles {
+        let c = tile * 256usize + tid;
+        let mut val_int = i32::new(0);
+
+        if c < n {
+            let x_c = k_ffn[c];
+            if comptime!(act_mode == 1u32) {
+                let r = select(x_c > zero_f, x_c, zero_f);
+                spikes_f32[c] = r * r;
+            } else if comptime!(act_mode == 2u32) {
+                let sig_c = one_f / (one_f + (zero_f - x_c).exp());
+                spikes_f32[c] = x_c * sig_c;
+            } else {
+                let v = state_buf[clv_off + c] * beta + x_c;
+                let spike_f = if comptime!(bipolar) {
+                    if comptime!(max_spike_level == 1) {
+                        let pos = select((v - v_th) >= zero_f, one_f, zero_f);
+                        let neg = select(((zero_f - v) - v_th) >= zero_f, one_f, zero_f);
+                        pos - neg
+                    } else {
+                        let max_d = f32::cast_from(max_spike_level);
+                        let pos = (v / v_th).floor().clamp(zero_f, max_d);
+                        let neg = ((zero_f - v) / v_th).floor().clamp(zero_f, max_d);
+                        pos - neg
+                    }
+                } else if comptime!(max_spike_level == 1) {
+                    select((v - v_th) >= zero_f, one_f, zero_f)
+                } else {
+                    let max_d = f32::cast_from(max_spike_level);
+                    (v / v_th).floor().clamp(zero_f, max_d)
+                };
+
+                let v_next = if comptime!(hard_reset) {
+                    let fired = spike_f.abs().clamp(zero_f, one_f);
+                    v * (one_f - fired)
+                } else {
+                    v - spike_f * v_th
+                };
+
+                state_buf[clv_off + c] = v_next;
+                spikes_f32[c] = spike_f;
+                val_int = i32::cast_from(spike_f);
+            }
+        }
+
+        if comptime!(act_mode == 0u32) {
+            let is_active = select(val_int != i32::new(0), 1u32, 0u32);
+            s_scan[tid] = is_active;
+            sync_cube();
+
+            let p1 = if tid >= 1usize { s_scan[tid - 1usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 1usize { s_scan[tid] = s_scan[tid] + p1; }
+            sync_cube();
+            let p2 = if tid >= 2usize { s_scan[tid - 2usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 2usize { s_scan[tid] = s_scan[tid] + p2; }
+            sync_cube();
+            let p4 = if tid >= 4usize { s_scan[tid - 4usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 4usize { s_scan[tid] = s_scan[tid] + p4; }
+            sync_cube();
+            let p8 = if tid >= 8usize { s_scan[tid - 8usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 8usize { s_scan[tid] = s_scan[tid] + p8; }
+            sync_cube();
+            let p16 = if tid >= 16usize { s_scan[tid - 16usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 16usize { s_scan[tid] = s_scan[tid] + p16; }
+            sync_cube();
+            let p32 = if tid >= 32usize { s_scan[tid - 32usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 32usize { s_scan[tid] = s_scan[tid] + p32; }
+            sync_cube();
+            let p64 = if tid >= 64usize { s_scan[tid - 64usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 64usize { s_scan[tid] = s_scan[tid] + p64; }
+            sync_cube();
+            let p128 = if tid >= 128usize { s_scan[tid - 128usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 128usize { s_scan[tid] = s_scan[tid] + p128; }
+            sync_cube();
+
+            let base_k = s_running[0usize];
+            if is_active != 0u32 {
+                let dst = (base_k + s_scan[tid] - 1u32) as usize;
+                active_idx_and_counts[idx_offset as usize + dst] = u32::cast_from(c);
+                active_val[dst] = val_int;
+            }
+            let tile_sum = s_scan[255usize];
+            sync_cube();
+            if tid == 0usize {
+                s_running[0usize] = base_k + tile_sum;
+            }
+            sync_cube();
+        }
+    }
+
+    if tid == 0usize {
+        let total_k = if comptime!(act_mode != 0u32) {
+            d_ffn
+        } else {
+            s_running[0usize]
+        };
+        active_idx_and_counts[count_offset as usize] = total_k;
+        if comptime!(accum_total_spikes) {
+            active_idx_and_counts[total_offset as usize] += total_k;
+        }
+    }
+}
+
+/// Launches [`channel_mix_lif_step_fused_act_kernel`] into pre-allocated GPU buffers with zero host sync.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_channel_mix_lif_step_fused_act_into(
+    client: &GpuFastClient,
+    k_ffn: GpuFastHandle,
+    state_buf: GpuFastHandle,
+    state_buf_len: usize,
+    spikes_f32: GpuFastHandle,
+    active_idx_and_counts: GpuFastHandle,
+    idx_buf_len: usize,
+    active_val: GpuFastHandle,
+    val_buf_len: usize,
+    d_ffn: usize,
+    chan_lif_v_offset: usize,
+    count_offset: usize,
+    total_offset: usize,
+    idx_offset: usize,
+    lif: &LifConfig,
+    act_mode: u32,
+    accum_total_spikes: bool,
+) {
+    if d_ffn == 0 {
+        return;
+    }
+    let cube_dim = CubeDim::new_1d(FAST_CUBE_DIM);
+    let cube_count = CubeCount::Static(1, 1, 1);
+
+    channel_mix_lif_step_fused_act_kernel::launch(
+        client,
+        cube_count,
+        cube_dim,
+        unsafe { BufferArg::from_raw_parts(k_ffn, d_ffn) },
+        unsafe { BufferArg::from_raw_parts(state_buf, state_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(spikes_f32, d_ffn) },
+        unsafe { BufferArg::from_raw_parts(active_idx_and_counts, idx_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(active_val, val_buf_len.max(1)) },
+        d_ffn as u32,
+        chan_lif_v_offset as u32,
+        count_offset as u32,
+        total_offset as u32,
+        idx_offset as u32,
+        lif.beta,
+        lif.v_th,
+        lif.hard_reset,
+        lif.max_spike_level.max(1),
+        lif.bipolar,
+        act_mode,
+        accum_total_spikes,
+    );
 }
 
 /// Launches [`channel_mix_lif_step_fused_kernel`] into pre-allocated GPU buffers with zero host sync.
@@ -3655,6 +3900,1371 @@ pub fn launch_residual_add_inplace(
 }
 
 // ============================================================================
+// 7. SpikeCore Dispatch-Reduction Fused Kernels & ChannelMix.k_proj Mask Hooks
+// ============================================================================
+
+/// Fetches `embed_weight[token_id * d_model .. (token_id + 1) * d_model]` into `x_out` on GPU
+/// and zeroes `spike_meta[meta_offset .. meta_offset + meta_count]` in a single launch.
+#[cube(launch)]
+pub fn embed_lookup_and_reset_layer_spikes_kernel(
+    embed_weight: &[f32],
+    x_out: &mut [f32],
+    spike_meta: &mut [u32],
+    token_id: u32,
+    d_model: u32,
+    meta_offset: u32,
+    meta_count: u32,
+) {
+    let c = ABSOLUTE_POS;
+    if c < meta_count as usize {
+        spike_meta[meta_offset as usize + c] = 0u32;
+    }
+    let n = d_model as usize;
+    if c >= n {
+        terminate!();
+    }
+    let base = (token_id as usize) * n;
+    x_out[c] = embed_weight[base + c];
+}
+
+/// Launches [`embed_lookup_and_reset_layer_spikes_kernel`] on GPU.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_embed_lookup_and_reset_layer_spikes(
+    client: &GpuFastClient,
+    embed_weight: GpuFastHandle,
+    vocab_size: usize,
+    x_out: GpuFastHandle,
+    spike_meta: GpuFastHandle,
+    spike_meta_len: usize,
+    token_id: usize,
+    d_model: usize,
+    meta_offset: usize,
+    meta_count: usize,
+) {
+    assert!(token_id < vocab_size);
+    let threads = d_model.max(meta_count).max(1);
+    let cube_dim = CubeDim::new_1d(FAST_CUBE_DIM);
+    let cube_count = cube_count_for_threads(threads, FAST_CUBE_DIM);
+    embed_lookup_and_reset_layer_spikes_kernel::launch(
+        client,
+        cube_count,
+        cube_dim,
+        unsafe { BufferArg::from_raw_parts(embed_weight, (vocab_size * d_model).max(1)) },
+        unsafe { BufferArg::from_raw_parts(x_out, d_model.max(1)) },
+        unsafe { BufferArg::from_raw_parts(spike_meta, spike_meta_len.max(1)) },
+        token_id as u32,
+        d_model as u32,
+        meta_offset as u32,
+        meta_count as u32,
+    );
+}
+
+/// Copies `meta_count` per-layer spike counters from `spike_meta[meta_offset..]` as FP32 into
+/// `out[dst_offset..]` (or piggybacks inside `lm_head` launchers).
+#[cube(launch)]
+pub fn append_layer_spike_meta_kernel(
+    spike_meta: &[u32],
+    out: &mut [f32],
+    meta_offset: u32,
+    dst_offset: u32,
+    meta_count: u32,
+) {
+    let i = ABSOLUTE_POS;
+    if i >= meta_count as usize {
+        terminate!();
+    }
+    out[dst_offset as usize + i] = f32::cast_from(spike_meta[meta_offset as usize + i]);
+}
+
+/// Launches [`append_layer_spike_meta_kernel`] (used only when copying multi-layer counters after
+/// LM head without adding extra bindings to `lm_head`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_append_layer_spike_meta(
+    client: &GpuFastClient,
+    spike_meta: GpuFastHandle,
+    spike_meta_len: usize,
+    out: GpuFastHandle,
+    out_len: usize,
+    meta_offset: usize,
+    dst_offset: usize,
+    meta_count: usize,
+) {
+    if meta_count == 0 {
+        return;
+    }
+    let cube_dim = CubeDim::new_1d(FAST_CUBE_DIM);
+    let cube_count = cube_count_for_threads(meta_count, FAST_CUBE_DIM);
+    append_layer_spike_meta_kernel::launch(
+        client,
+        cube_count,
+        cube_dim,
+        unsafe { BufferArg::from_raw_parts(spike_meta, spike_meta_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(out, out_len.max(1)) },
+        meta_offset as u32,
+        dst_offset as u32,
+        meta_count as u32,
+    );
+}
+
+/// Fused Event-Driven 2-Bit Ternary Spike GEMV + Receptance Sigmoid Gate + In-Place Residual Add
+/// (`x[j] += sigmoid(r_raw[j]) * (acc[j] * gamma)`), eliminating separate `o_out`/`kv_out` global
+/// memory writes and saving **2 kernel launches per layer** (`44` launches/token on 500M).
+///
+/// Uses only `5` storage buffer bindings (`<= 8` Vulkan cap) and matches standalone
+/// `spike_bitlinear_event_driven_kernel` + `sigmoid_gate_residual_add_kernel` identically.
+#[cube(launch)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::manual_div_ceil,
+    clippy::collapsible_if
+)]
+pub fn spike_bitlinear_gated_residual_kernel(
+    active_idx_and_counts: &[u32],
+    active_val: &[i32],
+    packed_weights: &[u32],
+    r_raw: &[f32],
+    x: &mut [f32],
+    d_out: u32,
+    out_words_per_in: u32,
+    count_offset: u32,
+    idx_offset: u32,
+    r_offset: u32,
+    gamma: f32,
+    #[comptime] shared_cap: usize,
+) {
+    let mut s_idx = Shared::<[u32]>::new_slice(shared_cap);
+    let mut s_val = Shared::<[i32]>::new_slice(shared_cap);
+
+    let tid = UNIT_POS as usize;
+    let stride = CUBE_DIM as usize;
+    let quad_idx = ABSOLUTE_POS;
+    let n_out = d_out as usize;
+    let j_base = quad_idx * 4usize;
+    let valid_thread = j_base < n_out;
+
+    let ow = quad_idx >> 2usize;
+    let byte_shift = u32::cast_from((quad_idx & 3usize) * 8usize);
+    let out_words = out_words_per_in as usize;
+
+    let k_total = active_idx_and_counts[count_offset as usize] as usize;
+    let num_tiles = (k_total + shared_cap - 1usize) / shared_cap;
+
+    let mut acc0 = i32::new(0);
+    let mut acc1 = i32::new(0);
+    let mut acc2 = i32::new(0);
+    let mut acc3 = i32::new(0);
+
+    for tile in 0..num_tiles {
+        let tile_start = tile * shared_cap;
+        let rem = k_total - tile_start;
+        let tile_len = select(rem < shared_cap, rem, shared_cap);
+
+        for local in range_stepped(tid, tile_len, stride) {
+            s_idx[local] = active_idx_and_counts[idx_offset as usize + tile_start + local];
+            s_val[local] = active_val[tile_start + local];
+        }
+        sync_cube();
+
+        if valid_thread {
+            for local in 0..tile_len {
+                let col = s_idx[local] as usize;
+                let val = s_val[local];
+                let packed_byte = (packed_weights[col * out_words + ow] >> byte_shift) & 0xFFu32;
+                if packed_byte != 0u32 {
+                    let c0 = packed_byte & 3u32;
+                    let c1 = (packed_byte >> 2u32) & 3u32;
+                    let c2 = (packed_byte >> 4u32) & 3u32;
+                    let c3 = (packed_byte >> 6u32) & 3u32;
+
+                    acc0 += select((c0 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c0 & 2u32) != 0u32, val, i32::new(0));
+                    acc1 += select((c1 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c1 & 2u32) != 0u32, val, i32::new(0));
+                    acc2 += select((c2 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c2 & 2u32) != 0u32, val, i32::new(0));
+                    acc3 += select((c3 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c3 & 2u32) != 0u32, val, i32::new(0));
+                }
+            }
+        }
+        sync_cube();
+    }
+
+    if !valid_thread {
+        terminate!();
+    }
+
+    let one_f = f32::new(1.0_f32);
+    let zero_f = f32::new(0.0_f32);
+    let r_off = r_offset as usize;
+
+    let o0 = f32::cast_from(acc0) * gamma;
+    let s0 = one_f / (one_f + (zero_f - r_raw[r_off + j_base]).exp());
+    x[j_base] += s0 * o0;
+
+    if j_base + 1usize < n_out {
+        let o1 = f32::cast_from(acc1) * gamma;
+        let s1 = one_f / (one_f + (zero_f - r_raw[r_off + j_base + 1usize]).exp());
+        x[j_base + 1usize] += s1 * o1;
+    }
+    if j_base + 2usize < n_out {
+        let o2 = f32::cast_from(acc2) * gamma;
+        let s2 = one_f / (one_f + (zero_f - r_raw[r_off + j_base + 2usize]).exp());
+        x[j_base + 2usize] += s2 * o2;
+    }
+    if j_base + 3usize < n_out {
+        let o3 = f32::cast_from(acc3) * gamma;
+        let s3 = one_f / (one_f + (zero_f - r_raw[r_off + j_base + 3usize]).exp());
+        x[j_base + 3usize] += s3 * o3;
+    }
+}
+
+/// Launches [`spike_bitlinear_gated_residual_kernel`] into `x` with zero intermediate buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_spike_bitlinear_gated_residual_into(
+    client: &GpuFastClient,
+    active_idx_and_counts: GpuFastHandle,
+    idx_buf_len: usize,
+    active_val: GpuFastHandle,
+    val_buf_len: usize,
+    packed_weights: GpuFastHandle,
+    r_raw: GpuFastHandle,
+    r_raw_len: usize,
+    x: GpuFastHandle,
+    d_in: usize,
+    d_out: usize,
+    out_words_per_in: usize,
+    count_offset: usize,
+    idx_offset: usize,
+    r_offset: usize,
+    gamma: f32,
+) {
+    assert_eq!(out_words_per_in, d_out.div_ceil(16));
+    if d_out == 0 {
+        return;
+    }
+    let total_quads = d_out.div_ceil(4);
+    let cube_dim = CubeDim::new_1d(FAST_CUBE_DIM);
+    let cube_count = cube_count_for_threads(total_quads, FAST_CUBE_DIM);
+
+    spike_bitlinear_gated_residual_kernel::launch(
+        client,
+        cube_count,
+        cube_dim,
+        unsafe { BufferArg::from_raw_parts(active_idx_and_counts, idx_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(active_val, val_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(packed_weights, (d_in * out_words_per_in).max(1)) },
+        unsafe { BufferArg::from_raw_parts(r_raw, r_raw_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(x, d_out) },
+        d_out as u32,
+        out_words_per_in as u32,
+        count_offset as u32,
+        idx_offset as u32,
+        r_offset as u32,
+        gamma,
+        MAX_SHARED_ACTIVE_SPIKES,
+    );
+}
+
+/// Fused Dynamic Decay LoRA (`delta_w = tanh(xw @ decay_w1 + b1) @ decay_w2 + b2`) in a SINGLE
+/// 1-cube GPU kernel, keeping the rank-`r` hidden vector `h_lora` entirely in shared memory and
+/// saving **1 kernel launch per layer** (`22` launches/token on 500M).
+#[cube(launch)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+pub fn dynamic_decay_lora_fused_kernel(
+    xw: &[f32],
+    w1: &[f32],
+    b1: &[f32],
+    w2: &[f32],
+    b2: &[f32],
+    delta_w: &mut [f32],
+    d_model: u32,
+    rank: u32,
+    #[comptime] has_b1: bool,
+    #[comptime] has_b2: bool,
+    #[comptime] shared_d_cap: usize,
+    #[comptime] shared_r_cap: usize,
+) {
+    let mut s_xw = Shared::<[f32]>::new_slice(shared_d_cap);
+    let mut s_h = Shared::<[f32]>::new_slice(shared_r_cap);
+
+    let tid = UNIT_POS as usize;
+    let stride = CUBE_DIM as usize;
+    let n_d = d_model as usize;
+    let n_r = rank as usize;
+
+    for i in range_stepped(tid, n_d, stride) {
+        s_xw[i] = xw[i];
+    }
+    sync_cube();
+
+    for r in range_stepped(tid, n_r, stride) {
+        let mut acc = if comptime!(has_b1) {
+            b1[r]
+        } else {
+            f32::new(0.0_f32)
+        };
+        for i in 0..n_d {
+            acc += s_xw[i] * w1[i * n_r + r];
+        }
+        s_h[r] = acc.tanh();
+    }
+    sync_cube();
+
+    for c in range_stepped(tid, n_d, stride) {
+        let mut acc = if comptime!(has_b2) {
+            b2[c]
+        } else {
+            f32::new(0.0_f32)
+        };
+        for r in 0..n_r {
+            acc += s_h[r] * w2[r * n_d + c];
+        }
+        delta_w[c] = acc;
+    }
+}
+
+/// Launches [`dynamic_decay_lora_fused_kernel`] (when `d_model <= MAX_SHARED_FAST_DIM && rank <= 256`),
+/// otherwise seamlessly falls back to the 2-launch `decay_w1` + `decay_w2` path.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dynamic_decay_lora_fused_into(
+    client: &GpuFastClient,
+    xw: GpuFastHandle,
+    w1: GpuFastHandle,
+    b1: GpuFastHandle,
+    b1_len: usize,
+    has_b1: bool,
+    w2: GpuFastHandle,
+    b2: GpuFastHandle,
+    b2_len: usize,
+    has_b2: bool,
+    h_lora_fallback: GpuFastHandle,
+    delta_w: GpuFastHandle,
+    dummy_ro_u32: GpuFastHandle,
+    d_model: usize,
+    rank: usize,
+) {
+    if d_model == 0 || rank == 0 {
+        return;
+    }
+    if d_model <= MAX_SHARED_FAST_DIM && rank <= 256 {
+        let shared_d_cap = shared_fast_bucket(d_model);
+        let shared_r_cap = if rank <= 64 {
+            64
+        } else if rank <= 128 {
+            128
+        } else {
+            256
+        };
+        let cube_dim = CubeDim::new_1d(FAST_CUBE_DIM);
+        dynamic_decay_lora_fused_kernel::launch(
+            client,
+            CubeCount::Static(1, 1, 1),
+            cube_dim,
+            unsafe { BufferArg::from_raw_parts(xw, d_model) },
+            unsafe { BufferArg::from_raw_parts(w1, (d_model * rank).max(1)) },
+            unsafe { BufferArg::from_raw_parts(b1, b1_len.max(1)) },
+            unsafe { BufferArg::from_raw_parts(w2, (rank * d_model).max(1)) },
+            unsafe { BufferArg::from_raw_parts(b2, b2_len.max(1)) },
+            unsafe { BufferArg::from_raw_parts(delta_w, d_model) },
+            d_model as u32,
+            rank as u32,
+            has_b1,
+            has_b2,
+            shared_d_cap,
+            shared_r_cap,
+        );
+    } else {
+        launch_lm_head_fp32_gemv_into(
+            client,
+            xw,
+            w1,
+            b1,
+            b1_len,
+            has_b1,
+            dummy_ro_u32.clone(),
+            1,
+            0,
+            false,
+            h_lora_fallback.clone(),
+            rank,
+            d_model,
+            rank,
+            true,
+            true,
+        );
+        launch_lm_head_fp32_gemv_into(
+            client,
+            h_lora_fallback,
+            w2,
+            b2,
+            b2_len,
+            has_b2,
+            dummy_ro_u32,
+            1,
+            0,
+            false,
+            delta_w,
+            d_model,
+            rank,
+            d_model,
+            true,
+            false,
+        );
+    }
+}
+
+/// Fused FP32 `ln1` LayerNorm + RWKV TimeMix Token-Shift writing `xr`, `xk`, `xv` contiguously
+/// into a single `[3 * d_model]` `x_rkv` buffer (plus optional `xw`) in 1 launch.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments, clippy::assign_op_pattern)]
+pub fn ln_and_time_mix_shift_rkv_kernel(
+    x: &[f32],
+    tm_params_1d: &[f32],
+    state_buf: &mut [f32],
+    x_rkv: &mut [f32],
+    xw: &mut [f32],
+    d_model: u32,
+    time_prev_x_offset: u32,
+    eps: f32,
+    #[comptime] has_dynamic_decay: bool,
+) {
+    let mut shared = Shared::<[f32]>::new_slice(256usize);
+
+    let tid = UNIT_POS as usize;
+    let stride = CUBE_DIM as usize;
+    let n = d_model as usize;
+    let tpx_off = time_prev_x_offset as usize;
+    let inv_n = f32::new(1.0_f32) / f32::cast_from(d_model);
+
+    let mut local_sum = f32::new(0.0_f32);
+    for c in range_stepped(tid, n, stride) {
+        local_sum += x[c];
+    }
+    shared[tid] = local_sum;
+    sync_cube();
+    if tid < 128usize {
+        shared[tid] = shared[tid] + shared[tid + 128usize];
+    }
+    sync_cube();
+    if tid < 64usize {
+        shared[tid] = shared[tid] + shared[tid + 64usize];
+    }
+    sync_cube();
+    if tid < 32usize {
+        shared[tid] = shared[tid] + shared[tid + 32usize];
+    }
+    sync_cube();
+    if tid < 16usize {
+        shared[tid] = shared[tid] + shared[tid + 16usize];
+    }
+    sync_cube();
+    if tid < 8usize {
+        shared[tid] = shared[tid] + shared[tid + 8usize];
+    }
+    sync_cube();
+    if tid < 4usize {
+        shared[tid] = shared[tid] + shared[tid + 4usize];
+    }
+    sync_cube();
+    if tid < 2usize {
+        shared[tid] = shared[tid] + shared[tid + 2usize];
+    }
+    sync_cube();
+    if tid < 1usize {
+        shared[tid] = shared[tid] + shared[tid + 1usize];
+    }
+    sync_cube();
+
+    let mean = shared[0usize] * inv_n;
+
+    let mut local_sq = f32::new(0.0_f32);
+    for c in range_stepped(tid, n, stride) {
+        let diff = x[c] - mean;
+        local_sq += diff * diff;
+    }
+    shared[tid] = local_sq;
+    sync_cube();
+    if tid < 128usize {
+        shared[tid] = shared[tid] + shared[tid + 128usize];
+    }
+    sync_cube();
+    if tid < 64usize {
+        shared[tid] = shared[tid] + shared[tid + 64usize];
+    }
+    sync_cube();
+    if tid < 32usize {
+        shared[tid] = shared[tid] + shared[tid + 32usize];
+    }
+    sync_cube();
+    if tid < 16usize {
+        shared[tid] = shared[tid] + shared[tid + 16usize];
+    }
+    sync_cube();
+    if tid < 8usize {
+        shared[tid] = shared[tid] + shared[tid + 8usize];
+    }
+    sync_cube();
+    if tid < 4usize {
+        shared[tid] = shared[tid] + shared[tid + 4usize];
+    }
+    sync_cube();
+    if tid < 2usize {
+        shared[tid] = shared[tid] + shared[tid + 2usize];
+    }
+    sync_cube();
+    if tid < 1usize {
+        shared[tid] = shared[tid] + shared[tid + 1usize];
+    }
+    sync_cube();
+
+    let var = shared[0usize] * inv_n;
+    let one_f = f32::new(1.0_f32);
+    let inv_std = one_f / (var + eps).sqrt();
+
+    for c in range_stepped(tid, n, stride) {
+        let gamma = tm_params_1d[c];
+        let beta = tm_params_1d[n + c];
+        let mr = tm_params_1d[2usize * n + c];
+        let mk = tm_params_1d[3usize * n + c];
+        let mv = tm_params_1d[4usize * n + c];
+
+        let h1 = (x[c] - mean) * inv_std * gamma + beta;
+        let prev = state_buf[tpx_off + c];
+
+        x_rkv[c] = h1 * mr + prev * (one_f - mr);
+        x_rkv[n + c] = h1 * mk + prev * (one_f - mk);
+        x_rkv[2usize * n + c] = h1 * mv + prev * (one_f - mv);
+        if comptime!(has_dynamic_decay) {
+            let mw = tm_params_1d[5usize * n + c];
+            xw[c] = h1 * mw + prev * (one_f - mw);
+        }
+        state_buf[tpx_off + c] = h1;
+    }
+}
+
+/// Launches [`ln_and_time_mix_shift_rkv_kernel`] on GPU.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ln_and_time_mix_shift_rkv_into(
+    client: &GpuFastClient,
+    x: GpuFastHandle,
+    tm_params_1d: GpuFastHandle,
+    tm_params_len: usize,
+    state_buf: GpuFastHandle,
+    state_buf_len: usize,
+    x_rkv: GpuFastHandle,
+    xw: GpuFastHandle,
+    xw_len: usize,
+    d_model: usize,
+    time_prev_x_offset: usize,
+    eps: f32,
+    has_dynamic_decay: bool,
+) {
+    if d_model == 0 {
+        return;
+    }
+    let cube_dim = CubeDim::new_1d(FAST_CUBE_DIM);
+    ln_and_time_mix_shift_rkv_kernel::launch(
+        client,
+        CubeCount::Static(1, 1, 1),
+        cube_dim,
+        unsafe { BufferArg::from_raw_parts(x, d_model) },
+        unsafe { BufferArg::from_raw_parts(tm_params_1d, tm_params_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(state_buf, state_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(x_rkv, (3 * d_model).max(1)) },
+        unsafe { BufferArg::from_raw_parts(xw, xw_len.max(1)) },
+        d_model as u32,
+        time_prev_x_offset as u32,
+        eps,
+        has_dynamic_decay,
+    );
+}
+
+/// Fused 3-way `Int8BitLinear` (`r_proj`, `k_proj`, `v_proj`) executing all three `[d_model -> d_model]`
+/// projections in ONE GPU launch (`CubeCount::Static(cubes_per_proj, 3, 1)`), saving **2 launches
+/// per layer** (`44` launches/token on 500M) and tripling SM occupancy while remaining bit-exact
+/// with three separate `int8_bitlinear_gemv_kernel` launches.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+pub fn int8_bitlinear_rkv_fused_kernel(
+    x_rkv: &[f32],
+    packed_weights_rkv: &[u32],
+    y_rkv: &mut [f32],
+    d_model: u32,
+    in_words_per_out: u32,
+    gamma_r: f32,
+    gamma_k: f32,
+    gamma_v: f32,
+    #[comptime] shared_capacity: usize,
+) {
+    let mut s_max = Shared::<[f32]>::new_slice(256usize);
+    let mut shared_x_q = Shared::<[i32]>::new_slice(shared_capacity);
+
+    let tid = UNIT_POS as usize;
+    let stride = CUBE_DIM as usize;
+    let proj_idx = CUBE_POS_Y as usize; // 0 = r, 1 = k, 2 = v
+    let n = d_model as usize;
+    let in_words = in_words_per_out as usize;
+    let padded_in = in_words * 16usize;
+    let x_base = proj_idx * n;
+
+    let mut local_max = f32::new(0.0_f32);
+    for idx in range_stepped(tid, n, stride) {
+        let a = x_rkv[x_base + idx].abs();
+        local_max = select(a > local_max, a, local_max);
+    }
+    s_max[tid] = local_max;
+    sync_cube();
+    if tid < 128usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 128usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 64usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 64usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 32usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 32usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 16usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 16usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 8usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 8usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 4usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 4usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 2usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 2usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 1usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 1usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+
+    let eps = f32::new(1e-5_f32);
+    let qmax = f32::new(127.0_f32);
+    let neg_qmax = f32::new(-127.0_f32);
+    let raw_max = s_max[0usize];
+    let alpha = select(raw_max > eps, raw_max, eps);
+    let inv_alpha = qmax / alpha;
+
+    for idx in range_stepped(tid, padded_in, stride) {
+        if idx < n {
+            let qf = round_ties_even_cube(x_rkv[x_base + idx] * inv_alpha).clamp(neg_qmax, qmax);
+            shared_x_q[idx] = i32::cast_from(qf);
+        } else {
+            shared_x_q[idx] = i32::new(0);
+        }
+    }
+    sync_cube();
+
+    let j = (CUBE_POS_X as usize) * stride + tid;
+    if j >= n {
+        terminate!();
+    }
+
+    let w_base = proj_idx * (in_words * n);
+    let mut acc = i32::new(0);
+    for iw in 0..in_words {
+        let word = packed_weights_rkv[w_base + iw * n + j];
+        if word != 0u32 {
+            let i_base = iw * 16usize;
+            #[unroll]
+            for lane in 0..16usize {
+                let shift = u32::cast_from(lane * 2usize);
+                let code = (word >> shift) & 3u32;
+                let xv = shared_x_q[i_base + lane];
+                acc += select((code & 1u32) != 0u32, xv, i32::new(0))
+                    - select((code & 2u32) != 0u32, xv, i32::new(0));
+            }
+        }
+    }
+
+    let gamma = select(
+        proj_idx == 0usize,
+        gamma_r,
+        select(proj_idx == 1usize, gamma_k, gamma_v),
+    );
+    let scale = (alpha / qmax) * gamma;
+    y_rkv[x_base + j] = f32::cast_from(acc) * scale;
+}
+
+/// Launches [`int8_bitlinear_rkv_fused_kernel`] when `in_words_per_out * 16 <= MAX_SHARED_FAST_DIM`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_int8_bitlinear_rkv_fused_into(
+    client: &GpuFastClient,
+    x_rkv: GpuFastHandle,
+    packed_weights_rkv: GpuFastHandle,
+    y_rkv: GpuFastHandle,
+    d_model: usize,
+    in_words_per_out: usize,
+    gamma_r: f32,
+    gamma_k: f32,
+    gamma_v: f32,
+) {
+    assert_eq!(in_words_per_out, d_model.div_ceil(16));
+    if d_model == 0 {
+        return;
+    }
+    let padded_in = in_words_per_out * 16;
+    assert!(
+        padded_in <= MAX_SHARED_FAST_DIM,
+        "launch_int8_bitlinear_rkv_fused_into requires padded_in ({padded_in}) <= {MAX_SHARED_FAST_DIM}"
+    );
+    let cubes_x = d_model.div_ceil(FAST_CUBE_DIM as usize) as u32;
+    let shared_cap = shared_fast_bucket(padded_in);
+    int8_bitlinear_rkv_fused_kernel::launch(
+        client,
+        CubeCount::Static(cubes_x, 3, 1),
+        CubeDim::new_1d(FAST_CUBE_DIM),
+        unsafe { BufferArg::from_raw_parts(x_rkv, (3 * d_model).max(1)) },
+        unsafe { BufferArg::from_raw_parts(packed_weights_rkv, (3 * in_words_per_out * d_model).max(1)) },
+        unsafe { BufferArg::from_raw_parts(y_rkv, (3 * d_model).max(1)) },
+        d_model as u32,
+        in_words_per_out as u32,
+        gamma_r,
+        gamma_k,
+        gamma_v,
+        shared_cap,
+    );
+}
+
+/// Fused FP32 RWKV State + LIF Step + Compaction reading `k_raw = y_rkv[d..2*d]` and
+/// `v_buf = y_rkv[2*d..3*d]` directly from the packed `[3 * d_model]` RKV buffer (`7` bindings).
+#[cube(launch)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::manual_div_ceil,
+    clippy::collapsible_if,
+    clippy::assign_op_pattern
+)]
+pub fn rwkv_lif_step_fused_packed_kernel(
+    y_rkv: &[f32],
+    decay_params: &[f32],
+    delta_w: &[f32],
+    state_buf: &mut [f32],
+    spikes_f32: &mut [f32],
+    active_idx_and_counts: &mut [u32],
+    active_val: &mut [i32],
+    d_model: u32,
+    time_state_offset: u32,
+    time_lif_v_offset: u32,
+    count_offset: u32,
+    total_offset: u32,
+    idx_offset: u32,
+    beta: f32,
+    v_th: f32,
+    #[comptime] has_dynamic_decay: bool,
+    #[comptime] hard_reset: bool,
+    #[comptime] max_spike_level: u32,
+    #[comptime] bipolar: bool,
+    #[comptime] use_silu: bool,
+    #[comptime] accum_total_spikes: bool,
+) {
+    let mut s_scan = Shared::<[u32]>::new_slice(256usize);
+    let mut s_running = Shared::<[u32]>::new_slice(1usize);
+
+    let tid = UNIT_POS as usize;
+    let n = d_model as usize;
+    let ts_off = time_state_offset as usize;
+    let tlv_off = time_lif_v_offset as usize;
+    let num_tiles = (n + 255usize) / 256usize;
+
+    if tid == 0usize {
+        s_running[0usize] = 0u32;
+    }
+    sync_cube();
+
+    let zero_f = f32::new(0.0_f32);
+    let one_f = f32::new(1.0_f32);
+    let w_min = f32::new(-8.0_f32);
+    let w_max = f32::new(2.0_f32);
+    let scale_eps = f32::new(1e-6_f32);
+
+    for tile in 0..num_tiles {
+        let c = tile * 256usize + tid;
+        let mut val_int = i32::new(0);
+
+        if c < n {
+            let decay_t = if comptime!(has_dynamic_decay) {
+                let w = (decay_params[c] + delta_w[c]).clamp(w_min, w_max);
+                (zero_f - w.exp()).exp()
+            } else {
+                decay_params[c]
+            };
+            let scale_t = if comptime!(has_dynamic_decay) {
+                let one_minus = one_f - decay_t * decay_t;
+                let clamped = select(one_minus > scale_eps, one_minus, scale_eps);
+                clamped.sqrt()
+            } else {
+                decay_params[n + c]
+            };
+
+            let k_val = y_rkv[n + c];
+            let v_val = y_rkv[2usize * n + c];
+            let sig_k = one_f / (one_f + (zero_f - k_val).exp());
+            let prev_s = state_buf[ts_off + c];
+            let next_s = prev_s * decay_t + sig_k * v_val;
+            state_buf[ts_off + c] = next_s;
+            let lif_in = next_s * scale_t;
+
+            if comptime!(use_silu) {
+                let sig_in = one_f / (one_f + (zero_f - lif_in).exp());
+                spikes_f32[c] = lif_in * sig_in;
+            } else {
+                let v = state_buf[tlv_off + c] * beta + lif_in;
+                let spike_f = if comptime!(bipolar) {
+                    if comptime!(max_spike_level == 1) {
+                        let pos = select((v - v_th) >= zero_f, one_f, zero_f);
+                        let neg = select(((zero_f - v) - v_th) >= zero_f, one_f, zero_f);
+                        pos - neg
+                    } else {
+                        let max_d = f32::cast_from(max_spike_level);
+                        let pos = (v / v_th).floor().clamp(zero_f, max_d);
+                        let neg = ((zero_f - v) / v_th).floor().clamp(zero_f, max_d);
+                        pos - neg
+                    }
+                } else if comptime!(max_spike_level == 1) {
+                    select((v - v_th) >= zero_f, one_f, zero_f)
+                } else {
+                    let max_d = f32::cast_from(max_spike_level);
+                    (v / v_th).floor().clamp(zero_f, max_d)
+                };
+
+                let v_next = if comptime!(hard_reset) {
+                    let fired = spike_f.abs().clamp(zero_f, one_f);
+                    v * (one_f - fired)
+                } else {
+                    v - spike_f * v_th
+                };
+
+                state_buf[tlv_off + c] = v_next;
+                spikes_f32[c] = spike_f;
+                val_int = i32::cast_from(spike_f);
+            }
+        }
+
+        if comptime!(!use_silu) {
+            let is_active = select(val_int != i32::new(0), 1u32, 0u32);
+            s_scan[tid] = is_active;
+            sync_cube();
+
+            let p1 = if tid >= 1usize { s_scan[tid - 1usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 1usize { s_scan[tid] = s_scan[tid] + p1; }
+            sync_cube();
+            let p2 = if tid >= 2usize { s_scan[tid - 2usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 2usize { s_scan[tid] = s_scan[tid] + p2; }
+            sync_cube();
+            let p4 = if tid >= 4usize { s_scan[tid - 4usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 4usize { s_scan[tid] = s_scan[tid] + p4; }
+            sync_cube();
+            let p8 = if tid >= 8usize { s_scan[tid - 8usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 8usize { s_scan[tid] = s_scan[tid] + p8; }
+            sync_cube();
+            let p16 = if tid >= 16usize { s_scan[tid - 16usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 16usize { s_scan[tid] = s_scan[tid] + p16; }
+            sync_cube();
+            let p32 = if tid >= 32usize { s_scan[tid - 32usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 32usize { s_scan[tid] = s_scan[tid] + p32; }
+            sync_cube();
+            let p64 = if tid >= 64usize { s_scan[tid - 64usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 64usize { s_scan[tid] = s_scan[tid] + p64; }
+            sync_cube();
+            let p128 = if tid >= 128usize { s_scan[tid - 128usize] } else { 0u32 };
+            sync_cube();
+            if tid >= 128usize { s_scan[tid] = s_scan[tid] + p128; }
+            sync_cube();
+
+            let base_k = s_running[0usize];
+            if is_active != 0u32 {
+                let dst = (base_k + s_scan[tid] - 1u32) as usize;
+                active_idx_and_counts[idx_offset as usize + dst] = u32::cast_from(c);
+                active_val[dst] = val_int;
+            }
+            let tile_sum = s_scan[255usize];
+            sync_cube();
+            if tid == 0usize {
+                s_running[0usize] = base_k + tile_sum;
+            }
+            sync_cube();
+        }
+    }
+
+    if tid == 0usize {
+        let total_k = if comptime!(use_silu) {
+            d_model
+        } else {
+            s_running[0usize]
+        };
+        active_idx_and_counts[count_offset as usize] = total_k;
+        if comptime!(accum_total_spikes) {
+            active_idx_and_counts[total_offset as usize] += total_k;
+        }
+    }
+}
+
+/// Launches [`rwkv_lif_step_fused_packed_kernel`] reading `k_raw, v_buf` from `y_rkv[d..3*d]`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_rwkv_lif_step_fused_packed_into(
+    client: &GpuFastClient,
+    y_rkv: GpuFastHandle,
+    decay_params: GpuFastHandle,
+    decay_params_len: usize,
+    delta_w: GpuFastHandle,
+    delta_w_len: usize,
+    state_buf: GpuFastHandle,
+    state_buf_len: usize,
+    spikes_f32: GpuFastHandle,
+    active_idx_and_counts: GpuFastHandle,
+    idx_buf_len: usize,
+    active_val: GpuFastHandle,
+    val_buf_len: usize,
+    d_model: usize,
+    time_state_offset: usize,
+    time_lif_v_offset: usize,
+    count_offset: usize,
+    total_offset: usize,
+    idx_offset: usize,
+    lif: &LifConfig,
+    has_dynamic_decay: bool,
+    use_silu: bool,
+    accum_total_spikes: bool,
+) {
+    if d_model == 0 {
+        return;
+    }
+    let cube_dim = CubeDim::new_1d(FAST_CUBE_DIM);
+    rwkv_lif_step_fused_packed_kernel::launch(
+        client,
+        CubeCount::Static(1, 1, 1),
+        cube_dim,
+        unsafe { BufferArg::from_raw_parts(y_rkv, (3 * d_model).max(1)) },
+        unsafe { BufferArg::from_raw_parts(decay_params, decay_params_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(delta_w, delta_w_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(state_buf, state_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(spikes_f32, d_model) },
+        unsafe { BufferArg::from_raw_parts(active_idx_and_counts, idx_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(active_val, val_buf_len.max(1)) },
+        d_model as u32,
+        time_state_offset as u32,
+        time_lif_v_offset as u32,
+        count_offset as u32,
+        total_offset as u32,
+        idx_offset as u32,
+        lif.beta,
+        lif.v_th,
+        has_dynamic_decay,
+        lif.hard_reset,
+        lif.max_spike_level.max(1),
+        lif.bipolar,
+        use_silu,
+        accum_total_spikes,
+    );
+}
+
+/// GPU `ChannelMix.k_proj` `Int8Zero` mask verification kernel: zeroes `x[i]` in-place whenever
+/// the exact AbsMax INT8 quantization step rounds `x[i]` to `0i8` (zero host sync).
+#[cube(launch)]
+pub fn cmix_k_prune_int8_zero_kernel(x: &mut [f32], d_model: u32) {
+    let mut s_max = Shared::<[f32]>::new_slice(256usize);
+    let tid = UNIT_POS as usize;
+    let stride = CUBE_DIM as usize;
+    let n = d_model as usize;
+
+    let mut local_max = f32::new(0.0_f32);
+    for idx in range_stepped(tid, n, stride) {
+        let a = x[idx].abs();
+        local_max = select(a > local_max, a, local_max);
+    }
+    s_max[tid] = local_max;
+    sync_cube();
+    if tid < 128usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 128usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 64usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 64usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 32usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 32usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 16usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 16usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 8usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 8usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 4usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 4usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 2usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 2usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 1usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 1usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+
+    let eps = f32::new(1e-5_f32);
+    let qmax = f32::new(127.0_f32);
+    let neg_qmax = f32::new(-127.0_f32);
+    let zero_f = f32::new(0.0_f32);
+    let raw_max = s_max[0usize];
+    let alpha = select(raw_max > eps, raw_max, eps);
+    let inv_alpha = qmax / alpha;
+
+    for idx in range_stepped(tid, n, stride) {
+        let v = x[idx];
+        let qf = round_ties_even_cube(v * inv_alpha).clamp(neg_qmax, qmax);
+        if qf == zero_f {
+            x[idx] = zero_f;
+        }
+    }
+}
+
+/// Launches [`cmix_k_prune_int8_zero_kernel`] on GPU.
+pub fn launch_cmix_k_prune_int8_zero_into(
+    client: &GpuFastClient,
+    x: GpuFastHandle,
+    d_model: usize,
+) {
+    if d_model == 0 {
+        return;
+    }
+    cmix_k_prune_int8_zero_kernel::launch(
+        client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new_1d(FAST_CUBE_DIM),
+        unsafe { BufferArg::from_raw_parts(x, d_model) },
+        d_model as u32,
+    );
+}
+
+/// GPU `ChannelMix.k_proj` `Teal` (`use_col_norms=false`) / `Wina` (`use_col_norms=true`)
+/// exact top-k input-sparsity mask kernel: zeroes the exact `n_zero` channels with smallest
+/// `|x[i]|` (or `|x[i]| * col_norms[i]`) via 1-cube shared-memory binary search + exact
+/// index-ordered tie breaking (zero host sync).
+#[cube(launch)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::assign_op_pattern,
+    clippy::manual_div_ceil
+)]
+pub fn cmix_k_prune_topk_kernel(
+    x: &mut [f32],
+    col_norms: &[f32],
+    d_model: u32,
+    n_zero: u32,
+    #[comptime] use_col_norms: bool,
+) {
+    let mut s_f32 = Shared::<[f32]>::new_slice(256usize);
+    let mut s_u32 = Shared::<[u32]>::new_slice(256usize);
+    let mut s_running = Shared::<[u32]>::new_slice(1usize);
+
+    let tid = UNIT_POS as usize;
+    let stride = CUBE_DIM as usize;
+    let n = d_model as usize;
+    let target_zero = n_zero as usize;
+    if target_zero == 0usize {
+        terminate!();
+    }
+
+    let zero_f = f32::new(0.0_f32);
+    let half_f = f32::new(0.5_f32);
+
+    // 1. Find max score across [0..n)
+    let mut local_max = zero_f;
+    for idx in range_stepped(tid, n, stride) {
+        let sc = if comptime!(use_col_norms) {
+            x[idx].abs() * col_norms[idx]
+        } else {
+            x[idx].abs()
+        };
+        local_max = select(sc > local_max, sc, local_max);
+    }
+    s_f32[tid] = local_max;
+    sync_cube();
+    if tid < 128usize {
+        let a = s_f32[tid];
+        let b = s_f32[tid + 128usize];
+        s_f32[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 64usize {
+        let a = s_f32[tid];
+        let b = s_f32[tid + 64usize];
+        s_f32[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 32usize {
+        let a = s_f32[tid];
+        let b = s_f32[tid + 32usize];
+        s_f32[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 16usize {
+        let a = s_f32[tid];
+        let b = s_f32[tid + 16usize];
+        s_f32[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 8usize {
+        let a = s_f32[tid];
+        let b = s_f32[tid + 8usize];
+        s_f32[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 4usize {
+        let a = s_f32[tid];
+        let b = s_f32[tid + 4usize];
+        s_f32[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 2usize {
+        let a = s_f32[tid];
+        let b = s_f32[tid + 2usize];
+        s_f32[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 1usize {
+        let a = s_f32[tid];
+        let b = s_f32[tid + 1usize];
+        s_f32[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+
+    let mut lo = zero_f;
+    let mut hi = s_f32[0usize];
+
+    // 2. 32-iteration binary search on [lo, hi] for threshold where count(score <= mid) >= target_zero
+    for _iter in 0..32usize {
+        let mid = (lo + hi) * half_f;
+        let mut local_le = 0u32;
+        for idx in range_stepped(tid, n, stride) {
+            let sc = if comptime!(use_col_norms) {
+                x[idx].abs() * col_norms[idx]
+            } else {
+                x[idx].abs()
+            };
+            local_le += select(sc <= mid, 1u32, 0u32);
+        }
+        s_u32[tid] = local_le;
+        sync_cube();
+        if tid < 128usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 128usize]; }
+        sync_cube();
+        if tid < 64usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 64usize]; }
+        sync_cube();
+        if tid < 32usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 32usize]; }
+        sync_cube();
+        if tid < 16usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 16usize]; }
+        sync_cube();
+        if tid < 8usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 8usize]; }
+        sync_cube();
+        if tid < 4usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 4usize]; }
+        sync_cube();
+        if tid < 2usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 2usize]; }
+        sync_cube();
+        if tid < 1usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 1usize]; }
+        sync_cube();
+
+        let cnt_le = s_u32[0usize] as usize;
+        if cnt_le >= target_zero {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+        sync_cube();
+    }
+
+    let thresh = hi;
+
+    // 3. Count strictly smaller than thresh
+    let mut local_lt = 0u32;
+    for idx in range_stepped(tid, n, stride) {
+        let sc = if comptime!(use_col_norms) {
+            x[idx].abs() * col_norms[idx]
+        } else {
+            x[idx].abs()
+        };
+        local_lt += select(sc < thresh, 1u32, 0u32);
+    }
+    s_u32[tid] = local_lt;
+    sync_cube();
+    if tid < 128usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 128usize]; }
+    sync_cube();
+    if tid < 64usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 64usize]; }
+    sync_cube();
+    if tid < 32usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 32usize]; }
+    sync_cube();
+    if tid < 16usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 16usize]; }
+    sync_cube();
+    if tid < 8usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 8usize]; }
+    sync_cube();
+    if tid < 4usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 4usize]; }
+    sync_cube();
+    if tid < 2usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 2usize]; }
+    sync_cube();
+    if tid < 1usize { s_u32[tid] = s_u32[tid] + s_u32[tid + 1usize]; }
+    sync_cube();
+
+    let n_lt = s_u32[0usize];
+    let rem_ties = select(n_zero > n_lt, n_zero - n_lt, 0u32);
+
+    // 4. Zero all score < thresh, and first rem_ties indices with score == thresh in ascending order
+    if tid == 0usize {
+        s_running[0usize] = 0u32;
+    }
+    sync_cube();
+
+    let num_tiles = (n + 255usize) / 256usize;
+    for tile in 0..num_tiles {
+        let c = tile * 256usize + tid;
+        let mut is_lt = false;
+        let mut is_eq = 0u32;
+        if c < n {
+            let sc = if comptime!(use_col_norms) {
+                x[c].abs() * col_norms[c]
+            } else {
+                x[c].abs()
+            };
+            is_lt = sc < thresh;
+            is_eq = select(sc == thresh, 1u32, 0u32);
+        }
+
+        s_u32[tid] = is_eq;
+        sync_cube();
+        let p1 = if tid >= 1usize { s_u32[tid - 1usize] } else { 0u32 };
+        sync_cube();
+        if tid >= 1usize { s_u32[tid] = s_u32[tid] + p1; }
+        sync_cube();
+        let p2 = if tid >= 2usize { s_u32[tid - 2usize] } else { 0u32 };
+        sync_cube();
+        if tid >= 2usize { s_u32[tid] = s_u32[tid] + p2; }
+        sync_cube();
+        let p4 = if tid >= 4usize { s_u32[tid - 4usize] } else { 0u32 };
+        sync_cube();
+        if tid >= 4usize { s_u32[tid] = s_u32[tid] + p4; }
+        sync_cube();
+        let p8 = if tid >= 8usize { s_u32[tid - 8usize] } else { 0u32 };
+        sync_cube();
+        if tid >= 8usize { s_u32[tid] = s_u32[tid] + p8; }
+        sync_cube();
+        let p16 = if tid >= 16usize { s_u32[tid - 16usize] } else { 0u32 };
+        sync_cube();
+        if tid >= 16usize { s_u32[tid] = s_u32[tid] + p16; }
+        sync_cube();
+        let p32 = if tid >= 32usize { s_u32[tid - 32usize] } else { 0u32 };
+        sync_cube();
+        if tid >= 32usize { s_u32[tid] = s_u32[tid] + p32; }
+        sync_cube();
+        let p64 = if tid >= 64usize { s_u32[tid - 64usize] } else { 0u32 };
+        sync_cube();
+        if tid >= 64usize { s_u32[tid] = s_u32[tid] + p64; }
+        sync_cube();
+        let p128 = if tid >= 128usize { s_u32[tid - 128usize] } else { 0u32 };
+        sync_cube();
+        if tid >= 128usize { s_u32[tid] = s_u32[tid] + p128; }
+        sync_cube();
+
+        let base_eq = s_running[0usize];
+        if c < n {
+            if is_lt {
+                x[c] = zero_f;
+            } else if is_eq != 0u32 {
+                let rank_1based = base_eq + s_u32[tid];
+                if rank_1based <= rem_ties {
+                    x[c] = zero_f;
+                }
+            }
+        }
+        let tile_eq = s_u32[255usize];
+        sync_cube();
+        if tid == 0usize {
+            s_running[0usize] = base_eq + tile_eq;
+        }
+        sync_cube();
+    }
+}
+
+/// Launches [`cmix_k_prune_topk_kernel`] on GPU.
+pub fn launch_cmix_k_prune_topk_into(
+    client: &GpuFastClient,
+    x: GpuFastHandle,
+    col_norms: GpuFastHandle,
+    col_norms_len: usize,
+    d_model: usize,
+    n_zero: usize,
+    use_col_norms: bool,
+) {
+    if d_model == 0 || n_zero == 0 {
+        return;
+    }
+    let clamped = n_zero.min(d_model);
+    cmix_k_prune_topk_kernel::launch(
+        client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new_1d(FAST_CUBE_DIM),
+        unsafe { BufferArg::from_raw_parts(x, d_model) },
+        unsafe { BufferArg::from_raw_parts(col_norms, col_norms_len.max(1)) },
+        d_model as u32,
+        clamped as u32,
+        use_col_norms,
+    );
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -4243,6 +5853,33 @@ mod tests {
                 .0;
             assert_eq!(top1_fp32, target_tok);
             assert_eq!(top1_int8, top1_fp32);
+        }
+    }
+
+    #[test]
+    fn channel_mix_silu_act_mode_matches_exact_silu_and_leaves_lif_v_unchanged() {
+        let k_ffn = vec![-2.5_f32, -0.5, 0.0, 0.75, 3.0];
+        let mut lif_v = vec![0.25_f32; k_ffn.len()];
+        let lif_v_orig = lif_v.clone();
+        let mut spikes = vec![0.0_f32; k_ffn.len()];
+        let mut idx = vec![0u32; k_ffn.len()];
+        let mut val = vec![0i32; k_ffn.len()];
+        let lif = LifConfig::default();
+
+        let k_active = channel_mix_lif_step_fused_cpu_with_act(
+            &k_ffn,
+            &mut lif_v,
+            &mut spikes,
+            &mut idx,
+            &mut val,
+            &lif,
+            CMIX_ACT_SILU,
+        );
+        assert_eq!(k_active, k_ffn.len());
+        assert_eq!(lif_v, lif_v_orig);
+        for (&x, &got) in k_ffn.iter().zip(spikes.iter()) {
+            let expected = x / (1.0_f32 + (-x).exp());
+            assert!((got - expected).abs() < 1e-6, "x={x} got={got} expected={expected}");
         }
     }
 }

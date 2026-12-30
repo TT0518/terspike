@@ -16,9 +16,10 @@ use snn_kernels::cpu_fast::{
 };
 
 use crate::{
-    CpuLayerNorm, CpuLinear, DecayDiagnosticsReport, PackedContProj, PackedDynamicDecay,
-    PackedMemoryReport, PackedRwkvLayerState, PackedRwkvState, PackedSpikeProj, PackedSpikingRwkv,
-    SpikingRwkvConfig, build_decay_diagnostics_report, lif_step_scalar, mix_vec_into, sigmoid_f32,
+    CmixKPruneConfig, CpuLayerNorm, CpuLinear, DecayDiagnosticsReport, PackedContProj,
+    PackedDynamicDecay, PackedMemoryReport, PackedRwkvLayerState, PackedRwkvState,
+    PackedSpikeProj, PackedSpikingRwkv, SpikingRwkvConfig, apply_cmix_k_prune_mask,
+    build_decay_diagnostics_report, lif_step_scalar, mix_vec_into, sigmoid_f32,
 };
 
 // ============================================================================
@@ -189,6 +190,7 @@ impl CpuProfileAccumulator {
 #[derive(Debug)]
 enum FastSpikeProj {
     Bit(FastColMajorBitLinear),
+    Int8Bit(FastInt8BitLinear),
     Dense {
         linear: FastLmHeadF32,
         bias: Option<Vec<f32>>,
@@ -206,11 +208,24 @@ impl FastSpikeProj {
                 b.pos_masks(),
                 b.neg_masks(),
             )),
+            PackedSpikeProj::Int8Bit(b) => Self::Int8Bit(FastInt8BitLinear::from_packed_parts(
+                b.d_in(),
+                b.d_out(),
+                b.words_per_col(),
+                b.gamma(),
+                b.pos_masks(),
+                b.neg_masks(),
+            )),
             PackedSpikeProj::Dense(lin) => Self::Dense {
                 linear: FastLmHeadF32::from_col_major_linear(&lin.weight, lin.d_in, lin.d_out),
                 bias: lin.bias.clone(),
             },
         }
+    }
+
+    #[inline]
+    fn is_int8_bit(&self) -> bool {
+        matches!(self, Self::Int8Bit(_))
     }
 
     fn forward_spikes_into(
@@ -224,6 +239,9 @@ impl FastSpikeProj {
         match self {
             Self::Bit(fast) => {
                 fast.forward_spikes_into(spikes, max_spike_level, bipolar, out, Some(pool));
+            }
+            Self::Int8Bit(fast) => {
+                fast.forward_into(spikes, out, Some(pool));
             }
             Self::Dense { linear, bias } => {
                 linear.forward_into(spikes, out, Some(pool));
@@ -239,6 +257,7 @@ impl FastSpikeProj {
     fn weight_bytes(&self) -> usize {
         match self {
             Self::Bit(fast) => fast.weight_bytes(),
+            Self::Int8Bit(fast) => fast.weight_bytes(),
             Self::Dense { linear, bias } => {
                 linear.weight_bytes()
                     + bias.as_ref().map_or(0, |b| b.len() * std::mem::size_of::<f32>())
@@ -569,6 +588,8 @@ pub struct FastPackedSpikingRwkv {
     lm_head: FastLmHead,
     pool: CpuThreadPool,
     scratch: Mutex<FastScratch>,
+    cmix_k_prune: CmixKPruneConfig,
+    cmix_k_col_norms: Vec<Vec<f32>>,
 }
 
 impl FastPackedSpikingRwkv {
@@ -638,7 +659,23 @@ impl FastPackedSpikingRwkv {
             lm_head,
             pool,
             scratch,
+            cmix_k_prune: packed.cmix_k_prune_config(),
+            cmix_k_col_norms: packed.cmix_k_col_norms.clone(),
         }
+    }
+
+    /// Configures the runtime `ChannelMix.k_proj` input-sparsity mask verification hook.
+    pub fn set_cmix_k_prune_config(&mut self, cfg: CmixKPruneConfig) {
+        if let Err(msg) = cfg.validate() {
+            panic!("{msg}");
+        }
+        self.cmix_k_prune = cfg;
+    }
+
+    /// Returns the active `ChannelMix.k_proj` input-sparsity mask configuration.
+    #[inline]
+    pub fn cmix_k_prune_config(&self) -> CmixKPruneConfig {
+        self.cmix_k_prune
     }
 
     /// Returns a reference to the model configuration.
@@ -808,7 +845,12 @@ impl FastPackedSpikingRwkv {
         let mut active_spikes: usize = 0;
         let mut total_neurons: usize = 0;
 
-        for (block, layer_state) in self.blocks.iter().zip(state.layers.iter_mut()) {
+        let use_tm_silu = self.config.use_dense_baseline || self.config.no_spike_ternary;
+        let use_cm_silu = self.config.is_no_spike_ternary();
+
+        for (layer_idx, (block, layer_state)) in
+            self.blocks.iter().zip(state.layers.iter_mut()).enumerate()
+        {
             // 1. SpikingTimeMix
             block.ln1.forward_into(&sc.x, &mut sc.h);
             let tm = &block.time_mix;
@@ -862,7 +904,7 @@ impl FastPackedSpikingRwkv {
                 let t_lif = Instant::now();
                 for (c, lif_v) in layer_state.time_lif_v.iter_mut().enumerate().take(d_model) {
                     let lif_in = sc.lif_in[c];
-                    if self.config.use_dense_baseline {
+                    if use_tm_silu {
                         sc.time_spikes[c] = lif_in * sigmoid_f32(lif_in);
                         active_spikes += 1;
                     } else {
@@ -881,7 +923,7 @@ impl FastPackedSpikingRwkv {
                         + sigmoid_f32(sc.k_raw[c]) * sc.v_buf[c];
                     layer_state.time_state[c] = next_s;
                     let lif_in = next_s * scale_slice[c];
-                    if self.config.use_dense_baseline {
+                    if use_tm_silu {
                         sc.time_spikes[c] = lif_in * sigmoid_f32(lif_in);
                         active_spikes += 1;
                     } else {
@@ -905,7 +947,12 @@ impl FastPackedSpikingRwkv {
                 pool,
             );
             if let Some(t0) = t_bit_o {
-                prof.bit_linear_us += t0.elapsed().as_secs_f64() * 1e6;
+                let us = t0.elapsed().as_secs_f64() * 1e6;
+                if tm.o_proj.is_int8_bit() {
+                    prof.int8_bit_linear_us += us;
+                } else {
+                    prof.bit_linear_us += us;
+                }
             }
 
             let t_gate_tm = PROFILED.then(Instant::now);
@@ -933,6 +980,13 @@ impl FastPackedSpikingRwkv {
                 &mut sc.xr,
             );
             layer_state.channel_prev_x.copy_from_slice(&sc.h);
+            if self.cmix_k_prune.is_enabled() {
+                let _ = apply_cmix_k_prune_mask(
+                    &mut sc.xk,
+                    self.cmix_k_prune,
+                    Some(&self.cmix_k_col_norms[layer_idx]),
+                );
+            }
             if let Some(t0) = t_ch_shift {
                 prof.rwkv_state_us += t0.elapsed().as_secs_f64() * 1e6;
             }
@@ -956,6 +1010,9 @@ impl FastPackedSpikingRwkv {
                 if self.config.use_dense_baseline {
                     let r = sc.k_ffn[c].max(0.0);
                     sc.chan_spikes[c] = r * r;
+                    active_spikes += 1;
+                } else if use_cm_silu {
+                    sc.chan_spikes[c] = sc.k_ffn[c] * sigmoid_f32(sc.k_ffn[c]);
                     active_spikes += 1;
                 } else {
                     let (s, next_v) =
@@ -981,7 +1038,12 @@ impl FastPackedSpikingRwkv {
                 pool,
             );
             if let Some(t0) = t_bit_v {
-                prof.bit_linear_us += t0.elapsed().as_secs_f64() * 1e6;
+                let us = t0.elapsed().as_secs_f64() * 1e6;
+                if block.channel_mix.v_proj.is_int8_bit() {
+                    prof.int8_bit_linear_us += us;
+                } else {
+                    prof.bit_linear_us += us;
+                }
             }
 
             let t_gate_ch = PROFILED.then(Instant::now);
