@@ -2,11 +2,11 @@ cff-version: 1.2.0
 message: "If you use TerSpike / SpikeCore or reference its architecture, kernels, or design specifications, please cite it using the metadata below."
 type: software
 title: "TerSpike / SpikeCore: KV-Cache-Free, Multiplication-Free Spiking-RWKV x BitNet b1.58 Language Model and Software-Neuromorphic Execution Engine"
-version: "0.1.0-alpha"
+version: "0.1.0-alpha.1"
 date-released: "2026-12-30"
-license:
-  - MIT
-  - Apache-2.0
+# Dual-licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE).
+# Single SPDX string is used here for Zenodo CFF ingestion compatibility.
+license: Apache-2.0
 repository-code: "https://github.com/TT0518/terspike"
 url: "https://github.com/TT0518/terspike"
 # After minting a Zenodo DOI via GitHub <-> Zenodo release archiving, uncomment and set:
