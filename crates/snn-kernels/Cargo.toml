@@ -1,0 +1,20 @@
+[package]
+name = "snn-kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "CubeCL 0.11 fused GPU kernels (LIF/TimeDecay BF16 I/O + FP32 registers) and SpikeCore CPU/GPU 2-bit sparse engines"
+
+[features]
+default = ["cpu"]
+cpu = ["snn-core/cpu", "burn/flex"]
+cuda = ["snn-core/cuda", "burn/cuda", "burn/cubecl", "cubecl/cuda"]
+vulkan = ["snn-core/vulkan", "burn/vulkan", "burn/cubecl", "cubecl/vulkan"]
+metal = ["snn-core/metal", "burn/metal", "burn/cubecl", "cubecl/metal"]
+
+[dependencies]
+snn-core = { workspace = true }
+burn = { workspace = true, features = ["extension"] }
+cubecl = { workspace = true }

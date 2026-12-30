@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/snn-core",
+    "crates/snn-kernels",
+    "crates/snn-model",
+    "crates/snn-cli",
+    "crates/snn-harness",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/TT0518/terspike"
+readme = "README.md"
+
+[workspace.dependencies]
+burn = { version = "0.22.1", default-features = false, features = ["std", "optim", "autodiff"] }
+cubecl = { version = "0.11.4", default-features = false, features = ["std", "stdlib"] }
+serde = { version = "1", features = ["derive"] }
+snn-core = { path = "crates/snn-core", default-features = false }
+snn-kernels = { path = "crates/snn-kernels", default-features = false }
+snn-model = { path = "crates/snn-model", default-features = false }

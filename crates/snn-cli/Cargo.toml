@@ -1,0 +1,28 @@
+[package]
+name = "snn-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Training, SFT/RFT/GRPO/KD, biphasic sleep-cycle controller, packed .snnp inference, and chat CLI for TerSpike / SpikeCore"
+
+[features]
+default = ["cpu"]
+cpu = ["snn-core/cpu", "snn-kernels/cpu", "snn-model/cpu", "snn-harness/cpu", "burn/flex"]
+cuda = ["snn-core/cuda", "snn-kernels/cuda", "snn-model/cuda", "snn-harness/cuda", "burn/cuda", "burn/cubecl"]
+vulkan = ["snn-core/vulkan", "snn-kernels/vulkan", "snn-model/vulkan", "snn-harness/vulkan", "burn/vulkan", "burn/cubecl"]
+metal = ["snn-core/metal", "snn-kernels/metal", "snn-model/metal", "snn-harness/metal", "burn/metal", "burn/cubecl"]
+
+[dependencies]
+snn-core = { workspace = true }
+snn-kernels = { workspace = true }
+snn-model = { workspace = true }
+snn-harness = { path = "../snn-harness", default-features = false }
+burn = { workspace = true, features = ["safetensors"] }
+serde = { workspace = true }
+serde_json = "1"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rand = "0.9"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }

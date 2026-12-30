@@ -1,0 +1,39 @@
+[package]
+name = "snn-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Clean-room Semantic Salience Auto-Pinning, tag-based tool protocol, 3-tier SQLite/DuckDB external memory, and Web Cockpit UI for TerSpike"
+
+[features]
+default = ["cpu"]
+cpu = ["snn-core/cpu", "snn-kernels/cpu", "snn-model/cpu", "burn/flex"]
+cuda = ["snn-core/cuda", "snn-kernels/cuda", "snn-model/cuda", "burn/cuda", "burn/cubecl"]
+vulkan = ["snn-core/vulkan", "snn-kernels/vulkan", "snn-model/vulkan", "burn/vulkan", "burn/cubecl"]
+metal = ["snn-core/metal", "snn-kernels/metal", "snn-model/metal", "burn/metal", "burn/cubecl"]
+# Optional embedded DuckDB engine (requires C++ toolchain when enabled).
+# By default, L3 uses a zero-C++ DuckDB-native NDJSON trace store + pure-Rust SQL/RFT exporter
+# plus ready-to-run `duckdb` CLI SQL queries.
+duckdb = ["dep:duckdb"]
+
+[dependencies]
+snn-core = { workspace = true }
+snn-kernels = { workspace = true }
+snn-model = { workspace = true }
+burn = { workspace = true }
+serde = { workspace = true }
+serde_json = "1"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rand = "0.9"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+axum = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
+duckdb = { version = "1.1", features = ["bundled"], optional = true }
+
+[dev-dependencies]
+tower = { version = "0.4", features = ["util"] }
+http-body-util = "0.1"

@@ -1,0 +1,19 @@
+[package]
+name = "snn-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Spiking LIF/ISN neurons, FastSigmoid surrogate gradients, and synaptic operation (SOPs) metrics for TerSpike"
+
+[features]
+default = ["cpu"]
+cpu = ["burn/flex"]
+cuda = ["burn/cuda", "burn/cubecl"]
+vulkan = ["burn/vulkan", "burn/cubecl"]
+metal = ["burn/metal", "burn/cubecl"]
+
+[dependencies]
+burn = { workspace = true }
+serde = { workspace = true }

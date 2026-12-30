@@ -1,0 +1,376 @@
+{
+  "schema_version": "1.0",
+  "description": "TerSpike v2 automated evaluation benchmark suite (Rust coding, JA/EN math & logic CoT, Japanese natural fluency, and anchored-decay distant recall).",
+  "suites": {
+    "rust_coding": [
+      {
+        "id": "rust_01_binary_search_ja",
+        "lang": "ja",
+        "topic": "binary_search",
+        "prompt": "Rustで昇順にソートされたスライスから二分探索を行う関数 pub fn binary_search(nums: &[i32], target: i32) -> Option<usize> を実装してください。見つかった場合はインデックスをSomeで、見つからない場合はNoneを返してください。rustコードブロックで出力してください。",
+        "test_code": "assert_eq!(binary_search(&[1, 3, 5, 7, 9], 5), Some(2));\nassert_eq!(binary_search(&[1, 3, 5, 7, 9], 1), Some(0));\nassert_eq!(binary_search(&[1, 3, 5, 7, 9], 9), Some(4));\nassert_eq!(binary_search(&[1, 3, 5, 7, 9], 4), None);\nassert_eq!(binary_search(&[], 1), None);",
+        "mock_response": "<|think|>\n昇順スライスなので左端・右端のインデックスを持ち、中央要素とtargetを比較して範囲を半分に絞る。\n<|/think|>\n```rust\npub fn binary_search(nums: &[i32], target: i32) -> Option<usize> {\n    let mut low = 0usize;\n    let mut high = nums.len();\n    while low < high {\n        let mid = low + (high - low) / 2;\n        match nums[mid].cmp(&target) {\n            std::cmp::Ordering::Equal => return Some(mid),\n            std::cmp::Ordering::Less => low = mid + 1,\n            std::cmp::Ordering::Greater => high = mid,\n        }\n    }\n    None\n}\n```<|eos|>"
+      },
+      {
+        "id": "rust_02_is_prime_en",
+        "lang": "en",
+        "topic": "is_prime",
+        "prompt": "Write a Rust function pub fn is_prime(n: u64) -> bool that returns true if n is a prime number and false otherwise. Output the code in a rust code block.",
+        "test_code": "assert!(!is_prime(0));\nassert!(!is_prime(1));\nassert!(is_prime(2));\nassert!(is_prime(3));\nassert!(!is_prime(4));\nassert!(is_prime(29));\nassert!(!is_prime(49));\nassert!(is_prime(97));",
+        "mock_response": "<|think|>\nHandle n < 2, check divisibility by 2, then test odd divisors d where d * d <= n.\n<|/think|>\n```rust\npub fn is_prime(n: u64) -> bool {\n    if n < 2 {\n        return false;\n    }\n    if n == 2 {\n        return true;\n    }\n    if n % 2 == 0 {\n        return false;\n    }\n    let mut d = 3u64;\n    while d * d <= n {\n        if n % d == 0 {\n            return false;\n        }\n        d += 2;\n    }\n    true\n}\n```<|eos|>"
+      },
+      {
+        "id": "rust_03_fibonacci_ja",
+        "lang": "ja",
+        "topic": "fibonacci",
+        "prompt": "Rustでn番目のフィボナッチ数を計算する関数 pub fn fibonacci(n: u32) -> u64 を実装してください（fibonacci(0) = 0, fibonacci(1) = 1）。反復実装を用い、rustコードブロックで出力してください。",
+        "test_code": "assert_eq!(fibonacci(0), 0);\nassert_eq!(fibonacci(1), 1);\nassert_eq!(fibonacci(2), 1);\nassert_eq!(fibonacci(10), 55);\nassert_eq!(fibonacci(20), 6765);",
+        "mock_response": "<|think|>\na=0, b=1から始めてn回ループし、(a, b) = (b, a + b)で更新する。\n<|/think|>\n```rust\npub fn fibonacci(n: u32) -> u64 {\n    let mut a = 0u64;\n    let mut b = 1u64;\n    for _ in 0..n {\n        let next = a + b;\n        a = b;\n        b = next;\n    }\n    a\n}\n```<|eos|>"
+      },
+      {
+        "id": "rust_04_gcd_en",
+        "lang": "en",
+        "topic": "gcd",
+        "prompt": "Write a Rust function pub fn gcd(a: u64, b: u64) -> u64 that computes the greatest common divisor of a and b using Euclid's algorithm. Output the solution inside a rust code block.",
+        "test_code": "assert_eq!(gcd(48, 18), 6);\nassert_eq!(gcd(100, 25), 25);\nassert_eq!(gcd(17, 13), 1);\nassert_eq!(gcd(0, 7), 7);\nassert_eq!(gcd(9, 0), 9);",
+        "mock_response": "<|think|>\nUse iterative Euclidean algorithm: while b != 0, (a, b) = (b, a % b), then return a.\n<|/think|>\n```rust\npub fn gcd(mut a: u64, mut b: u64) -> u64 {\n    while b != 0 {\n        let r = a % b;\n        a = b;\n        b = r;\n    }\n    a\n}\n```<|eos|>"
+      },
+      {
+        "id": "rust_05_rle_ja",
+        "lang": "ja",
+        "topic": "run_length_encode",
+        "prompt": "Rustで文字列のランレングス圧縮を行う関数 pub fn run_length_encode(s: &str) -> Vec<(char, usize)> を実装してください。例: \"aaabbc\" -> vec![('a', 3), ('b', 2), ('c', 1)]。空文字列なら空のVecを返します。rustコードブロックで出力してください。",
+        "test_code": "assert_eq!(run_length_encode(\"\"), vec![]);\nassert_eq!(run_length_encode(\"a\"), vec![('a', 1)]);\nassert_eq!(run_length_encode(\"aaabbc\"), vec![('a', 3), ('b', 2), ('c', 1)]);\nassert_eq!(run_length_encode(\"abba\"), vec![('a', 1), ('b', 2), ('a', 1)]);",
+        "mock_response": "<|think|>\ns.chars()を走査し、直前の文字と同じならカウントを増やし、異なれば新しいタプルを追加する。\n<|/think|>\n```rust\npub fn run_length_encode(s: &str) -> Vec<(char, usize)> {\n    let mut out: Vec<(char, usize)> = Vec::new();\n    for ch in s.chars() {\n        if let Some(last) = out.last_mut() {\n            if last.0 == ch {\n                last.1 += 1;\n                continue;\n            }\n        }\n        out.push((ch, 1));\n    }\n    out\n}\n```<|eos|>"
+      },
+      {
+        "id": "rust_06_iter_sum_en",
+        "lang": "en",
+        "topic": "iterator_filter_map_sum",
+        "prompt": "Write a Rust function pub fn sum_even_squares(nums: &[i32]) -> i64 using Iterator methods (filter, map, sum) that returns the sum of squares of all even numbers in nums. Output in a rust code block.",
+        "test_code": "assert_eq!(sum_even_squares(&[1, 2, 3, 4, 5]), 20);\nassert_eq!(sum_even_squares(&[-2, 0, 3, 6]), 40);\nassert_eq!(sum_even_squares(&[1, 3, 5]), 0);\nassert_eq!(sum_even_squares(&[]), 0);",
+        "mock_response": "<|think|>\nFilter elements where x % 2 == 0, cast to i64, square, and sum.\n<|/think|>\n```rust\npub fn sum_even_squares(nums: &[i32]) -> i64 {\n    nums.iter()\n        .copied()\n        .filter(|x| x % 2 == 0)\n        .map(|x| {\n            let v = i64::from(x);\n            v * v\n        })\n        .sum()\n}\n```<|eos|>"
+      },
+      {
+        "id": "rust_07_parse_port_ja",
+        "lang": "ja",
+        "topic": "option_result_parser",
+        "prompt": "Rustで文字列からポート番号（1〜65535）をパースする関数 pub fn parse_port(s: &str) -> Result<u16, String> を実装してください。前後の空白は無視し、0や範囲外や不正な文字列の場合はErr(String)を返してください。rustコードブロックで出力してください。",
+        "test_code": "assert_eq!(parse_port(\"8080\"), Ok(8080));\nassert_eq!(parse_port(\" 443 \"), Ok(443));\nassert_eq!(parse_port(\"1\"), Ok(1));\nassert_eq!(parse_port(\"65535\"), Ok(65535));\nassert!(parse_port(\"0\").is_err());\nassert!(parse_port(\"70000\").is_err());\nassert!(parse_port(\"abc\").is_err());",
+        "mock_response": "<|think|>\ntrim()してからu16としてパースし、0の場合はErrを返す。\n<|/think|>\n```rust\npub fn parse_port(s: &str) -> Result<u16, String> {\n    let port = s\n        .trim()\n        .parse::<u16>()\n        .map_err(|e| format!(\"invalid port: {e}\"))?;\n    if port == 0 {\n        return Err(\"port must be in 1..=65535\".to_string());\n    }\n    Ok(port)\n}\n```<|eos|>"
+      },
+      {
+        "id": "rust_08_char_freq_en",
+        "lang": "en",
+        "topic": "hashmap_frequency",
+        "prompt": "Write a Rust function pub fn char_frequency(s: &str) -> std::collections::HashMap<char, usize> that counts the frequency of each character in s using a HashMap. Output in a rust code block.",
+        "test_code": "let m = char_frequency(\"banana\");\nassert_eq!(m.get(&'b'), Some(&1));\nassert_eq!(m.get(&'a'), Some(&3));\nassert_eq!(m.get(&'n'), Some(&2));\nassert_eq!(m.len(), 3);\nassert!(char_frequency(\"\").is_empty());",
+        "mock_response": "<|think|>\nIterate over s.chars() and increment counts via HashMap::entry(ch).or_insert(0).\n<|/think|>\n```rust\nuse std::collections::HashMap;\n\npub fn char_frequency(s: &str) -> HashMap<char, usize> {\n    let mut counts = HashMap::new();\n    for ch in s.chars() {\n        *counts.entry(ch).or_insert(0) += 1;\n    }\n    counts\n}\n```<|eos|>"
+      },
+      {
+        "id": "rust_09_stack_struct_ja",
+        "lang": "ja",
+        "topic": "struct_impl_stack",
+        "prompt": "Rustでi32を格納するスタック構造体 pub struct IntStack を実装してください。メソッド new() -> Self、push(&mut self, value: i32)、pop(&mut self) -> Option<i32>、len(&self) -> usize、is_empty(&self) -> bool を定義し、rustコードブロックで出力してください。",
+        "test_code": "let mut st = IntStack::new();\nassert!(st.is_empty());\nassert_eq!(st.len(), 0);\nassert_eq!(st.pop(), None);\nst.push(10);\nst.push(20);\nassert!(!st.is_empty());\nassert_eq!(st.len(), 2);\nassert_eq!(st.pop(), Some(20));\nassert_eq!(st.pop(), Some(10));\nassert_eq!(st.pop(), None);",
+        "mock_response": "<|think|>\n内部にVec<i32>を持つstruct IntStackを定義し、必要なメソッドをimplで実装する。\n<|/think|>\n```rust\npub struct IntStack {\n    items: Vec<i32>,\n}\n\nimpl IntStack {\n    pub fn new() -> Self {\n        Self { items: Vec::new() }\n    }\n\n    pub fn push(&mut self, value: i32) {\n        self.items.push(value);\n    }\n\n    pub fn pop(&mut self) -> Option<i32> {\n        self.items.pop()\n    }\n\n    pub fn len(&self) -> usize {\n        self.items.len()\n    }\n\n    pub fn is_empty(&self) -> bool {\n        self.items.is_empty()\n    }\n}\n```<|eos|>"
+      },
+      {
+        "id": "rust_10_palindrome_en",
+        "lang": "en",
+        "topic": "palindrome",
+        "prompt": "Write a Rust function pub fn is_palindrome(s: &str) -> bool that checks whether s is a palindrome, ignoring non-alphanumeric ASCII characters and case (e.g. \"A man, a plan, a canal: Panama\" -> true). Output in a rust code block.",
+        "test_code": "assert!(is_palindrome(\"racecar\"));\nassert!(is_palindrome(\"A man, a plan, a canal: Panama\"));\nassert!(is_palindrome(\"\"));\nassert!(!is_palindrome(\"hello\"));\nassert!(!is_palindrome(\"rust123\"));",
+        "mock_response": "<|think|>\nFilter ASCII alphanumeric characters, convert to lowercase, and compare forward and reversed sequences.\n<|/think|>\n```rust\npub fn is_palindrome(s: &str) -> bool {\n    let filtered: Vec<u8> = s\n        .bytes()\n        .filter(|b| b.is_ascii_alphanumeric())\n        .map(|b| b.to_ascii_lowercase())\n        .collect();\n    filtered.iter().eq(filtered.iter().rev())\n}\n```<|eos|>"
+      },
+      {
+        "id": "rust_11_unique_sorted_ja",
+        "lang": "ja",
+        "topic": "dedup_sorted",
+        "prompt": "Rustで整数スライスから重複を取り除き昇順にソートした新しいVecを返す関数 pub fn unique_sorted(nums: &[i32]) -> Vec<i32> を実装してください。rustコードブロックで出力してください。",
+        "test_code": "assert_eq!(unique_sorted(&[3, 1, 2, 3, 1]), vec![1, 2, 3]);\nassert_eq!(unique_sorted(&[]), vec![]);\nassert_eq!(unique_sorted(&[-5, 0, -5, 2]), vec![-5, 0, 2]);",
+        "mock_response": "<|think|>\nスライスをVecにコピーし、sort_unstable()した後にdedup()を呼ぶ。\n<|/think|>\n```rust\npub fn unique_sorted(nums: &[i32]) -> Vec<i32> {\n    let mut out = nums.to_vec();\n    out.sort_unstable();\n    out.dedup();\n    out\n}\n```<|eos|>"
+      },
+      {
+        "id": "rust_12_safe_divide_en",
+        "lang": "en",
+        "topic": "option_safe_divide",
+        "prompt": "Write a Rust function pub fn safe_divide(a: f64, b: f64) -> Option<f64> that returns None if b == 0.0 and Some(a / b) otherwise. Output in a rust code block.",
+        "test_code": "assert_eq!(safe_divide(10.0, 2.0), Some(5.0));\nassert_eq!(safe_divide(-9.0, 3.0), Some(-3.0));\nassert_eq!(safe_divide(5.0, 0.0), None);",
+        "mock_response": "<|think|>\nCheck if b == 0.0 and return None; otherwise return Some(a / b).\n<|/think|>\n```rust\npub fn safe_divide(a: f64, b: f64) -> Option<f64> {\n    if b == 0.0 {\n        None\n    } else {\n        Some(a / b)\n    }\n}\n```<|eos|>"
+      }
+    ],
+    "math_logic": [
+      {
+        "id": "math_ja_01_shopping",
+        "lang": "ja",
+        "answer_type": "number",
+        "prompt": "りんご1個120円を4個と、みかん1個80円を6個買い、1000円札を1枚出しました。おつりは何円ですか？途中計算を考えてから最終的な数値だけを明確に答えてください。",
+        "expected": "40",
+        "mock_response": "<|think|>\nりんご: 120 × 4 = 480円。みかん: 80 × 6 = 480円。合計: 480 + 480 = 960円。おつり: 1000 - 960 = 40円。\n<|/think|>\n答え: 40円<|eos|>"
+      },
+      {
+        "id": "math_ja_02_distance",
+        "lang": "ja",
+        "answer_type": "number",
+        "prompt": "車が時速60kmで2時間30分走ったあと、時速40kmで1時間30分走りました。合計の移動距離は何kmですか？",
+        "expected": "210",
+        "mock_response": "<|think|>\n前半: 60 × 2.5 = 150km。後半: 40 × 1.5 = 60km。合計: 150 + 60 = 210km。\n<|/think|>\n答え: 210km<|eos|>"
+      },
+      {
+        "id": "math_ja_03_age",
+        "lang": "ja",
+        "answer_type": "number",
+        "prompt": "太郎さんは花子さんより12歳年上で、2人の年齢の合計は46歳です。花子さんは何歳ですか？",
+        "expected": "17",
+        "mock_response": "<|think|>\n花子さんの年齢をxとすると、太郎さんはx + 12。合計は2x + 12 = 46なので2x = 34、x = 17。\n<|/think|>\n花子さんは17歳です。<|eos|>"
+      },
+      {
+        "id": "math_ja_04_tank",
+        "lang": "ja",
+        "answer_type": "number",
+        "prompt": "1分間に15リットルの水を入れる蛇口と、1分間に6リットルの水を抜く排水口を同時に開くと、空のタンクに180リットルの水をためるのに何分かかりますか？",
+        "expected": "20",
+        "mock_response": "<|think|>\n1分間にたまる水は15 - 6 = 9リットル。180 ÷ 9 = 20分。\n<|/think|>\n答え: 20分<|eos|>"
+      },
+      {
+        "id": "math_ja_05_discount",
+        "lang": "ja",
+        "answer_type": "number",
+        "prompt": "元の価格が2500円のシャツが20%引きで売られています。さらにレジで割引後の価格から10%引きになりました。最終的な支払金額は何円ですか？",
+        "expected": "1800",
+        "mock_response": "<|think|>\n20%引き後: 2500 × 0.8 = 2000円。さらに10%引き: 2000 × 0.9 = 1800円。\n<|/think|>\n最終的な支払金額は1800円です。<|eos|>"
+      },
+      {
+        "id": "math_ja_06_even_sum",
+        "lang": "ja",
+        "answer_type": "number",
+        "prompt": "1から20までの整数のうち、偶数だけをすべて足すといくつになりますか？",
+        "expected": "110",
+        "mock_response": "<|think|>\n偶数は2, 4, 6, 8, 10, 12, 14, 16, 18, 20の10個。和は(2 + 20) × 10 / 2 = 110。\n<|/think|>\n答え: 110<|eos|>"
+      },
+      {
+        "id": "math_ja_07_syllogism_true",
+        "lang": "ja",
+        "answer_type": "bool",
+        "prompt": "すべてのAはBであり、すべてのBはCです。XがAであるとき、「XはCである」は正しいですか？「はい」または「いいえ」で答えてください。",
+        "expected": true,
+        "mock_response": "<|think|>\nXはAであり、AはすべてBなのでXはB。さらにBはすべてCなのでXはCである。よって正しい。\n<|/think|>\nはい、正しいです。<|eos|>"
+      },
+      {
+        "id": "math_ja_08_order_false",
+        "lang": "ja",
+        "answer_type": "bool",
+        "prompt": "太郎は次郎より背が高く、花子は太郎より背が高いです。「次郎は花子より背が高い」は正しいですか？「はい」または「いいえ」で答えてください。",
+        "expected": false,
+        "mock_response": "<|think|>\n背の高さは花子 > 太郎 > 次郎の順になるため、次郎は花子より低い。よって誤り。\n<|/think|>\nいいえ、正しくありません。<|eos|>"
+      },
+      {
+        "id": "math_en_01_bakery",
+        "lang": "en",
+        "answer_type": "number",
+        "prompt": "A bakery sells muffins for $3 each and croissants for $4 each. If Mia buys 5 muffins and 3 croissants and pays with a $50 bill, how many dollars in change does she receive?",
+        "expected": "23",
+        "mock_response": "<|think|>\nMuffins: 5 * 3 = 15. Croissants: 3 * 4 = 12. Total cost: 15 + 12 = 27. Change: 50 - 27 = 23.\n<|/think|>\n#### 23<|eos|>"
+      },
+      {
+        "id": "math_en_02_train",
+        "lang": "en",
+        "answer_type": "number",
+        "prompt": "A train travels at 80 miles per hour for 3 hours and then 60 miles per hour for 2 hours. What is the total distance traveled in miles?",
+        "expected": "360",
+        "mock_response": "<|think|>\nFirst leg: 80 * 3 = 240 miles. Second leg: 60 * 2 = 120 miles. Total: 240 + 120 = 360 miles.\n<|/think|>\nAnswer: 360<|eos|>"
+      },
+      {
+        "id": "math_en_03_library",
+        "lang": "en",
+        "answer_type": "number",
+        "prompt": "A library has 145 books on the first shelf and twice as many books on the second shelf. After 35 books are checked out, how many books remain in total?",
+        "expected": "400",
+        "mock_response": "<|think|>\nSecond shelf: 145 * 2 = 290. Total before checkout: 145 + 290 = 435. Remaining: 435 - 35 = 400.\n<|/think|>\n#### 400<|eos|>"
+      },
+      {
+        "id": "math_en_04_algebra",
+        "lang": "en",
+        "answer_type": "number",
+        "prompt": "Solve for x: 7x - 9 = 40. What is the numeric value of x?",
+        "expected": "7",
+        "mock_response": "<|think|>\nAdd 9 to both sides: 7x = 49. Divide by 7: x = 7.\n<|/think|>\nAnswer: 7<|eos|>"
+      },
+      {
+        "id": "math_en_05_perimeter",
+        "lang": "en",
+        "answer_type": "number",
+        "prompt": "A rectangular garden is 14 meters long and 9 meters wide. What is its perimeter in meters?",
+        "expected": "46",
+        "mock_response": "<|think|>\nPerimeter = 2 * (length + width) = 2 * (14 + 9) = 2 * 23 = 46 meters.\n<|/think|>\nAnswer: 46<|eos|>"
+      },
+      {
+        "id": "math_en_06_savings",
+        "lang": "en",
+        "answer_type": "number",
+        "prompt": "Sam saves $18 every week. After 6 weeks he spends $43 on a book set. How many dollars does he have left?",
+        "expected": "65",
+        "mock_response": "<|think|>\nTotal saved: 18 * 6 = 108 dollars. After spending 43: 108 - 43 = 65 dollars.\n<|/think|>\n#### 65<|eos|>"
+      },
+      {
+        "id": "math_en_07_logic_true",
+        "lang": "en",
+        "answer_type": "bool",
+        "prompt": "Every square is a rectangle, and every rectangle has four right angles. Is the statement \"Every square has four right angles\" true or false? Answer True or False.",
+        "expected": true,
+        "mock_response": "<|think|>\nSince every square belongs to the set of rectangles and every rectangle has four right angles, every square must have four right angles.\n<|/think|>\nTrue<|eos|>"
+      },
+      {
+        "id": "math_en_08_modus_tollens_false",
+        "lang": "en",
+        "answer_type": "bool",
+        "prompt": "If it rains, the ground gets wet. The ground is dry today. Is the statement \"It rained today\" true or false? Answer True or False.",
+        "expected": false,
+        "mock_response": "<|think|>\nBy modus tollens, since rain implies wet ground and the ground is not wet, it did not rain today.\n<|/think|>\nFalse<|eos|>"
+      }
+    ],
+    "ja_fluency": [
+      {
+        "id": "ja_nat_01_photosynthesis",
+        "topic": "science",
+        "prompt": "光合成とは何か、植物がどのように栄養を作っているのかを中学生にもわかるように自然な日本語で説明してください。",
+        "mock_response": "光合成とは、植物が太陽の光のエネルギーを使って、水と二酸化炭素から自分たちの栄養となるデンプンなどの養分を作り出す仕組みのことです。葉の細胞にある葉緑体という小さな器官が太陽の光を受け止め、根から吸い上げた水と葉の気孔から取り込んだ二酸化炭素を材料にして反応を起こします。このとき副産物として酸素が生まれ、空気中へ放出されるため、私たち動物にとっても欠かせない働きとなっています。<|eos|>"
+      },
+      {
+        "id": "ja_nat_02_dns_http",
+        "topic": "tech",
+        "prompt": "インターネットでWebページが開くまでの仕組みを、DNSとHTTPの役割に触れながらわかりやすく解説してください。",
+        "mock_response": "ブラウザにURLを入力すると、まずDNSという仕組みがドメイン名をサーバーの住所にあたるIPアドレスへ変換します。住所がわかったら、ブラウザはそのサーバーに対してHTTPやHTTPSという約束事に沿ってページのデータ送付を依頼します。サーバーからHTMLや画像などのファイルが返ってくると、ブラウザがそれらを組み立てて画面上にWebページとして表示してくれます。<|eos|>"
+      },
+      {
+        "id": "ja_nat_03_sky_color",
+        "topic": "everyday_science",
+        "prompt": "なぜ空は昼間に青く見えて、夕方には赤く見えるのですか？",
+        "mock_response": "太陽の光には赤や青などさまざまな色の光が混ざっています。昼間は太陽が高い位置にあるため、光が大気を通る距離が比較的短く、波長の短い青い光が空気の分子にぶつかって四方八方に散らばることで空全体が青く見えます。一方、夕方は太陽が低い位置に傾いて光が大気の中を長く通過するため、青い光は途中で散らばり切ってしまい、散らばりにくい赤い光が多く目に届くことで夕焼けが生まれます。<|eos|>"
+      },
+      {
+        "id": "ja_nat_04_debugging",
+        "topic": "programming_advice",
+        "prompt": "プログラミング初心者がコードのバグを見つけて直すときのコツを、具体的な手順を交えて教えてください。",
+        "mock_response": "バグを見つけたら、まずはエラーメッセージや実際の出力を落ち着いて読み、想定していた結果と何が違うのかを言語化することが大切です。次に、問題の起きている箇所を絞り込むために、入力を小さくしたり途中の変数の値を表示したりして、どの行までは正しく動いているかを確認します。原因が特定できたら最小限の修正を行い、同じ入力だけでなく境界値でも正しく動くかをテストすると再発を防げます。<|eos|>"
+      },
+      {
+        "id": "ja_nat_05_overfitting",
+        "topic": "ai_concept",
+        "prompt": "ニューラルネットワークにおける「過学習（オーバーフィッティング）」とは何ですか？防ぐ方法も簡潔に教えてください。",
+        "mock_response": "過学習とは、モデルが訓練データの細かな特徴やノイズまで丸暗記してしまい、未知のデータに対して正しく予測できなくなる現象を指します。試験勉強に例えるなら、過去問の答えだけを覚えてしまい応用問題が解けない状態に似ています。防ぐためには、訓練データを増やして多様性を高めるほか、ドロップアウトや重み減衰などの正則化を取り入れ、検証用データの損失を監視しながら適切なタイミングで学習を止めることが有効です。<|eos|>"
+      },
+      {
+        "id": "ja_nat_06_refrigerator",
+        "topic": "everyday_tech",
+        "prompt": "冷蔵庫はどうやって中を冷やしているのですか？身近な例えを使って説明してください。",
+        "mock_response": "冷蔵庫は、液体が気体に蒸発するときに周囲から熱を奪う性質を利用しています。夏に打ち水をしたり、腕に消毒用アルコールを塗ったりするとひんやり感じるのと同じ原理です。冷蔵庫の内部では冷媒と呼ばれる物質を蒸発させて庫内の熱を吸い取り、その気体を背面の装置で圧縮して再び液体に戻すときに、吸い取った熱を外の空気へ逃がしています。この循環を繰り返すことで庫内を常に冷たく保っています。<|eos|>"
+      },
+      {
+        "id": "ja_nat_07_rust_ownership",
+        "topic": "rust_concept",
+        "prompt": "Rustの「所有権（Ownership）」がなぜメモリ安全に役立つのか、初心者向けにわかりやすく説明してください。",
+        "mock_response": "Rustの所有権は、メモリ上のデータ一つひとつに対して責任を持つ持ち主を常に一人だけに決めるルールです。持ち主の変数がスコープを抜けた瞬間にメモリが自動的に解放されるため、解放忘れや二重解放といった危険なバグをコンパイルの段階で防ぐことができます。さらにデータを一時的に貸し出す借用の仕組みによって、読み取りと書き換えが同時に衝突するデータ競合も未然に防げるため、高い性能と安全性を両立できます。<|eos|>"
+      },
+      {
+        "id": "ja_nat_08_sleep_advice",
+        "topic": "dialogue_advice",
+        "prompt": "毎朝すっきり起きるために、前日の夜に心がけるとよい生活習慣を自然な文章でアドバイスしてください。",
+        "mock_response": "翌朝を気持ちよく迎えるためには、就寝の1時間ほど前からスマートフォンや強い照明を避け、部屋を少し暗くして脳に休む合図を送るのがおすすめです。また、ぬるめのお湯にゆっくり浸かって体を温めると、湯上がり後に深部体温が下がる流れで自然な眠気が訪れやすくなります。夕方以降のカフェインを控え、毎日なるべく同じ時刻に布団へ入るようにすると体内時計が整い、朝の目覚めがぐっと楽になりますよ。<|eos|>"
+      }
+    ],
+    "distant_recall": [
+      {
+        "id": "recall_100_en_code",
+        "lang": "en",
+        "distance_bucket": 100,
+        "needle": "IMPORTANT FACT: The emergency vault access code is KESTREL-7492. Remember this exact code.",
+        "distractor": "The coastal town wakes quietly each morning as fishing boats return along the breakwater and seagulls circle above the wooden piers. Bakers arrange warm loaves behind glass counters while commuters stroll past brick storefronts toward the central railway platform. Gentle breezes carry the scent of pine needles from nearby hills, blending with fresh coffee drifting out of small neighborhood cafes.",
+        "question": "Question: What is the exact emergency vault access code mentioned at the beginning? Reply with the exact code.",
+        "expected_answers": ["KESTREL-7492"],
+        "mock_response": "The emergency vault access code is KESTREL-7492.<|eos|>"
+      },
+      {
+        "id": "recall_100_ja_num",
+        "lang": "ja",
+        "distance_bucket": 100,
+        "needle": "【重要記録】本日の倉庫Bの認証番号は「83941」です。この番号を正確に覚えてください。",
+        "distractor": "朝の静かな公園では、木々の間から柔らかな光が差し込み、散歩をする人々がゆっくりと歩道を進んでいます。池のほとりでは水鳥が羽を休め、風が吹くたびに水面が細かく揺れて光がきらめきます。近くの商店街では開店準備が始まり、焼きたてのパンや淹れたての珈琲の香りが通りに広がっていきます。",
+        "question": "質問：冒頭で伝えられた倉庫Bの認証番号は何番ですか？数字をそのまま答えてください。",
+        "expected_answers": ["83941"],
+        "mock_response": "倉庫Bの認証番号は83941です。<|eos|>"
+      },
+      {
+        "id": "recall_100_en_port",
+        "lang": "en",
+        "distance_bucket": 100,
+        "needle": "RULE: For this session, the project codename is ORBIT-ALPHA and the port number is 8443.",
+        "distractor": "At midday the municipal library fills with quiet footsteps as visitors browse wooden shelves of botany journals, travel essays, and classic biographies. Sunlight slants through tall arched windows, illuminating dust motes drifting lazily above long oak reading tables. Outside in the courtyard, gardeners trim low boxwood hedges and water earthenware planters lined with rosemary.",
+        "question": "Question: According to the rule at the start, what is the port number?",
+        "expected_answers": ["8443"],
+        "mock_response": "The port number is 8443.<|eos|>"
+      },
+      {
+        "id": "recall_250_ja_time",
+        "lang": "ja",
+        "distance_bucket": 250,
+        "needle": "【重要メモ】佐藤さんの予約した会議室は「第4会議室」、開始時刻は「14時35分」です。",
+        "distractor": "朝の静かな公園では、木々の間から柔らかな光が差し込み、散歩をする人々がゆっくりと歩道を進んでいます。池のほとりでは水鳥が羽を休め、風が吹くたびに水面が細かく揺れて光がきらめきます。近くの商店街では開店準備が始まり、焼きたてのパンや淹れたての珈琲の香りが通りに広がっていきます。昼下がりの図書館には穏やかな時間が流れ、木製の書棚の間を利用者が静かに歩きながら植物図鑑や紀行文を手に取っています。大きな窓から差し込む陽光が長い閲覧机を照らし、ページをめくる控えめな音だけが空間に響きます。中庭では手入れされた生け垣のそばで小さな噴水が涼やかな音を立てています。季節の変わり目には街路樹の葉が色づき、通行人の目を楽しませます。",
+        "question": "質問：冒頭のメモによると、佐藤さんが予約した開始時刻は何時何分ですか？",
+        "expected_answers": ["14時35分", "14:35"],
+        "mock_response": "佐藤さんが予約した開始時刻は14時35分です。<|eos|>"
+      },
+      {
+        "id": "recall_250_en_const",
+        "lang": "en",
+        "distance_bucket": 250,
+        "needle": "RECORD: The laboratory calibration constant for Sensor-9 is 3847.25 and the operator is Dr. Hayashi.",
+        "distractor": "The coastal town wakes quietly each morning as fishing boats return along the breakwater and seagulls circle above the wooden piers. Bakers arrange warm loaves behind glass counters while commuters stroll past brick storefronts toward the central railway platform. Gentle breezes carry the scent of pine needles from nearby hills, blending with fresh coffee drifting out of small neighborhood cafes. Clerks sweep stone sidewalks, cyclists ring soft bells along shaded lanes, and schoolchildren chat cheerfully while crossing the arched footbridge over the clear canal. At midday the municipal library fills with quiet footsteps as visitors browse wooden shelves of botany journals, travel essays, and classic biographies. Sunlight slants through tall arched windows, illuminating dust motes drifting lazily above long oak reading tables.",
+        "question": "Question: What is the laboratory calibration constant for Sensor-9 stated at the beginning?",
+        "expected_answers": ["3847.25"],
+        "mock_response": "The laboratory calibration constant for Sensor-9 is 3847.25.<|eos|>"
+      },
+      {
+        "id": "recall_250_ja_key",
+        "lang": "ja",
+        "distance_bucket": 250,
+        "needle": "【設定条件】テスト環境Aの暗号キーは「SAKURA-508」に設定されています。変更しないでください。",
+        "distractor": "夕暮れが近づくと川沿いの遊歩道は淡い橙色に染まり、部活帰りの学生や犬を連れた住民が緩やかな風を感じながら歩いていきます。橋の欄干からは遠くの山並みがくっきりと望め、空の色が青から紫へとゆっくり移り変わる様子が印象的です。住宅街の窓には少しずつ明かりが灯り始め、夕食の支度をする温かな気配が漂います。夜になると駅前の小さな書店では穏やかな照明の下で新刊の小説やエッセイが丁寧に並べられ、仕事帰りの人々が思い思いの本を探しています。通りの並木道には街灯の明かりが等間隔に並び、涼しい夜風が葉を揺らす音が心地よく耳に届きます。一日の終わりに向けて街全体が落ち着いた静けさに包まれていきます。",
+        "question": "質問：冒頭の設定条件にあるテスト環境Aの暗号キーは何ですか？",
+        "expected_answers": ["SAKURA-508"],
+        "mock_response": "テスト環境Aの暗号キーはSAKURA-508です。<|eos|>"
+      },
+      {
+        "id": "recall_450_en_node",
+        "lang": "en",
+        "distance_bucket": 450,
+        "needle": "CRITICAL NOTE: The archival server identifier is NODE-9174 and its backup frequency is every 18 hours.",
+        "distractor": "The coastal town wakes quietly each morning as fishing boats return along the breakwater and seagulls circle above the wooden piers. Bakers arrange warm loaves behind glass counters while commuters stroll past brick storefronts toward the central railway platform. Gentle breezes carry the scent of pine needles from nearby hills, blending with fresh coffee drifting out of small neighborhood cafes. Clerks sweep stone sidewalks, cyclists ring soft bells along shaded lanes, and schoolchildren chat cheerfully while crossing the arched footbridge over the clear canal. At midday the municipal library fills with quiet footsteps as visitors browse wooden shelves of botany journals, travel essays, and classic biographies. Sunlight slants through tall arched windows, illuminating dust motes drifting lazily above long oak reading tables. Outside in the courtyard, gardeners trim low boxwood hedges and water earthenware planters lined with rosemary and lavender. A fountain murmurs steadily near the granite bench where elderly neighbors discuss seasonal recipes, local concerts, and weekend rain forecasts. Late afternoon brings amber light across the valley orchards where wooden crates sit stacked beneath rows of apple and pear trees. Mechanics in the hillside workshop wipe grease from hand tools and organize spare bolts along tidy pegboards. Along the riverside trail, joggers pace steadily beside rustling reeds while rowboats glide smoothly toward the stone boathouse.",
+        "question": "Question: What is the archival server identifier given in the critical note at the very beginning?",
+        "expected_answers": ["NODE-9174"],
+        "mock_response": "The archival server identifier is NODE-9174.<|eos|>"
+      },
+      {
+        "id": "recall_450_ja_code",
+        "lang": "ja",
+        "distance_bucket": 450,
+        "needle": "【最重要情報】観測所K-3の標高は「2648メートル」、担当コードは「FUJI-619」です。",
+        "distractor": "朝の静かな公園では、木々の間から柔らかな光が差し込み、散歩をする人々がゆっくりと歩道を進んでいます。池のほとりでは水鳥が羽を休め、風が吹くたびに水面が細かく揺れて光がきらめきます。近くの商店街では開店準備が始まり、焼きたてのパンや淹れたての珈琲の香りが通りに広がっていきます。昼下がりの図書館には穏やかな時間が流れ、木製の書棚の間を利用者が静かに歩きながら植物図鑑や紀行文を手に取っています。大きな窓から差し込む陽光が長い閲覧机を照らし、ページをめくる控えめな音だけが空間に響きます。中庭では手入れされた生け垣のそばで小さな噴水が涼やかな音を立てています。夕暮れが近づくと川沿いの遊歩道は淡い橙色に染まり、部活帰りの学生や犬を連れた住民が緩やかな風を感じながら歩いていきます。橋の欄干からは遠くの山並みがくっきりと望め、空の色が青から紫へとゆっくり移り変わる様子が印象的です。住宅街の窓には少しずつ明かりが灯り始め、夕食の支度をする温かな気配が漂います。夜になると駅前の小さな書店では穏やかな照明の下で新刊の小説やエッセイが丁寧に並べられ、仕事帰りの人々が思い思いの本を探しています。通りの並木道には街灯の明かりが等間隔に並び、涼しい夜風が葉を揺らす音が心地よく耳に届きます。一日の終わりに向けて街全体が落ち着いた静けさに包まれていきます。",
+        "question": "質問：冒頭の最重要情報にある観測所K-3の担当コードは何ですか？",
+        "expected_answers": ["FUJI-619"],
+        "mock_response": "観測所K-3の担当コードはFUJI-619です。<|eos|>"
+      },
+      {
+        "id": "recall_450_en_policy",
+        "lang": "en",
+        "distance_bucket": 450,
+        "needle": "POLICY: All shipments to Sector 12 must carry tracking prefix ZETA-4029 before dispatch.",
+        "distractor": "At midday the municipal library fills with quiet footsteps as visitors browse wooden shelves of botany journals, travel essays, and classic biographies. Sunlight slants through tall arched windows, illuminating dust motes drifting lazily above long oak reading tables. Outside in the courtyard, gardeners trim low boxwood hedges and water earthenware planters lined with rosemary and lavender. A fountain murmurs steadily near the granite bench where elderly neighbors discuss seasonal recipes, local concerts, and weekend rain forecasts. Late afternoon brings amber light across the valley orchards where wooden crates sit stacked beneath rows of apple and pear trees. Mechanics in the hillside workshop wipe grease from hand tools and organize spare bolts along tidy pegboards. Along the riverside trail, joggers pace steadily beside rustling reeds while rowboats glide smoothly toward the stone boathouse. Clouds gather gently over distant ridges, signaling a cool evening breeze that rustles curtains in attic windows throughout the quiet district. During evening hours the community theater opens its brass doors and ushers hand out printed programs scented faintly with fresh ink. Musicians tune wooden cellos and violins backstage while stagehands adjust velvet curtains and check warm overhead lanterns. Across the plaza, bookshop owners draw linen blinds and leave small reading lamps glowing.",
+        "question": "Question: What tracking prefix is required for shipments to Sector 12 according to the policy at the start?",
+        "expected_answers": ["ZETA-4029"],
+        "mock_response": "The required tracking prefix is ZETA-4029.<|eos|>"
+      }
+    ]
+  }
+}

@@ -1,0 +1,42 @@
+cff-version: 1.2.0
+message: "If you use TerSpike / SpikeCore or reference its architecture, kernels, or design specifications, please cite it using the metadata below."
+type: software
+title: "TerSpike / SpikeCore: KV-Cache-Free, Multiplication-Free Spiking-RWKV x BitNet b1.58 Language Model and Software-Neuromorphic Execution Engine"
+version: "0.1.0-alpha"
+date-released: "2026-12-30"
+license:
+  - MIT
+  - Apache-2.0
+repository-code: "https://github.com/TT0518/terspike"
+url: "https://github.com/TT0518/terspike"
+# After minting a Zenodo DOI via GitHub <-> Zenodo release archiving, uncomment and set:
+# doi: "10.5281/zenodo.XXXXXXX"
+authors:
+  - name: "TerSpike Contributors"
+abstract: >-
+  TerSpike is a purely KV-cache-free, multiplication-free Spiking Language Model
+  combining Spiking-RWKV (O(1) recurrent state with Token-as-Time LIF/ISN
+  neurons and dynamic anchored multiscale decay) and BitNet b1.58 ternary
+  weights ({-1, 0, +1}), trained from scratch via Surrogate Gradients and
+  Straight-Through Estimator (STE) in a single Rust + Burn 0.22 + CubeCL 0.11
+  workspace. SpikeCore is its native software-neuromorphic execution engine for
+  commodity GPUs and CPUs (CUDA, Vulkan, Metal, and pure-Rust SIMD CPU),
+  featuring event-driven 2-bit packed inference, fused BF16/FP32 training with
+  Blockwise 8-bit AdamW and pure-Rust Sync-DDP, a zero-dependency external
+  memory and Semantic Salience Auto-Pinning harness (snn-harness), and a
+  Biphasic Sleep (NREM/REM) autonomous topology growth and physical pruning
+  framework.
+keywords:
+  - spiking-neural-network
+  - spiking-language-model
+  - rwkv
+  - bitnet
+  - ternary-weights
+  - multiplication-free
+  - kv-cache-free
+  - software-neuromorphic
+  - rust
+  - burn
+  - cubecl
+  - semantic-salience
+  - biphasic-sleep

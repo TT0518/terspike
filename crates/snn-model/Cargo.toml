@@ -1,0 +1,25 @@
+[package]
+name = "snn-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Spiking-RWKV x BitNet b1.58 language model, 2-bit .snnp packing, SpikeCore inference engines, and sleep topology growth/pruning"
+
+[features]
+default = ["cpu"]
+cpu = ["snn-core/cpu", "snn-kernels/cpu", "burn/flex"]
+cuda = ["snn-core/cuda", "snn-kernels/cuda", "burn/cuda", "burn/cubecl"]
+vulkan = ["snn-core/vulkan", "snn-kernels/vulkan", "burn/vulkan", "burn/cubecl"]
+metal = ["snn-core/metal", "snn-kernels/metal", "burn/metal", "burn/cubecl"]
+
+[dependencies]
+snn-core = { workspace = true }
+snn-kernels = { workspace = true }
+burn = { workspace = true }
+serde = { workspace = true }
+serde_json = "1"
+
+[dev-dependencies]
+burn = { workspace = true, features = ["safetensors"] }

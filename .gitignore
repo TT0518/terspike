@@ -1,0 +1,61 @@
+# Rust build outputs
+/target
+target/
+target_*/
+**/*.rs.bk
+
+# Model weights, checkpoints & packed binaries
+checkpoints*/
+ckpt*/
+hf_release*/
+runs/
+*.safetensors
+*.snnp
+*.bin
+*.pt
+*.pth
+*.gguf
+*.onnx
+*.tar.gz
+
+# Databases & trace stores (L1/L2 SQLite, L3 DuckDB)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp
+
+# Logs, benchmarks & generated evaluation results
+logs/
+eval/results/
+teacher_eval/results/
+*.log
+*.tmp
+*.bak
+
+# Secrets & local environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python & Jupyter artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
