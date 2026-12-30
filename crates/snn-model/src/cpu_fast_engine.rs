@@ -15,13 +15,10 @@ use snn_kernels::cpu_fast::{
     active_simd_isa,
 };
 
-use crate::hybrid_swa::FastSwaTimeMix;
-use crate::hybrid_ttt::FastTttTimeMix;
 use crate::{
-    CpuLayerNorm, CpuLinear, DecayDiagnosticsReport, PackedBlockTimeMix, PackedContProj,
-    PackedDynamicDecay, PackedMemoryReport, PackedRwkvLayerState, PackedRwkvState,
-    PackedSpikeProj, PackedSpikingRwkv, PackedTimeMixState, SpikingRwkvConfig,
-    build_decay_diagnostics_report, lif_step_scalar, mix_vec_into, sigmoid_f32,
+    CpuLayerNorm, CpuLinear, DecayDiagnosticsReport, PackedContProj, PackedDynamicDecay,
+    PackedMemoryReport, PackedRwkvLayerState, PackedRwkvState, PackedSpikeProj, PackedSpikingRwkv,
+    SpikingRwkvConfig, build_decay_diagnostics_report, lif_step_scalar, mix_vec_into, sigmoid_f32,
 };
 
 // ============================================================================
@@ -39,12 +36,6 @@ pub struct CpuStepProfile {
     pub lif_us: f64,
     /// RWKV token-shift mix, optional dynamic decay LoRA, state decay/update, and sigmoid gating.
     pub rwkv_state_us: f64,
-    /// Grafted GQA Sliding Window Attention (RoPE + ring KV cache + q/k/v/o projections).
-    #[serde(default)]
-    pub swa_us: f64,
-    /// Grafted Multi-Head TTT-Linear (Sherman-Morrison fast-weight update + projections + norm).
-    #[serde(default)]
-    pub ttt_us: f64,
     /// Output vocabulary `lm_head` projection (both tied and untied).
     pub lm_head_us: f64,
     /// Embedding lookup, `LayerNorm`s, and remaining step/sampling overhead.
@@ -59,8 +50,6 @@ impl CpuStepProfile {
             + self.int8_bit_linear_us
             + self.lif_us
             + self.rwkv_state_us
-            + self.swa_us
-            + self.ttt_us
             + self.lm_head_us
             + self.other_us
     }
@@ -79,8 +68,6 @@ impl CpuStepProfile {
         self.int8_bit_linear_us += other.int8_bit_linear_us;
         self.lif_us += other.lif_us;
         self.rwkv_state_us += other.rwkv_state_us;
-        self.swa_us += other.swa_us;
-        self.ttt_us += other.ttt_us;
         self.lm_head_us += other.lm_head_us;
         self.other_us += other.other_us;
     }
@@ -128,8 +115,6 @@ impl CpuProfileAccumulator {
             int8_bit_linear_us: self.total.int8_bit_linear_us * inv,
             lif_us: self.total.lif_us * inv,
             rwkv_state_us: self.total.rwkv_state_us * inv,
-            swa_us: self.total.swa_us * inv,
-            ttt_us: self.total.ttt_us * inv,
             lm_head_us: self.total.lm_head_us * inv,
             other_us: self.total.other_us * inv,
         }
@@ -174,20 +159,14 @@ impl CpuProfileAccumulator {
         );
         let _ = writeln!(out, "| Category            |  Mean (us/tok) |  Share |");
         let _ = writeln!(out, "|---------------------|---------------:|-------:|");
-        let mut rows: Vec<(&str, f64)> = vec![
+        let rows = [
             ("BitLinear (spike)", mean.bit_linear_us),
             ("Int8BitLinear", mean.int8_bit_linear_us),
             ("LIF", mean.lif_us),
             ("RwkvState", mean.rwkv_state_us),
+            ("LM Head", mean.lm_head_us),
+            ("Other (LN/embed)", mean.other_us),
         ];
-        if mean.swa_us > 0.0 {
-            rows.push(("SWA (GQA+RoPE)", mean.swa_us));
-        }
-        if mean.ttt_us > 0.0 {
-            rows.push(("TTT-Linear", mean.ttt_us));
-        }
-        rows.push(("LM Head", mean.lm_head_us));
-        rows.push(("Other (LN/embed)", mean.other_us));
         for (name, us) in rows {
             let _ = writeln!(out, "| {:<19} | {:>14.2} | {:>5.1}% |", name, us, pct(us));
         }
@@ -505,16 +484,9 @@ struct FastChannelMix {
 }
 
 #[derive(Debug)]
-enum FastBlockTimeMix {
-    Rwkv(Box<FastTimeMix>),
-    Swa(FastSwaTimeMix),
-    Ttt(FastTttTimeMix),
-}
-
-#[derive(Debug)]
 struct FastRwkvBlock {
     ln1: CpuLayerNorm,
-    time_mix: FastBlockTimeMix,
+    time_mix: FastTimeMix,
     ln2: CpuLayerNorm,
     channel_mix: FastChannelMix,
 }
@@ -541,21 +513,6 @@ struct FastScratch {
     delta_w: Vec<f32>,
     dyn_decay: Vec<f32>,
     dyn_scale: Vec<f32>,
-    // Hybrid SWA scratch (allocated only when swa_layers non-empty)
-    swa_q: Vec<f32>,
-    swa_k: Vec<f32>,
-    swa_v: Vec<f32>,
-    swa_scores: Vec<f32>,
-    swa_ctx: Vec<f32>,
-    // Hybrid TTT scratch (allocated only when ttt_layers non-empty)
-    ttt_q: Vec<f32>,
-    ttt_k: Vec<f32>,
-    ttt_v: Vec<f32>,
-    ttt_gate: Vec<f32>,
-    ttt_pred: Vec<f32>,
-    ttt_u: Vec<f32>,
-    ttt_o_raw: Vec<f32>,
-    ttt_o_norm: Vec<f32>,
 }
 
 impl FastScratch {
@@ -565,20 +522,6 @@ impl FastScratch {
         let dyn_d = if cfg.use_dynamic_decay { d_model } else { 0 };
         let dyn_r = if cfg.use_dynamic_decay {
             cfg.decay_lora_rank
-        } else {
-            0
-        };
-        let has_swa = !cfg.hybrid.swa_layers.is_empty();
-        let swa_kv_dim = if has_swa {
-            cfg.hybrid.swa_kv_heads * (d_model / cfg.hybrid.swa_q_heads)
-        } else {
-            0
-        };
-        let swa_win = if has_swa { cfg.hybrid.swa_window } else { 0 };
-        let has_ttt = !cfg.hybrid.ttt_layers.is_empty();
-        let ttt_heads = if has_ttt { cfg.hybrid.ttt_heads } else { 0 };
-        let ttt_hd = if has_ttt {
-            d_model / cfg.hybrid.ttt_heads
         } else {
             0
         };
@@ -603,19 +546,6 @@ impl FastScratch {
             delta_w: vec![0.0; dyn_d],
             dyn_decay: vec![0.0; dyn_d],
             dyn_scale: vec![0.0; dyn_d],
-            swa_q: vec![0.0; if has_swa { d_model } else { 0 }],
-            swa_k: vec![0.0; swa_kv_dim],
-            swa_v: vec![0.0; swa_kv_dim],
-            swa_scores: vec![0.0; swa_win],
-            swa_ctx: vec![0.0; if has_swa { d_model } else { 0 }],
-            ttt_q: vec![0.0; if has_ttt { d_model } else { 0 }],
-            ttt_k: vec![0.0; if has_ttt { d_model } else { 0 }],
-            ttt_v: vec![0.0; if has_ttt { d_model } else { 0 }],
-            ttt_gate: vec![0.0; ttt_heads],
-            ttt_pred: vec![0.0; ttt_hd],
-            ttt_u: vec![0.0; ttt_hd],
-            ttt_o_raw: vec![0.0; if has_ttt { d_model } else { 0 }],
-            ttt_o_norm: vec![0.0; if has_ttt { d_model } else { 0 }],
         }
     }
 }
@@ -655,34 +585,24 @@ impl FastPackedSpikingRwkv {
             .blocks
             .iter()
             .map(|b| {
-                let time_mix = match &b.time_mix {
-                    PackedBlockTimeMix::Rwkv(tm) => {
-                        FastBlockTimeMix::Rwkv(Box::new(FastTimeMix {
-                            time_decay: tm.time_decay.clone(),
-                            state_norm_scale: tm.state_norm_scale.clone(),
-                            time_mix_r: tm.time_mix_r.clone(),
-                            time_mix_k: tm.time_mix_k.clone(),
-                            time_mix_v: tm.time_mix_v.clone(),
-                            dynamic_decay: tm
-                                .dynamic_decay
-                                .as_ref()
-                                .map(FastDynamicDecay::from_packed),
-                            r_proj: FastContProj::from_packed(&tm.r_proj),
-                            k_proj: FastContProj::from_packed(&tm.k_proj),
-                            v_proj: FastContProj::from_packed(&tm.v_proj),
-                            o_proj: FastSpikeProj::from_packed(&tm.o_proj),
-                        }))
-                    }
-                    PackedBlockTimeMix::Swa(swa) => {
-                        FastBlockTimeMix::Swa(FastSwaTimeMix::from_packed(swa))
-                    }
-                    PackedBlockTimeMix::Ttt(ttt) => {
-                        FastBlockTimeMix::Ttt(FastTttTimeMix::from_packed(ttt))
-                    }
-                };
+                let tm = &b.time_mix;
                 FastRwkvBlock {
                     ln1: b.ln1.clone(),
-                    time_mix,
+                    time_mix: FastTimeMix {
+                        time_decay: tm.time_decay.clone(),
+                        state_norm_scale: tm.state_norm_scale.clone(),
+                        time_mix_r: tm.time_mix_r.clone(),
+                        time_mix_k: tm.time_mix_k.clone(),
+                        time_mix_v: tm.time_mix_v.clone(),
+                        dynamic_decay: tm
+                            .dynamic_decay
+                            .as_ref()
+                            .map(FastDynamicDecay::from_packed),
+                        r_proj: FastContProj::from_packed(&tm.r_proj),
+                        k_proj: FastContProj::from_packed(&tm.k_proj),
+                        v_proj: FastContProj::from_packed(&tm.v_proj),
+                        o_proj: FastSpikeProj::from_packed(&tm.o_proj),
+                    },
                     ln2: b.ln2.clone(),
                     channel_mix: FastChannelMix {
                         time_mix_k: b.channel_mix.time_mix_k.clone(),
@@ -727,17 +647,13 @@ impl FastPackedSpikingRwkv {
         &self.config
     }
 
-    /// Computes per-layer and aggregate `time_decay` half-life diagnostics across all RWKV layers
-    /// (skipping grafted SWA/TTT layers).
+    /// Computes per-layer and aggregate `time_decay` half-life diagnostics across all layers.
     pub fn decay_diagnostics(&self) -> DecayDiagnosticsReport {
         let per_layer_decays: Vec<(usize, Vec<f32>)> = self
             .blocks
             .iter()
             .enumerate()
-            .filter_map(|(idx, b)| match &b.time_mix {
-                FastBlockTimeMix::Rwkv(tm) => Some((idx, tm.time_decay.clone())),
-                FastBlockTimeMix::Swa(_) | FastBlockTimeMix::Ttt(_) => None,
-            })
+            .map(|(idx, b)| (idx, b.time_mix.time_decay.clone()))
             .collect();
         build_decay_diagnostics_report(&self.config, &per_layer_decays)
     }
@@ -755,24 +671,14 @@ impl FastPackedSpikingRwkv {
     }
 
     /// Returns the total byte footprint of the repacked fast CPU kernels (`BitLinear`,
-    /// `Int8BitLinear`, SWA/TTT SIMD projections, and `lm_head`).
+    /// `Int8BitLinear`, and `lm_head`).
     pub fn fast_weight_bytes(&self) -> usize {
         let mut total = self.lm_head.weight_bytes();
         for b in &self.blocks {
-            match &b.time_mix {
-                FastBlockTimeMix::Rwkv(tm) => {
-                    total += tm.r_proj.weight_bytes();
-                    total += tm.k_proj.weight_bytes();
-                    total += tm.v_proj.weight_bytes();
-                    total += tm.o_proj.weight_bytes();
-                }
-                FastBlockTimeMix::Swa(swa) => {
-                    total += swa.weight_bytes();
-                }
-                FastBlockTimeMix::Ttt(ttt) => {
-                    total += ttt.weight_bytes();
-                }
-            }
+            total += b.time_mix.r_proj.weight_bytes();
+            total += b.time_mix.k_proj.weight_bytes();
+            total += b.time_mix.v_proj.weight_bytes();
+            total += b.time_mix.o_proj.weight_bytes();
             total += b.channel_mix.k_proj.weight_bytes();
             total += b.channel_mix.r_proj.weight_bytes();
             total += b.channel_mix.v_proj.weight_bytes();
@@ -807,33 +713,13 @@ impl FastPackedSpikingRwkv {
     /// Initializes a pure-CPU `O(1)` [`PackedRwkvState`] for autoregressive generation.
     pub fn init_packed_state(&self) -> PackedRwkvState {
         let d_model = self.config.d_model;
-        let layers = self
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(layer_idx, b)| {
+        let layers = (0..self.blocks.len())
+            .map(|layer_idx| {
                 let d_ffn = self.config.d_ffn_for_layer(layer_idx);
-                let time = match &b.time_mix {
-                    FastBlockTimeMix::Rwkv(_) => PackedTimeMixState::Rwkv {
-                        time_state: vec![0.0f32; d_model],
-                        time_lif_v: vec![0.0f32; d_model],
-                        time_prev_x: vec![0.0f32; d_model],
-                    },
-                    FastBlockTimeMix::Swa(swa) => {
-                        let kv_elems = swa.kv_cache_elems();
-                        PackedTimeMixState::Swa {
-                            k_cache: vec![0u16; kv_elems],
-                            v_cache: vec![0u16; kv_elems],
-                            pos: 0,
-                            len: 0,
-                        }
-                    }
-                    FastBlockTimeMix::Ttt(ttt) => PackedTimeMixState::Ttt {
-                        fast_w: ttt.w_init().to_vec(),
-                    },
-                };
                 PackedRwkvLayerState {
-                    time,
+                    time_state: vec![0.0f32; d_model],
+                    time_lif_v: vec![0.0f32; d_model],
+                    time_prev_x: vec![0.0f32; d_model],
                     channel_lif_v: vec![0.0f32; d_ffn],
                     channel_prev_x: vec![0.0f32; d_model],
                 }
@@ -923,177 +809,111 @@ impl FastPackedSpikingRwkv {
         let mut total_neurons: usize = 0;
 
         for (block, layer_state) in self.blocks.iter().zip(state.layers.iter_mut()) {
-            // 1. TimeMix (Spiking-RWKV / GQA-SWA / TTT-Linear)
+            // 1. SpikingTimeMix
             block.ln1.forward_into(&sc.x, &mut sc.h);
+            let tm = &block.time_mix;
+            let t_rwkv_shift = PROFILED.then(Instant::now);
+            mix_vec_into(&sc.h, &layer_state.time_prev_x, &tm.time_mix_r, &mut sc.xr);
+            mix_vec_into(&sc.h, &layer_state.time_prev_x, &tm.time_mix_k, &mut sc.xk);
+            mix_vec_into(&sc.h, &layer_state.time_prev_x, &tm.time_mix_v, &mut sc.xv);
+            let has_dyn = if let Some(dd) = &tm.dynamic_decay {
+                dd.step_decay_and_scale_into(
+                    &sc.h,
+                    &layer_state.time_prev_x,
+                    &mut sc.xw,
+                    &mut sc.h_lora,
+                    &mut sc.delta_w,
+                    &mut sc.dyn_decay,
+                    &mut sc.dyn_scale,
+                );
+                true
+            } else {
+                false
+            };
+            layer_state.time_prev_x.copy_from_slice(&sc.h);
+            if let Some(t0) = t_rwkv_shift {
+                prof.rwkv_state_us += t0.elapsed().as_secs_f64() * 1e6;
+            }
 
-            match (&block.time_mix, &mut layer_state.time) {
-                (
-                    FastBlockTimeMix::Rwkv(tm),
-                    PackedTimeMixState::Rwkv {
-                        time_state,
-                        time_lif_v,
-                        time_prev_x,
-                    },
-                ) => {
-                    let t_rwkv_shift = PROFILED.then(Instant::now);
-                    mix_vec_into(&sc.h, time_prev_x, &tm.time_mix_r, &mut sc.xr);
-                    mix_vec_into(&sc.h, time_prev_x, &tm.time_mix_k, &mut sc.xk);
-                    mix_vec_into(&sc.h, time_prev_x, &tm.time_mix_v, &mut sc.xv);
-                    let has_dyn = if let Some(dd) = &tm.dynamic_decay {
-                        dd.step_decay_and_scale_into(
-                            &sc.h,
-                            time_prev_x,
-                            &mut sc.xw,
-                            &mut sc.h_lora,
-                            &mut sc.delta_w,
-                            &mut sc.dyn_decay,
-                            &mut sc.dyn_scale,
-                        );
-                        true
+            let t_int8_tm = PROFILED.then(Instant::now);
+            tm.r_proj.forward_into(&sc.xr, &mut sc.r_raw, pool);
+            tm.k_proj.forward_into(&sc.xk, &mut sc.k_raw, pool);
+            tm.v_proj.forward_into(&sc.xv, &mut sc.v_buf, pool);
+            if let Some(t0) = t_int8_tm {
+                prof.int8_bit_linear_us += t0.elapsed().as_secs_f64() * 1e6;
+            }
+
+            let (decay_slice, scale_slice): (&[f32], &[f32]) = if has_dyn {
+                (&sc.dyn_decay, &sc.dyn_scale)
+            } else {
+                (tm.time_decay.as_slice(), tm.state_norm_scale.as_slice())
+            };
+
+            if PROFILED {
+                let t_state = Instant::now();
+                for c in 0..d_model {
+                    let next_s = layer_state.time_state[c] * decay_slice[c]
+                        + sigmoid_f32(sc.k_raw[c]) * sc.v_buf[c];
+                    layer_state.time_state[c] = next_s;
+                    sc.lif_in[c] = next_s * scale_slice[c];
+                }
+                prof.rwkv_state_us += t_state.elapsed().as_secs_f64() * 1e6;
+
+                let t_lif = Instant::now();
+                for (c, lif_v) in layer_state.time_lif_v.iter_mut().enumerate().take(d_model) {
+                    let lif_in = sc.lif_in[c];
+                    if self.config.use_dense_baseline {
+                        sc.time_spikes[c] = lif_in * sigmoid_f32(lif_in);
+                        active_spikes += 1;
                     } else {
-                        false
-                    };
-                    time_prev_x.copy_from_slice(&sc.h);
-                    if let Some(t0) = t_rwkv_shift {
-                        prof.rwkv_state_us += t0.elapsed().as_secs_f64() * 1e6;
-                    }
-
-                    let t_int8_tm = PROFILED.then(Instant::now);
-                    tm.r_proj.forward_into(&sc.xr, &mut sc.r_raw, pool);
-                    tm.k_proj.forward_into(&sc.xk, &mut sc.k_raw, pool);
-                    tm.v_proj.forward_into(&sc.xv, &mut sc.v_buf, pool);
-                    if let Some(t0) = t_int8_tm {
-                        prof.int8_bit_linear_us += t0.elapsed().as_secs_f64() * 1e6;
-                    }
-
-                    let (decay_slice, scale_slice): (&[f32], &[f32]) = if has_dyn {
-                        (&sc.dyn_decay, &sc.dyn_scale)
-                    } else {
-                        (tm.time_decay.as_slice(), tm.state_norm_scale.as_slice())
-                    };
-
-                    if PROFILED {
-                        let t_state = Instant::now();
-                        for c in 0..d_model {
-                            let next_s = time_state[c] * decay_slice[c]
-                                + sigmoid_f32(sc.k_raw[c]) * sc.v_buf[c];
-                            time_state[c] = next_s;
-                            sc.lif_in[c] = next_s * scale_slice[c];
-                        }
-                        prof.rwkv_state_us += t_state.elapsed().as_secs_f64() * 1e6;
-
-                        let t_lif = Instant::now();
-                        for (c, lif_v) in time_lif_v.iter_mut().enumerate().take(d_model) {
-                            let lif_in = sc.lif_in[c];
-                            if self.config.use_dense_baseline {
-                                sc.time_spikes[c] = lif_in * sigmoid_f32(lif_in);
-                                active_spikes += 1;
-                            } else {
-                                let (s, next_v) = lif_step_scalar(lif_in, *lif_v, lif);
-                                *lif_v = next_v;
-                                sc.time_spikes[c] = s;
-                                if s.abs() > 0.0 {
-                                    active_spikes += 1;
-                                }
-                            }
-                        }
-                        prof.lif_us += t_lif.elapsed().as_secs_f64() * 1e6;
-                    } else {
-                        for c in 0..d_model {
-                            let next_s = time_state[c] * decay_slice[c]
-                                + sigmoid_f32(sc.k_raw[c]) * sc.v_buf[c];
-                            time_state[c] = next_s;
-                            let lif_in = next_s * scale_slice[c];
-                            if self.config.use_dense_baseline {
-                                sc.time_spikes[c] = lif_in * sigmoid_f32(lif_in);
-                                active_spikes += 1;
-                            } else {
-                                let (s, next_v) = lif_step_scalar(lif_in, time_lif_v[c], lif);
-                                time_lif_v[c] = next_v;
-                                sc.time_spikes[c] = s;
-                                if s.abs() > 0.0 {
-                                    active_spikes += 1;
-                                }
-                            }
+                        let (s, next_v) = lif_step_scalar(lif_in, *lif_v, lif);
+                        *lif_v = next_v;
+                        sc.time_spikes[c] = s;
+                        if s.abs() > 0.0 {
+                            active_spikes += 1;
                         }
                     }
-                    total_neurons += d_model;
+                }
+                prof.lif_us += t_lif.elapsed().as_secs_f64() * 1e6;
+            } else {
+                for c in 0..d_model {
+                    let next_s = layer_state.time_state[c] * decay_slice[c]
+                        + sigmoid_f32(sc.k_raw[c]) * sc.v_buf[c];
+                    layer_state.time_state[c] = next_s;
+                    let lif_in = next_s * scale_slice[c];
+                    if self.config.use_dense_baseline {
+                        sc.time_spikes[c] = lif_in * sigmoid_f32(lif_in);
+                        active_spikes += 1;
+                    } else {
+                        let (s, next_v) = lif_step_scalar(lif_in, layer_state.time_lif_v[c], lif);
+                        layer_state.time_lif_v[c] = next_v;
+                        sc.time_spikes[c] = s;
+                        if s.abs() > 0.0 {
+                            active_spikes += 1;
+                        }
+                    }
+                }
+            }
+            total_neurons += d_model;
 
-                    let t_bit_o = PROFILED.then(Instant::now);
-                    tm.o_proj.forward_spikes_into(
-                        &sc.time_spikes,
-                        lif.max_spike_level,
-                        lif.bipolar,
-                        &mut sc.o_out,
-                        pool,
-                    );
-                    if let Some(t0) = t_bit_o {
-                        prof.bit_linear_us += t0.elapsed().as_secs_f64() * 1e6;
-                    }
+            let t_bit_o = PROFILED.then(Instant::now);
+            tm.o_proj.forward_spikes_into(
+                &sc.time_spikes,
+                lif.max_spike_level,
+                lif.bipolar,
+                &mut sc.o_out,
+                pool,
+            );
+            if let Some(t0) = t_bit_o {
+                prof.bit_linear_us += t0.elapsed().as_secs_f64() * 1e6;
+            }
 
-                    let t_gate_tm = PROFILED.then(Instant::now);
-                    for c in 0..d_model {
-                        sc.x[c] += sigmoid_f32(sc.r_raw[c]) * sc.o_out[c];
-                    }
-                    if let Some(t0) = t_gate_tm {
-                        prof.rwkv_state_us += t0.elapsed().as_secs_f64() * 1e6;
-                    }
-                }
-                (
-                    FastBlockTimeMix::Swa(swa),
-                    PackedTimeMixState::Swa {
-                        k_cache,
-                        v_cache,
-                        pos,
-                        len,
-                    },
-                ) => {
-                    let t_swa = PROFILED.then(Instant::now);
-                    swa.forward_step_into(
-                        &sc.h,
-                        k_cache,
-                        v_cache,
-                        pos,
-                        len,
-                        &mut sc.swa_q,
-                        &mut sc.swa_k,
-                        &mut sc.swa_v,
-                        &mut sc.swa_scores,
-                        &mut sc.swa_ctx,
-                        &mut sc.o_out,
-                        pool,
-                    );
-                    for c in 0..d_model {
-                        sc.x[c] += sc.o_out[c];
-                    }
-                    if let Some(t0) = t_swa {
-                        prof.swa_us += t0.elapsed().as_secs_f64() * 1e6;
-                    }
-                }
-                (FastBlockTimeMix::Ttt(ttt), PackedTimeMixState::Ttt { fast_w }) => {
-                    let t_ttt = PROFILED.then(Instant::now);
-                    ttt.forward_step_into(
-                        &sc.h,
-                        fast_w,
-                        &mut sc.ttt_q,
-                        &mut sc.ttt_k,
-                        &mut sc.ttt_v,
-                        &mut sc.ttt_gate,
-                        &mut sc.ttt_pred,
-                        &mut sc.ttt_u,
-                        &mut sc.ttt_o_raw,
-                        &mut sc.ttt_o_norm,
-                        &mut sc.o_out,
-                        pool,
-                    );
-                    for c in 0..d_model {
-                        sc.x[c] += sc.o_out[c];
-                    }
-                    if let Some(t0) = t_ttt {
-                        prof.ttt_us += t0.elapsed().as_secs_f64() * 1e6;
-                    }
-                }
-                _ => panic!("PackedRwkvLayerState variant does not match FastBlockTimeMix"),
+            let t_gate_tm = PROFILED.then(Instant::now);
+            for c in 0..d_model {
+                sc.x[c] += sigmoid_f32(sc.r_raw[c]) * sc.o_out[c];
+            }
+            if let Some(t0) = t_gate_tm {
+                prof.rwkv_state_us += t0.elapsed().as_secs_f64() * 1e6;
             }
 
             // 2. SpikingChannelMix
@@ -1187,8 +1007,6 @@ impl FastPackedSpikingRwkv {
                 + prof.int8_bit_linear_us
                 + prof.lif_us
                 + prof.rwkv_state_us
-                + prof.swa_us
-                + prof.ttt_us
                 + prof.lm_head_us;
             prof.other_us = (step_total_us - accounted_us).max(0.0);
             acc.record_step(prof);
@@ -1278,60 +1096,36 @@ mod tests {
         model.embed.weight = det_param_2d(&mut rng, cfg.vocab_size, cfg.d_model, 0.6, &device);
         let base_scale = 1.0f32 / (cfg.d_model as f32).sqrt();
         for block in &mut model.blocks {
-            if let Some(tm) = &mut block.time_mix {
-                if let Some(w1) = &mut tm.decay_w1 {
-                    let [r, c] = w1.weight.val().dims();
-                    w1.weight = det_param_2d(&mut rng, r, c, base_scale, &device);
-                }
-                if let Some(w2) = &mut tm.decay_w2 {
-                    let [r, c] = w2.weight.val().dims();
-                    w2.weight = det_param_2d(&mut rng, r, c, 0.3, &device);
-                }
-                for l in [&mut tm.r_proj, &mut tm.k_proj, &mut tm.v_proj]
-                    .into_iter()
-                    .flatten()
-                {
-                    let [r, c] = l.weight.val().dims();
-                    l.weight = det_param_2d(&mut rng, r, c, base_scale, &device);
-                }
-                for b in [&mut tm.r_proj_bit, &mut tm.k_proj_bit, &mut tm.v_proj_bit]
-                    .into_iter()
-                    .flatten()
-                {
-                    b.weight = det_param_2d(&mut rng, b.d_in, b.d_out, base_scale, &device);
-                }
-                if let Some(b) = &mut tm.o_proj.bit {
-                    let s = 1.0f32 / (b.d_in as f32).sqrt();
-                    b.weight = det_param_2d(&mut rng, b.d_in, b.d_out, s, &device);
-                }
-                if let Some(l) = &mut tm.o_proj.dense {
-                    let [r, c] = l.weight.val().dims();
-                    let s = 1.0f32 / (r as f32).sqrt();
-                    l.weight = det_param_2d(&mut rng, r, c, s, &device);
-                }
+            let tm = &mut block.time_mix;
+            if let Some(w1) = &mut tm.decay_w1 {
+                let [r, c] = w1.weight.val().dims();
+                w1.weight = det_param_2d(&mut rng, r, c, base_scale, &device);
             }
-            if let Some(swa) = &mut block.swa_time_mix {
-                for l in [
-                    &mut swa.q_proj,
-                    &mut swa.k_proj,
-                    &mut swa.v_proj,
-                    &mut swa.o_proj,
-                ] {
-                    let [r, c] = l.weight.val().dims();
-                    l.weight = det_param_2d(&mut rng, r, c, base_scale, &device);
-                }
+            if let Some(w2) = &mut tm.decay_w2 {
+                let [r, c] = w2.weight.val().dims();
+                w2.weight = det_param_2d(&mut rng, r, c, 0.3, &device);
             }
-            if let Some(ttt) = &mut block.ttt_time_mix {
-                for l in [
-                    &mut ttt.q_proj,
-                    &mut ttt.k_proj,
-                    &mut ttt.v_proj,
-                    &mut ttt.o_proj,
-                    &mut ttt.gate_proj,
-                ] {
-                    let [r, c] = l.weight.val().dims();
-                    l.weight = det_param_2d(&mut rng, r, c, base_scale, &device);
-                }
+            for l in [&mut tm.r_proj, &mut tm.k_proj, &mut tm.v_proj]
+                .into_iter()
+                .flatten()
+            {
+                let [r, c] = l.weight.val().dims();
+                l.weight = det_param_2d(&mut rng, r, c, base_scale, &device);
+            }
+            for b in [&mut tm.r_proj_bit, &mut tm.k_proj_bit, &mut tm.v_proj_bit]
+                .into_iter()
+                .flatten()
+            {
+                b.weight = det_param_2d(&mut rng, b.d_in, b.d_out, base_scale, &device);
+            }
+            if let Some(b) = &mut tm.o_proj.bit {
+                let s = 1.0f32 / (b.d_in as f32).sqrt();
+                b.weight = det_param_2d(&mut rng, b.d_in, b.d_out, s, &device);
+            }
+            if let Some(l) = &mut tm.o_proj.dense {
+                let [r, c] = l.weight.val().dims();
+                let s = 1.0f32 / (r as f32).sqrt();
+                l.weight = det_param_2d(&mut rng, r, c, s, &device);
             }
             for l in [&mut block.channel_mix.k_proj, &mut block.channel_mix.r_proj]
                 .into_iter()

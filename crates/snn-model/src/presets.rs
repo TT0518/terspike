@@ -365,12 +365,6 @@ pub struct InferenceFootprint {
     pub state_token_shift_bytes: u64,
     /// Breakdown of LIF membrane potentials (`time_lif_v` + `channel_lif_v`).
     pub state_lif_membrane_bytes: u64,
-    /// Breakdown of grafted SWA ring-buffer KV cache (`2 * n_swa * W * n_kv_heads * head_dim * 2B`, BF16).
-    #[serde(default)]
-    pub state_swa_kv_bytes: u64,
-    /// Breakdown of grafted TTT-Linear fast weights (`n_ttt * n_heads * head_dim^2 * 4B`, FP32).
-    #[serde(default)]
-    pub state_ttt_fast_w_bytes: u64,
 }
 
 impl InferenceFootprint {
@@ -497,10 +491,6 @@ pub fn count_parameters(config: &SpikingRwkvConfig) -> ParamBreakdown {
     let v = config.vocab_size as u64;
     let l = config.n_layers as u64;
 
-    let n_swa = config.hybrid.swa_layers.len() as u64;
-    let n_ttt = config.hybrid.ttt_layers.len() as u64;
-    let n_rwkv = l.saturating_sub(n_swa.saturating_add(n_ttt));
-
     let embedding_params = v.saturating_mul(d);
     let lm_head_params = if config.tie_embeddings {
         0
@@ -508,28 +498,25 @@ pub fn count_parameters(config: &SpikingRwkvConfig) -> ParamBreakdown {
         d.saturating_mul(v)
     };
 
-    // LayerNorm: ln1 (2d) + ln2 (2d) per layer + ln_out (2d) + ttt_norm (2d per TTT layer)
+    // LayerNorm: ln1 (2d) + ln2 (2d) per layer + ln_out (2d)
     let layernorm_params = l
         .saturating_mul(4u64.saturating_mul(d))
-        .saturating_add(2u64.saturating_mul(d))
-        .saturating_add(n_ttt.saturating_mul(2u64.saturating_mul(d)));
+        .saturating_add(2u64.saturating_mul(d));
 
     // Per-layer non-LN scalar vectors:
     // ChannelMix (all L layers): chan_mix_{k,r} (2d)
-    // RWKV TimeMix (n_rwkv layers): time_decay_raw (d) + time_mix_{r,k,v} (3d) [+ time_mix_w (d)]
-    let rwkv_tm_mix = if config.use_dynamic_decay {
+    // RWKV TimeMix (all L layers): time_decay_raw (d) + time_mix_{r,k,v} (3d) [+ time_mix_w (d)]
+    let tm_mix = if config.use_dynamic_decay {
         5u64.saturating_mul(d)
     } else {
         4u64.saturating_mul(d)
     };
-    let decay_and_mix_params = l
-        .saturating_mul(2u64.saturating_mul(d))
-        .saturating_add(n_rwkv.saturating_mul(rwkv_tm_mix));
+    let decay_and_mix_params = l.saturating_mul(2u64.saturating_mul(d).saturating_add(tm_mix));
 
-    // Dynamic decay LoRA (RWKV layers only): decay_w1 (d * r) + decay_w2 (r * d) per layer
+    // Dynamic decay LoRA: decay_w1 (d * r) + decay_w2 (r * d) per layer
     let dynamic_decay_lora_params = if config.use_dynamic_decay {
         let r = config.decay_lora_rank as u64;
-        n_rwkv.saturating_mul(2u64.saturating_mul(d).saturating_mul(r))
+        l.saturating_mul(2u64.saturating_mul(d).saturating_mul(r))
     } else {
         0
     };
@@ -542,10 +529,10 @@ pub fn count_parameters(config: &SpikingRwkvConfig) -> ParamBreakdown {
     let sum_ch_r_params = l.saturating_mul(d.saturating_mul(d));
     let sum_ch_cont_proj_params = sum_ch_k_params.saturating_add(sum_ch_r_params);
 
-    let mut rwkv_tm_spike_ternary = 0u64;
-    let mut rwkv_tm_int8_ternary = 0u64;
-    let mut rwkv_tm_dense_proj = 0u64;
-    let mut rwkv_tm_ternary_projs = 0u64;
+    let mut tm_spike_ternary = 0u64;
+    let mut tm_int8_ternary = 0u64;
+    let mut tm_dense_proj = 0u64;
+    let mut tm_ternary_projs = 0u64;
 
     let mut total_ch_spike_ternary = 0u64;
     let mut total_ch_int8_ternary = 0u64;
@@ -553,14 +540,14 @@ pub fn count_parameters(config: &SpikingRwkvConfig) -> ParamBreakdown {
     let mut ch_ternary_projs = 0u64;
 
     if config.use_dense_baseline {
-        rwkv_tm_dense_proj = o_proj_params.saturating_add(tm_rkv_params);
+        tm_dense_proj = o_proj_params.saturating_add(tm_rkv_params);
         total_ch_dense_proj = sum_v_proj_ch_params.saturating_add(sum_ch_cont_proj_params);
     } else {
         if config.use_bitlinear_o_proj {
-            rwkv_tm_spike_ternary = rwkv_tm_spike_ternary.saturating_add(o_proj_params);
-            rwkv_tm_ternary_projs += 1;
+            tm_spike_ternary = tm_spike_ternary.saturating_add(o_proj_params);
+            tm_ternary_projs += 1;
         } else {
-            rwkv_tm_dense_proj = rwkv_tm_dense_proj.saturating_add(o_proj_params);
+            tm_dense_proj = tm_dense_proj.saturating_add(o_proj_params);
         }
 
         if config.use_bitlinear_v_proj {
@@ -571,57 +558,28 @@ pub fn count_parameters(config: &SpikingRwkvConfig) -> ParamBreakdown {
         }
 
         if config.use_bitlinear_all {
-            rwkv_tm_int8_ternary = rwkv_tm_int8_ternary.saturating_add(tm_rkv_params);
-            rwkv_tm_ternary_projs += 3;
+            tm_int8_ternary = tm_int8_ternary.saturating_add(tm_rkv_params);
+            tm_ternary_projs += 3;
             total_ch_int8_ternary = total_ch_int8_ternary.saturating_add(sum_ch_cont_proj_params);
             ch_ternary_projs += 2;
         } else {
-            rwkv_tm_dense_proj = rwkv_tm_dense_proj.saturating_add(tm_rkv_params);
+            tm_dense_proj = tm_dense_proj.saturating_add(tm_rkv_params);
             total_ch_dense_proj = total_ch_dense_proj.saturating_add(sum_ch_cont_proj_params);
         }
     }
 
-    // Grafted SWA & TTT continuous projection / meta-weight params
-    let swa_proj_params = if n_swa > 0 {
-        let hd = d / (config.hybrid.swa_q_heads as u64);
-        let kv_dim = (config.hybrid.swa_kv_heads as u64).saturating_mul(hd);
-        let per_swa = 2u64
-            .saturating_mul(d)
-            .saturating_mul(d)
-            .saturating_add(2u64.saturating_mul(d).saturating_mul(kv_dim));
-        n_swa.saturating_mul(per_swa)
-    } else {
-        0
-    };
-    let ttt_proj_and_winit_params = if n_ttt > 0 {
-        let h = config.hybrid.ttt_heads as u64;
-        let hd = d / h;
-        let per_ttt = 4u64
-            .saturating_mul(d)
-            .saturating_mul(d)
-            .saturating_add(d.saturating_mul(h))
-            .saturating_add(h.saturating_mul(hd).saturating_mul(hd));
-        n_ttt.saturating_mul(per_ttt)
-    } else {
-        0
-    };
-
-    let ternary_spike_bitlinear_params = n_rwkv
-        .saturating_mul(rwkv_tm_spike_ternary)
+    let ternary_spike_bitlinear_params = l
+        .saturating_mul(tm_spike_ternary)
         .saturating_add(total_ch_spike_ternary);
-    let ternary_int8_bitlinear_params = n_rwkv
-        .saturating_mul(rwkv_tm_int8_ternary)
+    let ternary_int8_bitlinear_params = l
+        .saturating_mul(tm_int8_ternary)
         .saturating_add(total_ch_int8_ternary);
     let ternary_total_params =
         ternary_spike_bitlinear_params.saturating_add(ternary_int8_bitlinear_params);
-    let dense_block_proj_params = n_rwkv
-        .saturating_mul(rwkv_tm_dense_proj)
-        .saturating_add(total_ch_dense_proj)
-        .saturating_add(swa_proj_params)
-        .saturating_add(ttt_proj_and_winit_params);
-    let num_ternary_projections = n_rwkv
-        .saturating_mul(rwkv_tm_ternary_projs)
-        .saturating_add(l.saturating_mul(ch_ternary_projs));
+    let dense_block_proj_params = l
+        .saturating_mul(tm_dense_proj)
+        .saturating_add(total_ch_dense_proj);
+    let num_ternary_projections = l.saturating_mul(tm_ternary_projs.saturating_add(ch_ternary_projs));
 
     let continuous_params = layernorm_params
         .saturating_add(decay_and_mix_params)
@@ -737,19 +695,6 @@ fn estimate_activation_vram_with_fast(
 
     let per_block_bytes = block_bytes_for(max_d_ffn);
 
-    // Optional hybrid SWA attention score/softmax matrix `[B, n_q_heads, T, T]` (FP32)
-    let swa_extra_per_block = if !config.hybrid.swa_layers.is_empty() {
-        let t = seq_len as u64;
-        (batch_size as u64)
-            .saturating_mul(config.hybrid.swa_q_heads as u64)
-            .saturating_mul(t)
-            .saturating_mul(t)
-            .saturating_mul(8) // scores + softmax probs in FP32
-    } else {
-        0
-    };
-    let max_block_bytes = per_block_bytes.saturating_add(swa_extra_per_block);
-
     let (checkpoint_boundaries_bytes, block_activations_bytes) = if config.grad_checkpoint {
         // Store 1 residual input tensor [B, T, d_model] per block boundary,
         // and keep at most ~2 blocks' activations live during forward/backward recomputation.
@@ -757,15 +702,13 @@ fn estimate_activation_vram_with_fast(
             .saturating_mul(bt)
             .saturating_mul(d)
             .saturating_mul(compute_elem_bytes);
-        let active_blocks = l.min(2).saturating_mul(max_block_bytes);
+        let active_blocks = l.min(2).saturating_mul(per_block_bytes);
         (boundaries, active_blocks)
     } else {
-        let n_swa = config.hybrid.swa_layers.len() as u64;
         let sum_block_bytes: u64 = (0..config.n_layers)
             .map(|i| block_bytes_for(config.d_ffn_for_layer(i) as u64))
             .sum();
-        let total_blocks = sum_block_bytes.saturating_add(n_swa.saturating_mul(swa_extra_per_block));
-        (0, total_blocks)
+        (0, sum_block_bytes)
     };
 
     // Final LayerNorm [B, T, d_model] (FP32) + FP32 logits & softmax/CrossEntropy grad buffer (2 * [tokens, V] * 4B)
@@ -828,9 +771,6 @@ fn estimate_inference_footprint(
         .collect();
     let sum_d_ffn: u64 = widths.iter().copied().sum();
     let l = config.n_layers as u64;
-    let n_swa = config.hybrid.swa_layers.len() as u64;
-    let n_ttt = config.hybrid.ttt_layers.len() as u64;
-    let n_rwkv = l.saturating_sub(n_swa.saturating_add(n_ttt));
 
     let d_words = d.div_ceil(BITPLANE_CHANNEL_ALIGN as u64);
 
@@ -867,7 +807,7 @@ fn estimate_inference_footprint(
         }
     }
 
-    let packed_ternary_bytes = n_rwkv
+    let packed_ternary_bytes = l
         .saturating_mul(tm_packed_bytes)
         .saturating_add(total_ch_packed_bytes);
     let ternary_scales_bytes = params.num_ternary_projections.saturating_mul(4);
@@ -876,38 +816,7 @@ fn estimate_inference_footprint(
     let embed_and_head_fp32_bytes = embed_and_head.saturating_mul(4);
     let embed_and_head_bf16_bytes = embed_and_head.saturating_mul(2);
 
-    // In SNNP0003, hybrid SWA/TTT linear projections are serialized in BF16 (2 bytes/param),
-    // while TTT `w_init`, `ttt_norm`, and all RWKV continuous params stay FP32 (4 bytes/param).
-    let hybrid_bf16_linear_params = {
-        let swa_lin = if n_swa > 0 {
-            let hd = d / (config.hybrid.swa_q_heads as u64);
-            let kv_dim = (config.hybrid.swa_kv_heads as u64).saturating_mul(hd);
-            n_swa.saturating_mul(
-                2u64.saturating_mul(d)
-                    .saturating_mul(d)
-                    .saturating_add(2u64.saturating_mul(d).saturating_mul(kv_dim)),
-            )
-        } else {
-            0
-        };
-        let ttt_lin = if n_ttt > 0 {
-            let h = config.hybrid.ttt_heads as u64;
-            n_ttt.saturating_mul(
-                4u64.saturating_mul(d)
-                    .saturating_mul(d)
-                    .saturating_add(d.saturating_mul(h)),
-            )
-        } else {
-            0
-        };
-        swa_lin.saturating_add(ttt_lin)
-    };
-    let continuous_fp32_only_params = params
-        .continuous_params
-        .saturating_sub(hybrid_bf16_linear_params);
-    let continuous_fp32_bytes = continuous_fp32_only_params
-        .saturating_mul(4)
-        .saturating_add(hybrid_bf16_linear_params.saturating_mul(2));
+    let continuous_fp32_bytes = params.continuous_params.saturating_mul(4);
 
     let snnp_total_fp32_embed_bytes = packed_ternary_bytes
         .saturating_add(ternary_scales_bytes)
@@ -920,46 +829,17 @@ fn estimate_inference_footprint(
     let fp32_equivalent_bytes = params.total_params.saturating_mul(4);
 
     // Exact O(1) state for batch_size = 1:
-    // - RWKV TimeMix (n_rwkv layers): time_state (d) + time_lif_v (d) + time_prev_x (d) in FP32
+    // - TimeMix (all L layers): time_state (d) + time_lif_v (d) + time_prev_x (d) in FP32
     // - ChannelMix (all L layers): channel_prev_x (d) + channel_lif_v (d_ffn) in FP32
-    // - SWA Ring KV (n_swa layers): 2 * W * n_kv_heads * head_dim in BF16 (2 bytes)
-    // - TTT Fast Weights (n_ttt layers): n_heads * head_dim^2 in FP32 (4 bytes)
-    let state_time_bytes = n_rwkv.saturating_mul(d).saturating_mul(4);
-    let state_token_shift_bytes = n_rwkv
-        .saturating_add(l)
-        .saturating_mul(d)
-        .saturating_mul(4);
-    let state_lif_membrane_bytes = n_rwkv
+    let state_time_bytes = l.saturating_mul(d).saturating_mul(4);
+    let state_token_shift_bytes = l.saturating_mul(2u64.saturating_mul(d)).saturating_mul(4);
+    let state_lif_membrane_bytes = l
         .saturating_mul(d)
         .saturating_add(sum_d_ffn)
         .saturating_mul(4);
-    let state_swa_kv_bytes = if n_swa > 0 {
-        let hd = d / (config.hybrid.swa_q_heads as u64);
-        n_swa
-            .saturating_mul(2)
-            .saturating_mul(config.hybrid.swa_window as u64)
-            .saturating_mul(config.hybrid.swa_kv_heads as u64)
-            .saturating_mul(hd)
-            .saturating_mul(2)
-    } else {
-        0
-    };
-    let state_ttt_fast_w_bytes = if n_ttt > 0 {
-        let h = config.hybrid.ttt_heads as u64;
-        let hd = d / h;
-        n_ttt
-            .saturating_mul(h)
-            .saturating_mul(hd)
-            .saturating_mul(hd)
-            .saturating_mul(4)
-    } else {
-        0
-    };
     let rwkv_state_o1_bytes = state_time_bytes
         .saturating_add(state_token_shift_bytes)
-        .saturating_add(state_lif_membrane_bytes)
-        .saturating_add(state_swa_kv_bytes)
-        .saturating_add(state_ttt_fast_w_bytes);
+        .saturating_add(state_lif_membrane_bytes);
 
     InferenceFootprint {
         packed_ternary_bytes,
@@ -974,8 +854,6 @@ fn estimate_inference_footprint(
         state_time_bytes,
         state_token_shift_bytes,
         state_lif_membrane_bytes,
-        state_swa_kv_bytes,
-        state_ttt_fast_w_bytes,
     }
 }
 
@@ -1265,26 +1143,6 @@ fn format_vram_report_inner(
         cfg.lif.max_spike_level,
         cfg.use_dense_baseline,
     ));
-    if cfg.hybrid.is_enabled() {
-        let n_rwkv = cfg
-            .n_layers
-            .saturating_sub(cfg.hybrid.ttt_layers.len() + cfg.hybrid.swa_layers.len());
-        out.push_str(&format!(
-            "Hybrid Layers: {} RWKV + {} TTT {:?} (H={}, C={}, lam={}) + {} SWA {:?} (W={}, {}Q/{}KV, rope={})\n",
-            n_rwkv,
-            cfg.hybrid.ttt_layers.len(),
-            cfg.hybrid.ttt_layers,
-            cfg.hybrid.ttt_heads,
-            cfg.hybrid.ttt_chunk_size,
-            cfg.hybrid.ttt_ridge_lambda,
-            cfg.hybrid.swa_layers.len(),
-            cfg.hybrid.swa_layers,
-            cfg.hybrid.swa_window,
-            cfg.hybrid.swa_q_heads,
-            cfg.hybrid.swa_kv_heads,
-            cfg.hybrid.rope_theta,
-        ));
-    }
     out.push_str(&format!(
         "Train Setup  : precision={} | grad_checkpoint={} | batch_size={} | seq_len={} (tokens/micro_batch={})\n",
         precision,
@@ -1518,25 +1376,13 @@ fn format_vram_report_inner(
         fmt_bytes(inf.snnp_total_bf16_embed_bytes),
         inf.compression_ratio_bf16_embed()
     ));
-    if cfg.hybrid.is_enabled() {
-        out.push_str(&format!(
-            "  O(1) RwkvState (bs=1)     : {} [time_state={}, token_shift={}, lif_v={}, swa_kv={}, ttt_fast_w={}]\n",
-            fmt_bytes(inf.rwkv_state_o1_bytes),
-            fmt_bytes(inf.state_time_bytes),
-            fmt_bytes(inf.state_token_shift_bytes),
-            fmt_bytes(inf.state_lif_membrane_bytes),
-            fmt_bytes(inf.state_swa_kv_bytes),
-            fmt_bytes(inf.state_ttt_fast_w_bytes)
-        ));
-    } else {
-        out.push_str(&format!(
-            "  O(1) RwkvState (bs=1)     : {} [time_state={}, token_shift={}, lif_v={}]\n",
-            fmt_bytes(inf.rwkv_state_o1_bytes),
-            fmt_bytes(inf.state_time_bytes),
-            fmt_bytes(inf.state_token_shift_bytes),
-            fmt_bytes(inf.state_lif_membrane_bytes)
-        ));
-    }
+    out.push_str(&format!(
+        "  O(1) RwkvState (bs=1)     : {} [time_state={}, token_shift={}, lif_v={}]\n",
+        fmt_bytes(inf.rwkv_state_o1_bytes),
+        fmt_bytes(inf.state_time_bytes),
+        fmt_bytes(inf.state_token_shift_bytes),
+        fmt_bytes(inf.state_lif_membrane_bytes)
+    ));
 
     out.push_str("\n[5] Target GPU Training Feasibility\n");
     out.push_str(&format!(
@@ -1810,81 +1656,6 @@ mod tests {
         assert!(ddp_report.contains("global_eff_batch=64"));
         assert!(ddp_report.contains("global_tokens_per_step=65536"));
         assert!(ddp_report.contains("PER-GPU"));
-    }
-
-    #[test]
-    fn hybrid_500m_and_small_model_analytical_vram_and_param_parity() {
-        use crate::HybridLayerConfig;
-
-        // 1. Official 500M Hybrid preset (18 RWKV + 2 TTT + 2 SWA)
-        let cfg_500m_hybrid = ModelPreset::P500m
-            .to_config()
-            .with_hybrid(HybridLayerConfig::preset_500m())
-            .with_mixed_precision_bf16(true)
-            .with_grad_checkpoint(true);
-        let est = estimate_memory(&cfg_500m_hybrid, 4, 1024, Some(ModelPreset::P500m));
-
-        // Total params ~487.9M
-        assert!(
-            (485_000_000..=490_000_000).contains(&est.params.total_params),
-            "500M hybrid params {} out of expected ~487.9M band",
-            est.params.total_params
-        );
-        // Exact 1.00 MiB SWA ring KV cache (2 * 2 * 512 * 2 * 128 * 2B = 1,048,576 B)
-        assert_eq!(est.inference.state_swa_kv_bytes, 1_048_576);
-        // Exact 1.25 MiB TTT FP32 fast weights (2 * 10 * 128 * 128 * 4B = 1,310,720 B)
-        assert_eq!(est.inference.state_ttt_fast_w_bytes, 1_310_720);
-        // Total O(1) state ~3.05 MiB
-        assert!(
-            est.inference.rwkv_state_o1_bytes > 3_000_000
-                && est.inference.rwkv_state_o1_bytes < 3_400_000,
-            "500M hybrid O(1) state bytes = {}",
-            est.inference.rwkv_state_o1_bytes
-        );
-        // Fits on 16GB GPU with BF16 + GC
-        assert_eq!(est.gpu_verdicts[0].status, GpuFitStatus::Ok);
-
-        let report = format_vram_report(&est);
-        assert!(report.contains("Hybrid Layers:"));
-        assert!(report.contains("swa_kv="));
-        assert!(report.contains("ttt_fast_w="));
-
-        // 2. Small instantiated hybrid model must match analytical count_parameters & state bytes EXACTLY
-        let small_hybrid = HybridLayerConfig {
-            ttt_layers: vec![1],
-            swa_layers: vec![3],
-            swa_window: 16,
-            swa_q_heads: 4,
-            swa_kv_heads: 2,
-            rope_theta: 10_000.0,
-            ttt_heads: 4,
-            ttt_chunk_size: 4,
-            ttt_ridge_lambda: 1.0,
-        };
-        let small_cfg = SpikingRwkvConfig::new(64, 32, 4)
-            .with_ffn_mult(2)
-            .with_bitlinear_all(true)
-            .with_dynamic_decay(true)
-            .with_decay_lora_rank(8)
-            .with_tie_embeddings(true)
-            .with_hybrid(small_hybrid);
-
-        let small_est = estimate_memory(&small_cfg, 2, 16, None);
-        let model = small_cfg.init(&Device::default());
-        let packed = model.into_packed_inference();
-        let live = packed.memory_report();
-
-        assert_eq!(small_est.params.total_params, model.num_params() as u64);
-        assert_eq!(small_est.params.total_params, live.total_params as u64);
-        assert_eq!(small_est.params.ternary_total_params, live.ternary_params as u64);
-        assert_eq!(
-            small_est.inference.packed_ternary_bytes,
-            live.packed_weight_bytes as u64
-        );
-        assert_eq!(
-            small_est.inference.rwkv_state_o1_bytes,
-            live.state_bytes_o1 as u64
-        );
     }
 
     #[test]

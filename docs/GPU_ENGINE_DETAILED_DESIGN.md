@@ -1,7 +1,7 @@
 # SpikeCore GPU/CPU Execution Engine — Detailed Design (`TERSPIKE-ENG-DD-001`)
 # SpikeCore GPU 実行エンジン 詳細設計書
 
-> **English Abstract (Prior-Art Summary)**: This document specifies the low-level crate dependency graph, binary formats (`SNNP0001`/`SNNP0002`/`SNNP0003` packed models and `SNNT0001`/`SNNT0002` pre-tokenized datasets), CubeCL 0.11.4 GPU inference kernels (event-driven 2-bit spike BitLinear, warp-coalesced row-major 2-bit `Int8BitLinear`, fused FP32 RWKV+LIF step with on-chip Kogge-Stone spike compaction, INT8 `lm_head` GEMV), fused training kernels (`StepWeightCache`, 1-node custom STE with explicit `B::float_expand`, Chunked Fused CE, Blockwise 8-bit AdamW), Pure-Rust zero-NCCL Sync-DDP, and zero-dependency AVX2/NEON CPU SIMD fallback (`snn-kernels::cpu_fast`). Dual-licensed under `MIT OR Apache-2.0`.
+> **English Abstract (Prior-Art Summary)**: This document specifies the low-level crate dependency graph, binary formats (`SNNP0001`/`SNNP0002` packed models and `SNNT0001`/`SNNT0002` pre-tokenized datasets), CubeCL 0.11.4 GPU inference kernels (event-driven 2-bit spike BitLinear, warp-coalesced row-major 2-bit `Int8BitLinear`, fused FP32 RWKV+LIF step with on-chip Kogge-Stone spike compaction, INT8 `lm_head` GEMV), fused training kernels (`StepWeightCache`, 1-node custom STE with explicit `B::float_expand`, Chunked Fused CE, Blockwise 8-bit AdamW), Pure-Rust zero-NCCL Sync-DDP, and zero-dependency AVX2/NEON CPU SIMD fallback (`snn-kernels::cpu_fast`). Dual-licensed under `MIT OR Apache-2.0`.
 
 | 項目 | 内容 |
 | :--- | :--- |
@@ -24,7 +24,7 @@ SpikeCore は 5 つのクレートで構成され、下位クレートから上�
 flowchart TD
     Core["snn-core (LifConfig / firing_rate / effective_synapse_rate)"]
     Kernels["snn-kernels (gpu_fast / train_fast / lif_kernel / time_decay_kernel / bitplane_gemv / cpu_fast)"]
-    Model["snn-model (SpikingRwkv / PackedSpikingRwkv / FastGpuSpikingRwkv / FastPackedSpikingRwkv / train_fast_ctx / presets / topology / hybrid_*)"]
+    Model["snn-model (SpikingRwkv / PackedSpikingRwkv / FastGpuSpikingRwkv / FastPackedSpikingRwkv / train_fast_ctx / presets / topology)"]
     Harness["snn-harness (memory L1-L3 / salience / symbol_table / token_trie / protocol / tools / rft / web)"]
     Cli["snn-cli — 配布バイナリ spikecore.exe (main / data / ddp / fast_optim / sleep)"]
 
@@ -62,7 +62,7 @@ flowchart TD
 | `snn-model` | [train_fast_ctx.rs](../crates/snn-model/src/train_fast_ctx.rs) | `StepWeightCache`, `DeviceMetricsAccumulator`, `ChunkedCeOutput`, `chunked_fused_ce_forward_backward`, `TrainFastBackwardOutput` | 1×/step 重みキャッシュ、1-Node カスタム STE、Chunked Fused CE |
 | `snn-model` | [presets.rs](../crates/snn-model/src/presets.rs) | `ModelPreset` (`115m`, `500m`, `3b`), `reference_7b_config`, `count_parameters`, `estimate_memory_with_fast` | プリセット定義とゼロ確保解析的 VRAM・`.snnp` 容量・GPU 適合性判定 |
 | `snn-model` | [topology.rs](../crates/snn-model/src/topology.rs) | `OptimizerResizeOp`, `grow_ffn_width`, `grow_depth`, `prune_ffn_channels`, `prune_layer`, `refresh_or_invalidate_step_cache` | 二相睡眠向け恒等保存成長・32ch 物理枝刈り・最適化状態リサイズ |
-| `snn-model` | [lib.rs](../crates/snn-model/src/lib.rs) | `SpikingRwkvConfig`, `SpikingRwkv`, `PackedSpikingRwkv`, `AmpPolicy`, `HybridLayerConfig`, `SNNP_MAGIC_V{1,2,3}` | モデル本体・`.snnp` 直列化/逆直列化・BF16 Autocast ポリシー |
+| `snn-model` | [lib.rs](../crates/snn-model/src/lib.rs) | `SpikingRwkvConfig`, `SpikingRwkv`, `PackedSpikingRwkv`, `AmpPolicy`, `SNNP_MAGIC_V{1,2}` | モデル本体・`.snnp` 直列化/逆直列化・BF16 Autocast ポリシー |
 | `snn-cli` | [fast_optim.rs](../crates/snn-cli/src/fast_optim.rs) | `FastAdamWOptimizer`, `FastAdamWConfig`, `FastOptimMode`, `resolve_param_weight_decay` | Fused FP32 / Blockwise 8-bit AdamW ラッパ・1D WD 除外・グローバル L2 クリップ |
 | `snn-cli` | [ddp.rs](../crates/snn-cli/src/ddp.rs) | `parse_devices`, `AllReduceBus`, `DDP_BF16_SYNC_MIN_ELEMS`, `MicroBatch` | ゼロ NCCL Pure-Rust Multi-GPU Sync-DDP（BF16 ワイヤ圧縮・Bucket Overlap） |
 | `snn-cli` | [main.rs](../crates/snn-cli/src/main.rs) | `CliArgs`, `LrSchedule`, `CliPrecision`, 推論・学習・診断エントリポイント | CLI パーサおよび全実行モードのオーケストレーション |
@@ -94,24 +94,23 @@ flowchart TD
 
 すべての多バイト整数・浮動小数点値は **Little-Endian（LE）** で格納する。
 
-### 2.1 `.snnp` パック済みモデル形式（`SNNP0001` / `SNNP0002` / `SNNP0003`）
+### 2.1 `.snnp` パック済みモデル形式（`SNNP0001` / `SNNP0002`）
 
-実装: `PackedSpikingRwkv::save_packed` / `load_packed`（[snn-model/src/lib.rs](../crates/snn-model/src/lib.rs#L4625-L4860)）。
+実装: `PackedSpikingRwkv::save_packed` / `load_packed`（[snn-model/src/lib.rs](../crates/snn-model/src/lib.rs)）。
 
 | セクション | フィールド | 型 / サイズ | バージョン差異・説明 |
 | :--- | :--- | :--- | :--- |
-| **1. Header** | `magic` | `[u8; 8]` | `"SNNP0001"`（v1 純 RWKV）、`"SNNP0002"`（v2 動的減衰＋Tied Embed 既定）、`"SNNP0003"`（v3 ハイブリッド SWA/TTT） |
+| **1. Header** | `magic` | `[u8; 8]` | `"SNNP0001"`（v1 純 RWKV）、`"SNNP0002"`（v2 動的減衰＋Tied Embed 既定） |
 | **2. Config** | `cfg_len` | `u32` (4 B) | `1 <= cfg_len <= 16 MiB` を強制検証 |
 | | `cfg_json` | `[u8; cfg_len]` | UTF-8 JSON シリアライズ済み `SpikingRwkvConfig` |
 | **3. Embed** | `embed_weight` | `len(u64)` + `[f32; V * d_model]` | トークン埋め込み行列（行優先 `[vocab_size, d_model]`） |
 | **4. Blocks** | `n_blocks` | `u64` (8 B) | `n_blocks == config.n_layers` を検証 |
 | (各層 `l`) | `ln1` | `CpuLayerNorm` | `gamma: Vec<f32>`, `has_beta: u8`, `beta?: Vec<f32>`, `eps: f32` |
-| | `time_mix_tag` | `u8` (1 B) | **`SNNP0003` のみ**（`0 = Rwkv`, `1 = Swa`, `2 = Ttt`）。v1/v2 は暗黙的に `0 (Rwkv)` |
-| | `time_mix` ペイロード | 可変 | **Rwkv**: `time_decay`, `state_norm_scale`, `time_mix_{r,k,v}` (各 `[d]` FP32)、`has_dyn: u8`（**v2/v3 のみ**; 1 なら `time_decay_raw`, `time_mix_w`, `decay_w1`, `decay_w2`）、`{r,k,v}_proj`（`PackedContProj`）、`o_proj`（`PackedSpikeProj`）。<br>**Swa (v3)**: `{q,k,v,o}_proj`（各 BF16 生 `u16` ビット列）。<br>**Ttt (v3)**: `{q,k,v,o,gate}_proj`（BF16 `u16`）、`w_init`（FP32）、`ttt_norm`（FP32 LN）。 |
+| | `time_mix` ペイロード | 可変 | `time_decay`, `state_norm_scale`, `time_mix_{r,k,v}` (各 `[d]` FP32)、`has_dyn: u8`（**v2 のみ**; 1 なら `time_decay_raw`, `time_mix_w`, `decay_w1`, `decay_w2`）、`{r,k,v}_proj`（`PackedContProj`）、`o_proj`（`PackedSpikeProj`）。 |
 | | `ln2` | `CpuLayerNorm` | ChannelMix 前 LayerNorm |
 | | `channel_mix` | 可変 | `time_mix_{k,r}` (`[d]` FP32)、`k_proj`・`r_proj`（`PackedContProj`）、`v_proj`（`PackedSpikeProj`） |
 | **5. Head** | `ln_out` | `CpuLayerNorm` | 最終 LayerNorm |
-| | `has_lm_head` | `u8` (1 B) | **v2/v3**: `0` = `tie_embeddings`（`embed_weight` 再利用でペイロード 0 B）、`1` = `CpuLinear` 格納。**v1**: 常に `CpuLinear` 格納。 |
+| | `has_lm_head` | `u8` (1 B) | **v2**: `0` = `tie_embeddings`（`embed_weight` 再利用でペイロード 0 B）、`1` = `CpuLinear` 格納。**v1**: 常に `CpuLinear` 格納。 |
 
 #### 3 値射影の内部格納（BitPlane 形式）
 - `PackedBitLinear` / `PackedInt8BitLinear` は、ディスク上では `[d_out, words_per_col]`（`words_per_col = ceil(d_in / 32)`）のデュアルビットプレーン `pos_masks: Vec<u32>`（`w == +1`）、`neg_masks: Vec<u32>`（`w == -1`、`pos & neg == 0`）、および FP32 スケール `gamma: f32` として格納される（1 重みあたり実質 2 bit）。
@@ -127,7 +126,7 @@ flowchart TD
 pub d_ffn_per_layer: Option<Vec<usize>>,
 ```
 
-- **後方互換規則**: `d_ffn_per_layer` が省略（`None`）された既存 `SNNP0001/0002/0003` では、全層が `ffn_mult * d_model` として解釈される。
+- **後方互換規則**: `d_ffn_per_layer` が省略（`None`）された既存 `SNNP0001/0002` では、全層が `ffn_mult * d_model` として解釈される。
 - **アライメント・下限不変条件（`try_validate_d_ffn_per_layer`）**:
   - `widths.len() == n_layers`
   - すべての層 `l` について `w > 0` かつ `w % 32 == 0`（`FFN_CHANNEL_ALIGN = 32`、BitPlane `u32` パック境界に整合）
@@ -184,7 +183,7 @@ GpuRwkvState フラット VRAM バッファ (要素型: f32, 総要素数: state
 - **500M 純 RWKV 厳密サイズ**: $22 \times (4 \times 1280 + 5120) \times 4\text{ B} = 901,120\text{ B} = \mathbf{880.0\text{ KiB}}$（コンテキスト長に一切依存しない）。
 - **`reset()`**: `launch_zero_f32_buffer` の **1 カーネル起動**で全層状態を一括ゼロクリア。
 - **`clone_state()`**: `gpu_alloc_f32` + `launch_copy_f32_buffer` の **1 カーネル VRAM-to-VRAM コピー**で独立フォーク（`snn-harness` Layer C 自動想起の基盤）。
-- **ハイブリッド層併用時**: SWA 層の BF16 リングバッファ KV キャッシュ（`HybridSwaHostState`）および TTT 層の Fast Weights（`HybridTttHostState`）を同一 `GpuRwkvState` 内で一貫管理し、`to_packed_state()` / `load_from_packed_state()` でホスト `PackedRwkvState` と相互変換可能。
+- **ホスト状態相互変換**: `to_packed_state()` / `load_from_packed_state()` でホスト `PackedRwkvState` と相互変換可能。
 
 ### 3.3 ロード時 2-bit リパックとワープコアレッシング設計
 
@@ -302,7 +301,7 @@ Burn 標準の自動微分で量子化式を構築すると、1 射影あたり�
 
 ---
 
-## 5. CPU フォールバック＆ハイブリッド・外部記憶連携
+## 5. CPU フォールバック＆外部記憶連携
 
 ### 5.1 CPU 高速推論エンジン（`FastPackedSpikingRwkv` / `snn-kernels::cpu_fast`）
 
@@ -317,10 +316,8 @@ GPU 非搭載端末や Windows CPU ポータブル版では、外部クレート
   - `FastInt8BitLinear`: 出力優先 `[d_out, padded_d_in]` 展開。AVX2 では `_mm256_sign_epi8` + `_mm256_maddubs_epi16` の 4 行アンロール乗算ゼロ内積、ARM64 では NEON ビット符号選択を実行。
   - `FastLmHeadInt8` / `FastLmHeadF32`: 語彙行単位対称 INT8（AVX2 `_mm256_maddubs_epi16` / NEON `vmull_s8`、メモリ 4 分の 1）および AVX2/FMA FP32。
 
-### 5.2 ハイブリッド層（SWA / TTT）および `snn-harness` 接続インターフェース
+### 5.2 `snn-harness` 接続インターフェース
 
-- **ハイブリッド層（`SNNP0003`）**:
-  - `HybridLayerConfig::preset_500m()` では 22 層のうち `ttt_layers = [6, 13]`（10 ヘッド・Woodbury チャンク 16・Sherman-Morrison 更新）および `swa_layers = [19, 21]`（Window `512`・10Q/2KV GQA・RoPE $\theta=10000$）を接木可能。`FastGpuSpikingRwkv` は RWKV 層を VRAM 常駐で実行しつつ、ハイブリッド層は `FastSwaTimeMix` / `FastTttTimeMix` へシームレスに橋渡しする。
 - **`snn-harness` ソフトウェア KV 代替＆3 層外部記憶連携**:
   - `TokenGenerator` トレイト（`PackedCpuGenerator` / `PackedGpuGenerator`）を介して `HarnessEngine` が推論エンジンを抽象化。
   - **Layer A**: Prefill 入力テキストを `SymbolTable::virtualize()` で圧縮し、生成トークン列を `StreamExpander` で逐次展開。
@@ -350,7 +347,7 @@ GPU 非搭載端末や Windows CPU ポータブル版では、外部クレート
 | プロファイラ | 有効化フラグ | 計測項目 | 出力形式 |
 | :--- | :--- | :--- | :--- |
 | **GPU 1トークン** | `--profile-gpu` | `spike_bitlinear_us`, `int8_bitlinear_us`, `rwkv_decay_lif_us`, `lm_head_us`, `host_sync_us`, `effective_vram_mb_per_tok`, `tok_per_sec`, `effective_bandwidth_gb_per_sec` | `GpuProfileAccumulator::format_table`（Markdown テーブル） |
-| **CPU 1トークン** | `--profile-cpu` | `bit_linear_us`, `int8_bit_linear_us`, `lif_us`, `rwkv_state_us`, `swa_us`, `ttt_us`, `lm_head_us`, `other_us` | `CpuProfileAccumulator::format_table`（Markdown テーブル） |
+| **CPU 1トークン** | `--profile-cpu` | `bit_linear_us`, `int8_bit_linear_us`, `lif_us`, `rwkv_state_us`, `lm_head_us`, `other_us` | `CpuProfileAccumulator::format_table`（Markdown テーブル） |
 | **高速学習ステップ** | `--profile-train` | `weight_quant_ms`, `forward_ms`, `ce_loss_ms`, `backward_ms`, `ddp_sync_ms`, `optim_step_ms`, `tok/s` | ステップ平均サマリ＋`metrics.jsonl` |
 | **解析的 VRAM 診断** | `--dry-run-vram` | 静的 VRAM（Master / Grad / AdamW / BF16・StepCache）、動的活性化 VRAM、ランタイム余裕（`768 MiB + 5%`）、`.snnp` 圧縮サイズ、$O(1)$ 状態サイズ、16/24/40/80 GB GPU 適合判定（`GpuFitStatus`） | ゼロ確保即時レポート出力 |
 

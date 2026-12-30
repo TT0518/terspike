@@ -7,7 +7,7 @@
 | :--- | :--- |
 | **文書番号** | `TERSPIKE-ENG-BD-001` |
 | **対象エンジン名** | **SpikeCore**（正式ブランド名: `SpikeCore Engine` / Windows 配布製品名: `TerSpike SpikeCore`） |
-| **対象アーキテクチャ** | TerSpike v2（Spiking-RWKV × BitNet b1.58、純粋 RWKV およびハイブリッド SWA/TTT 対応） |
+| **対象アーキテクチャ** | TerSpike v2（完全 KV キャッシュレス Spiking-RWKV × BitNet b1.58） |
 | **対象バージョン** | v1.0 設計ベースライン（ワークスペース現行 `0.1.0` / Rust Edition 2024 / Burn `0.22.1` / CubeCL `0.11.4`） |
 | **ライセンス** | `MIT OR Apache-2.0`（デュアルライセンス） |
 | **配布ターゲット** | Windows x64（`.msi` インストーラ / 単体ポータブル `.exe`）・Linux x64/ARM64・macOS Apple Silicon |
@@ -40,7 +40,7 @@ TerSpike v2 は、**Spiking-RWKV**（$O(1)$ 再帰状態＋Token-as-Time LIF 発
 | **Windows MSI 製品名** | **TerSpike SpikeCore** | Windows「インストールされているアプリ」表示名・インストーラ UI |
 | **配布 CLI バイナリ名** | `spikecore.exe`（開発クレート: `snn-cli`） | エンドユーザー実行コマンド（Linux/macOS は `spikecore`） |
 | **標準インストール先** | `C:\Program Files\SpikeCore\` | Windows `.msi` 既定インストールディレクトリ |
-| **モデル形式拡張子** | `.snnp`（`SNNP0001` / `SNNP0002` / `SNNP0003`） | BitPlane / 2-bit パック済みモデルファイル |
+| **モデル形式拡張子** | `.snnp`（`SNNP0001` / `SNNP0002`） | BitPlane / 2-bit パック済みモデルファイル |
 | **データセット拡張子** | `.bin`（`SNNT0001` / `SNNT0002`） | 事前トークン化済み学習用バイナリデータセット |
 
 #### 名称選定比較マトリクス
@@ -60,7 +60,7 @@ SpikeCore は 5 つの Rust ワークスペースクレートから構成され�
 | :--- | :--- | :--- |
 | `snn-core` | **Core Primitives** | LIF ニューロン設定（`LifConfig`）・発火率計算・実効シナプス演算率（`effective_synapse_rate`） |
 | `snn-kernels` | **Compute Kernel Layer** | CubeCL 0.11.4 GPU 推論カーネル（`gpu_fast`）・学習カーネル（`train_fast`）・Fused LIF/TimeDecay（`lif_kernel`, `time_decay_kernel`）・BitPlane GEMV（`bitplane_gemv`）・ゼロ依存 CPU SIMD/スレッドプール（`cpu_fast`） |
-| `snn-model` | **Runtime & Model Engine** | GPU 高速推論エンジン（`FastGpuSpikingRwkv`, `GpuRwkvState`）・CPU 高速推論エンジン（`FastPackedSpikingRwkv`）・高速学習コンテキスト（`StepWeightCache`, Chunked Fused CE）・`.snnp` ローダ/エクスポータ・プリセット＆VRAM 解析（`presets`）・動的トポロジ演算子（`topology`）・ハイブリッド層（`hybrid_swa`, `hybrid_ttt`） |
+| `snn-model` | **Runtime & Model Engine** | GPU 高速推論エンジン（`FastGpuSpikingRwkv`, `GpuRwkvState`）・CPU 高速推論エンジン（`FastPackedSpikingRwkv`）・高速学習コンテキスト（`StepWeightCache`, Chunked Fused CE）・`.snnp` ローダ/エクスポータ・プリセット＆VRAM 解析（`presets`）・動的トポロジ演算子（`topology`） |
 | `snn-harness` | **Memory & Harness Layer** | ソフトウェア KV 代替（Layer A `SymbolTable` / Layer B `TokenTrie` / Layer C `RecallGate`）・3 層外部記憶（L1 SQLite / L2 / L3 DuckDB・NDJSON）・検証ハーネス（ツール実行・RFT）・軽量 Web Cockpit（Axum） |
 | `snn-cli` | **CLI & Orchestration** | `spikecore` エンドユーザー CLI・`FastAdamWOptimizer`（FP32 / 8-bit）・Pure-Rust Multi-GPU `Sync-DDP`・二相睡眠コントローラ（`sleep`）・BPE 学習 / `.bin` 生成 / HF 公開バンドル出力 |
 
@@ -195,7 +195,7 @@ SpikeCore は、$O(1)$ 再帰モデルの弱点（長距離の厳密なトーク
 | `FR-INF-02` | `lm_head` INT8 量子化推論 | ロード時に語彙行単位の対称 INT8（`[-127, 127]`＋FP32 行スケール）へ量子化し、VRAM 帯域を 4 分の 1 に削減しつつ FP32 互換の Top-1 精度を維持できること。 | `--lm-head-int8` |
 | `FR-INF-03` | CPU SIMD 高速推論 | GPU 非搭載環境でも、AVX2 / NEON / Scalar と固定スレッドプールにより高速推論できること。 | `--cpu-fast [--threads N]` / `FastPackedSpikingRwkv` |
 | `FR-INF-04` | $O(1)$ 再帰状態管理 | コンテキスト長に依存しない定数サイズ状態（`GpuRwkvState` / `PackedRwkvState`）を提供し、単一操作で `reset()` および独立ディープコピー `clone_state()` が可能であること。 | `GpuRwkvState::{reset, clone_state}` |
-| `FR-INF-05` | 対話・バッチ生成・ハイブリッド層 | 単発生成（`--generate`）、永続状態チャット（`--chat`、`/reset`・`/quit`・`<|think|>` 表示切替）、およびハイブリッド SWA/TTT 層を含むモデル推論をサポートすること。 | `--generate`, `--chat`, `--show-think`, `SNNP0003` |
+| `FR-INF-05` | 対話・バッチ生成 | 単発生成（`--generate`）および永続状態チャット（`--chat`、`/reset`・`/quit`・`<|think|>` 表示切替）をサポートすること。 | `--generate`, `--chat`, `--show-think` |
 | `FR-INF-06` | ソフトウェア KV 代替統合 | Layer A（シンボル仮想化）、Layer B（Trie Logit バイアス）、Layer C（自動想起フォーク）および Semantic Salience 自動ピン留めを推論ループに透過統合すること。 | `--symbol-virtualize`, `--trie-bias`, `--auto-recall`, `--auto-salience` |
 
 ### 3.2 高速学習・分散学習機能要件
@@ -211,7 +211,7 @@ SpikeCore は、$O(1)$ 再帰モデルの弱点（長距離の厳密なトーク
 
 | 要件 ID | 機能区分 | 要件詳細 | 対応 CLI / API |
 | :--- | :--- | :--- | :--- |
-| `FR-FMT-01` | `.snnp` パック形式互換 | `SNNP0001`（v1 レガシー）、`SNNP0002`（v2 動的減衰＋Tied Embedding）、`SNNP0003`（ハイブリッド SWA/TTT）を単一ローダで読み込み、保存時は `.tmp` 経由のアトミック置換を行うこと。 | `--export-packed`, `--load-packed`, `--export-hf` |
+| `FR-FMT-01` | `.snnp` パック形式互換 | `SNNP0001`（v1 レガシー）および `SNNP0002`（v2 動的減衰＋Tied Embedding）を単一ローダで読み込み、保存時は `.tmp` 経由のアトミック置換を行うこと。 | `--export-packed`, `--load-packed`, `--export-hf` |
 | `FR-FMT-02` | `.bin` 学習データセット形式 | `SNNT0001`（`u32`, 4 B/tok）および `SNNT0002`（`u16`, 2 B/tok, `vocab_size <= 65536`）を自動判別し、`< 0.5s` でロードできること。 | `--prepare-data`, `--data-bin` |
 | `FR-DIAG-01` | プロファイリング＆VRAM 事前解析 | ゼロ確保の解析的 VRAM・`.snnp` 容量・GPU 適合性診断（`--dry-run-vram`）、GPU/CPU 1 トークンカテゴリ別レイテンシ集計（`--profile-gpu`, `--profile-cpu`）、学習ステップ内訳（`--profile-train`）、長文 $O(1)$ ベンチ（`--bench-context`）、スケール GEMV ベンチ（`--bench-scale`）を提供すること。 | `--dry-run-vram`, `--profile-gpu`, `--profile-cpu`, `--profile-train`, `--bench-context`, `--bench-scale` |
 | `FR-DIAG-02` | 数値パリティ検証 | リファレンス実装と高速実装の並列実行により、`max_logits_diff` と Top-1 一致率を自動検証できること。 | `--verify-gpu-fast`, `--verify-packed` |
@@ -274,7 +274,7 @@ SpikeCore は、ビルド時 Feature と実行時ハードウェア検出を組�
 BitNet b1.58 および Spiking-RWKV の学習崩壊・推論ドリフトを防止するため、以下の計算要素は BF16/INT8 有効時であっても**例外なく FP32 で演算・保持**しなければならない。
 
 1. **マスター重み（`Param<Tensor<D>>`）**: BitNet STE における微小勾配更新の消失（Stuck Weights）を防ぐため常に `DType::F32`。
-2. **LayerNorm 平均・分散・逆標準偏差（`ln1`, `ln2`, `ln_out`, `ttt_norm`）**: 常に FP32 リダクション。
+2. **LayerNorm 平均・分散・逆標準偏差（`ln1`, `ln2`, `ln_out`）**: 常に FP32 リダクション。
 3. **量子化スケール（AbsMean `gamma`、AbsMax `alpha`、行スケール `row_scales`）**: 常に FP32 算出・保持。
 4. **RWKV 時間減衰および再帰状態（`time_decay_raw`, `exp(-exp(w))`, `state_norm_scale`, `time_state`, `time_lif_v`, `channel_lif_v`）**: 長期記憶の指数減衰と LIF 閾値判定精度を守るため常に FP32。
 5. **CrossEntropy / Max-Shift LogSumExp / Softmax / GRPO・KD 損失**: オーバーフロー・アンダーフロー防止のため常に FP32。
@@ -383,7 +383,7 @@ flowchart LR
 | **Phase 1（v1.0）** | **OSS 公開 & Windows `.msi` / `.exe` 正式リリース** | `SpikeCore` ブランド統一、WiX v4 `.msi` インストーラ・単体 `.exe`・Winget 公開、GitHub Actions CI/CD 署名パイプライン、`.snnp` 関連付け、`--gpu-fast`（500M `72–78 tok/s`）＆`--cpu-fast`（`56 tok/s`）安定提供。 |
 | **Phase 2（v1.1）** | **CUDA Graph キャプチャ & カーネル融合高度化** | 1 トークン推論の全カーネル列（22 層分）を CUDA Graph（および Vulkan Secondary Command Buffer）へキャプチャし、約 `10 ms/tok` の CubeCL Rust ホストディスパッチ遅延を排除。500M で `150–250+ tok/s`（帯域律速領域）へ到達。 |
 | **Phase 3（v1.2）** | **C-ABI / Python / 多言語 SDK 公開** | `spikecore.dll` / `libspikecore.so` / `libspikecore.dylib` の安定 C-ABI、PyO3 ベース `spikecore` Python パッケージ（PyPI 配布）、OpenAI 互換ローカル HTTP API サーバ（`spikecore serve`）を提供。 |
-| **Phase 4（v1.3）** | **GUI コックピット同梱 & 動的トポロジ完全統合** | Web Cockpit UI のネイティブデスクトップ同梱（システムトレイ起動）、二相睡眠で進化した可変 `d_ffn_per_layer` モデルの `FastGpuSpikingRwkv` / `SNNP0003` ネイティブ高速推論、および AVX-512 / Apple Metal 最適化。 |
+| **Phase 4（v1.3）** | **GUI コックピット同梱 & 動的トポロジ完全統合** | Web Cockpit UI のネイティブデスクトップ同梱（システムトレイ起動）、二相睡眠で進化した可変 `d_ffn_per_layer` モデルの `FastGpuSpikingRwkv` / `SNNP0002` ネイティブ高速推論、および AVX-512 / Apple Metal 最適化。 |
 
 ---
 

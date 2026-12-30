@@ -24,10 +24,7 @@ use snn_harness::{
     MemoryStore, MemoryTier, SalienceAxis, SalienceSpan, StreamExpander, SymbolTable, TokenTrie,
     TrieBiasConfig, logits_entropy_bits,
 };
-use snn_model::{
-    PackedRwkvLayerState, PackedRwkvState, PackedSpikingRwkv, PackedTimeMixState,
-    SpikingRwkvConfig,
-};
+use snn_model::{PackedRwkvLayerState, PackedRwkvState, PackedSpikingRwkv, SpikingRwkvConfig};
 
 fn byte_encode(s: &str) -> Vec<u32> {
     s.as_bytes().iter().map(|&b| b as u32).collect()
@@ -58,19 +55,12 @@ impl RwkvStateBitSnapshot {
         let layers = state
             .layers
             .iter()
-            .map(|layer| match &layer.time {
-                PackedTimeMixState::Rwkv {
-                    time_state,
-                    time_lif_v,
-                    time_prev_x,
-                } => RwkvLayerBitSnapshot {
-                    time_state: time_state.iter().map(|x| x.to_bits()).collect(),
-                    time_lif_v: time_lif_v.iter().map(|x| x.to_bits()).collect(),
-                    time_prev_x: time_prev_x.iter().map(|x| x.to_bits()).collect(),
-                    channel_lif_v: layer.channel_lif_v.iter().map(|x| x.to_bits()).collect(),
-                    channel_prev_x: layer.channel_prev_x.iter().map(|x| x.to_bits()).collect(),
-                },
-                other => panic!("expected pure RWKV layer state, got {other:?}"),
+            .map(|layer| RwkvLayerBitSnapshot {
+                time_state: layer.time_state.iter().map(|x| x.to_bits()).collect(),
+                time_lif_v: layer.time_lif_v.iter().map(|x| x.to_bits()).collect(),
+                time_prev_x: layer.time_prev_x.iter().map(|x| x.to_bits()).collect(),
+                channel_lif_v: layer.channel_lif_v.iter().map(|x| x.to_bits()).collect(),
+                channel_prev_x: layer.channel_prev_x.iter().map(|x| x.to_bits()).collect(),
             })
             .collect();
         Self { layers }
@@ -636,11 +626,9 @@ fn bench_software_kv_layers_and_880kib_state_clone_overhead() {
     let state_500m = PackedRwkvState {
         layers: (0..n_layers)
             .map(|l| PackedRwkvLayerState {
-                time: PackedTimeMixState::Rwkv {
-                    time_state: vec![(l as f32) * 0.01; d_model],
-                    time_lif_v: vec![0.25; d_model],
-                    time_prev_x: vec![-0.125; d_model],
-                },
+                time_state: vec![(l as f32) * 0.01; d_model],
+                time_lif_v: vec![0.25; d_model],
+                time_prev_x: vec![-0.125; d_model],
                 channel_lif_v: vec![0.5; d_ffn],
                 channel_prev_x: vec![0.05; d_model],
             })

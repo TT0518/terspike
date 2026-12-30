@@ -42,7 +42,7 @@ use burn::store::{ModuleSnapshot, SafetensorsStore};
 use burn::tensor::{DType, FloatDType, bf16};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use snn_model::{AmpPolicy, HybridLayerConfig, PrecisionMode, SpikingRwkv, SpikingRwkvConfig};
+use snn_model::{AmpPolicy, PrecisionMode, SpikingRwkv, SpikingRwkvConfig};
 
 use crate::data::{
     PrefetchBatchSampler, PrefetchedBatch, SftDataset, TextTokenizer, TokenDataset,
@@ -53,8 +53,7 @@ use crate::{
     CONFIG_FILENAME, CheckpointConfig, CliArgs, LrSchedule, MetricsRecord, TrainProfileAccumulator,
     TrainStepTimings, TrainSummary, TrainerState, TrainingDataset, WEIGHTS_FILENAME,
     append_metrics_jsonl, evaluate_validation, export_packed_checkpoint, format_eta,
-    format_hybrid_summary, format_token_count, generate_packed_sample, kd_hidden_mse_loss,
-    kd_kl_divergence_loss, load_checkpoint, load_checkpoint_config, load_trainer_state,
+    format_token_count, generate_packed_sample, kd_hidden_mse_loss, kd_kl_divergence_loss, load_checkpoint, load_checkpoint_config, load_trainer_state,
     load_weights_into_model, log_amp_policy_warning, masked_cross_entropy_loss,
     resolve_generation_tokenizer, resolve_precision_override, resolve_step_lr_with_schedule,
     resolve_warmup_steps, save_best_checkpoint_atomic, save_checkpoint_atomic,
@@ -1478,30 +1477,15 @@ pub struct KdStepConfig {
     pub hidden_weight: f32,
 }
 
-/// Controls parameter trainability applied identically on every DDP rank after weight load/graft.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DdpFreezeMode {
-    /// Leave default trainability (`require_grad = true` for all params).
-    #[default]
-    None,
-    /// Freeze all non-grafted backbone parameters (`SpikingRwkv::freeze_non_grafted_layers`).
-    FreezeBackbone,
-    /// Explicitly ensure all parameters are trainable (`SpikingRwkv::unfreeze_all_layers`).
-    UnfreezeAll,
-}
-
 /// How each DDP replica initializes its starting weights.
 #[derive(Debug, Clone)]
 pub enum DdpInitWeights {
     /// Fresh random initialization on Rank 0, broadcast bit-identically to Ranks `1..world_size`.
     Fresh,
-    /// Load weights from `<dir>/latest.safetensors`, with optional `--anchored-decay` migration
-    /// and optional hybrid grafting (`(hybrid_cfg, zero_init_o_proj)` performed on Rank 0 and
-    /// broadcast bit-identically to Ranks `1..world_size`).
+    /// Load weights from `<dir>/latest.safetensors`, with optional `--anchored-decay` migration.
     CheckpointDir {
         dir: PathBuf,
         migrate_anchored_decay: bool,
-        graft_hybrid: Option<(HybridLayerConfig, bool)>,
     },
     /// Load pre-serialized safetensors bytes on every rank (useful for deterministic parity tests).
     SafetensorsBytes(Arc<Vec<u8>>),
@@ -1512,13 +1496,9 @@ pub enum DdpInitWeights {
 pub struct DdpInitInfo {
     pub model_cfg: SpikingRwkvConfig,
     pub num_params: usize,
-    pub trainable_params: usize,
-    pub frozen_params: usize,
     pub amp_policy: AmpPolicy,
     pub backend_name: &'static str,
     pub migrated_anchored_decay: bool,
-    pub grafted_hybrid: bool,
-    pub graft_zero_init: bool,
     /// Whether GPU-side BF16 wire compression (`numel > DDP_BF16_SYNC_MIN_ELEMS`) is active.
     pub ddp_bf16_sync: bool,
     /// True if `--ddp-bf16-sync` was requested but a device lacked `DType::BF16` support.
@@ -1624,7 +1604,6 @@ impl DdpEngine {
         explicit_devices: Vec<(Device, &'static str)>,
         model_cfg: SpikingRwkvConfig,
         init_weights: DdpInitWeights,
-        freeze_mode: DdpFreezeMode,
         seed: u64,
         weight_decay: f32,
         grad_clip: f32,
@@ -1638,7 +1617,6 @@ impl DdpEngine {
             explicit_devices,
             model_cfg,
             init_weights,
-            freeze_mode,
             seed,
             weight_decay,
             grad_clip,
@@ -1658,7 +1636,6 @@ impl DdpEngine {
         explicit_devices: Vec<(Device, &'static str)>,
         model_cfg: SpikingRwkvConfig,
         init_weights: DdpInitWeights,
-        freeze_mode: DdpFreezeMode,
         seed: u64,
         weight_decay: f32,
         grad_clip: f32,
@@ -1696,13 +1673,8 @@ impl DdpEngine {
             .ddp_overlap
             .then(|| BucketAllReduceBus::new(world_size));
 
-        // Channel for broadcasting Rank 0 weights (fresh init or freshly grafted checkpoint)
-        // bit-identically to Ranks 1..world_size.
-        let needs_rank0_broadcast = match &init_weights {
-            DdpInitWeights::Fresh => true,
-            DdpInitWeights::CheckpointDir { graft_hybrid, .. } => graft_hybrid.is_some(),
-            DdpInitWeights::SafetensorsBytes(_) => false,
-        };
+        // Channel for broadcasting Rank 0 fresh-initialized weights bit-identically to Ranks 1..world_size.
+        let needs_rank0_broadcast = matches!(&init_weights, DdpInitWeights::Fresh);
         let mut init_bytes_txs: Vec<Option<InitBytesTx>> =
             (0..world_size).map(|_| None).collect();
         let mut init_bytes_rxs: Vec<Option<InitBytesRx>> =
@@ -1765,7 +1737,6 @@ impl DdpEngine {
                         backend_name,
                         worker_cfg,
                         worker_init,
-                        freeze_mode,
                         seed,
                         weight_decay,
                         grad_clip,
@@ -2129,7 +2100,6 @@ fn run_worker_thread(
     backend_name: &'static str,
     mut model_cfg: SpikingRwkvConfig,
     init_weights: DdpInitWeights,
-    freeze_mode: DdpFreezeMode,
     seed: u64,
     weight_decay: f32,
     grad_clip: f32,
@@ -2160,8 +2130,6 @@ fn run_worker_thread(
         train_device.seed(seed);
 
         let mut migrated_anchored_decay = false;
-        let mut grafted_hybrid = false;
-        let mut graft_zero_init = true;
         let mut model = match init_weights {
             DdpInitWeights::Fresh => {
                 if rank == 0 {
@@ -2195,62 +2163,15 @@ fn run_worker_thread(
             DdpInitWeights::CheckpointDir {
                 dir,
                 migrate_anchored_decay,
-                graft_hybrid,
             } => {
-                if let Some((hybrid_cfg, zero_init)) = graft_hybrid {
-                    graft_zero_init = zero_init;
-                    if rank == 0 {
-                        let mut model = model_cfg.init(&train_device);
-                        load_weights_into_model(&dir, &mut model)?;
-                        if migrate_anchored_decay && !model_cfg.anchored_decay {
-                            model = model.convert_to_anchored_decay();
-                            model_cfg = model.config().clone();
-                            migrated_anchored_decay = true;
-                        }
-                        if model_cfg.hybrid != hybrid_cfg {
-                            model = model.graft_hybrid_layers(hybrid_cfg, zero_init, &train_device);
-                            model_cfg = model.config().clone();
-                            grafted_hybrid = true;
-                        }
-                        let mut mem_store = SafetensorsStore::from_bytes(None);
-                        model.valid().save_into(&mut mem_store).map_err(|err| {
-                            anyhow::anyhow!("failed to serialize grafted rank-0 weights: {err}")
-                        })?;
-                        let bytes = Arc::new(mem_store.get_bytes().map_err(|err| {
-                            anyhow::anyhow!("failed to extract grafted rank-0 weight bytes: {err}")
-                        })?);
-                        for tx in &rank0_broadcast_txs {
-                            let _ = tx.send(Ok((model_cfg.clone(), Arc::clone(&bytes))));
-                        }
-                        model
-                    } else {
-                        let rx = rank_broadcast_rx
-                            .context("missing rank-0 grafted weight broadcast receiver")?;
-                        let (bcast_cfg, bytes) = rx.recv().map_err(|_| {
-                            anyhow::anyhow!("rank 0 dropped grafted weight broadcast")
-                        })??;
-                        model_cfg = bcast_cfg;
-                        let mut model = model_cfg.init(&train_device);
-                        let raw_bytes =
-                            Arc::try_unwrap(bytes).unwrap_or_else(|arc| (*arc).clone());
-                        let mut mem_store = SafetensorsStore::from_bytes(Some(raw_bytes));
-                        model.load_from(&mut mem_store).map_err(|err| {
-                            anyhow::anyhow!(
-                                "rank {rank} failed loading broadcast grafted weights: {err}"
-                            )
-                        })?;
-                        model
-                    }
-                } else {
-                    let mut model = model_cfg.init(&train_device);
-                    load_weights_into_model(&dir, &mut model)?;
-                    if migrate_anchored_decay && !model_cfg.anchored_decay {
-                        model = model.convert_to_anchored_decay();
-                        model_cfg = model.config().clone();
-                        migrated_anchored_decay = true;
-                    }
-                    model
+                let mut model = model_cfg.init(&train_device);
+                load_weights_into_model(&dir, &mut model)?;
+                if migrate_anchored_decay && !model_cfg.anchored_decay {
+                    model = model.convert_to_anchored_decay();
+                    model_cfg = model.config().clone();
+                    migrated_anchored_decay = true;
                 }
+                model
             }
             DdpInitWeights::SafetensorsBytes(bytes) => {
                 let mut model = model_cfg.init(&train_device);
@@ -2261,16 +2182,6 @@ fn run_worker_thread(
                 model
             }
         };
-
-        match freeze_mode {
-            DdpFreezeMode::None => {}
-            DdpFreezeMode::FreezeBackbone => {
-                model = model.freeze_non_grafted_layers();
-            }
-            DdpFreezeMode::UnfreezeAll => {
-                model = model.unfreeze_all_layers();
-            }
-        }
 
         let kd_teacher = if let Some(teacher_dir) = kd_teacher_dir.as_deref() {
             let (teacher, _teacher_cfg) = load_checkpoint(teacher_dir, &eval_device)
@@ -2285,21 +2196,16 @@ fn run_worker_thread(
             None
         };
 
-        // Ensure config matches model after any anchored-decay migration or hybrid grafting.
+        // Ensure config matches model after any anchored-decay migration.
         model_cfg = model.config().clone();
         let info = if rank == 0 {
             let amp_policy = model.amp_policy(&train_device);
-            let (trainable_params, frozen_params) = model.trainable_param_counts();
             Some(DdpInitInfo {
                 model_cfg: model_cfg.clone(),
                 num_params: model.num_params(),
-                trainable_params,
-                frozen_params,
                 amp_policy,
                 backend_name,
                 migrated_anchored_decay,
-                grafted_hybrid,
-                graft_zero_init,
                 ddp_bf16_sync,
                 ddp_bf16_sync_fallback,
                 ddp_overlap: fast_opts.ddp_overlap,
@@ -2935,15 +2841,6 @@ pub(crate) fn run_train_ddp_on_devices(
     let batch_size = args.resolved_batch_size();
     let seq_len = args.resolved_seq_len();
     let precision_override = resolve_precision_override(args)?;
-    let freeze_mode = if args.freeze_backbone && args.unfreeze_all {
-        bail!("--freeze-backbone and --unfreeze-all are mutually exclusive; specify only one");
-    } else if args.freeze_backbone {
-        DdpFreezeMode::FreezeBackbone
-    } else if args.unfreeze_all {
-        DdpFreezeMode::UnfreezeAll
-    } else {
-        DdpFreezeMode::None
-    };
 
     let (
         tokenizer,
@@ -2979,14 +2876,6 @@ pub(crate) fn run_train_ddp_on_devices(
         if let Some(mode) = precision_override {
             model_cfg.mixed_precision_bf16 = mode.is_bf16();
         }
-        if let Some(req_hybrid) = args.build_hybrid_config(model_cfg.n_layers, model_cfg.d_model)?
-            && req_hybrid != model_cfg.hybrid
-        {
-            bail!(
-                "cannot graft new hybrid layers during --resume; use --finetune <ckpt_dir> with --graft-ttt / --graft-swa / --graft-hybrid-500m instead"
-            );
-        }
-        args.validate_freeze_flags(model_cfg.hybrid.is_enabled())?;
         model_cfg.validate();
         let migrate_anchored_decay = args.resolved_anchored_decay() && !model_cfg.anchored_decay;
         let target_step = completed_steps + args.steps;
@@ -3004,7 +2893,6 @@ pub(crate) fn run_train_ddp_on_devices(
             DdpInitWeights::CheckpointDir {
                 dir: ckpt_dir.clone(),
                 migrate_anchored_decay,
-                graft_hybrid: None,
             },
             completed_steps,
             prev_tokens_seen,
@@ -3031,16 +2919,8 @@ pub(crate) fn run_train_ddp_on_devices(
         if let Some(mode) = precision_override {
             model_cfg.mixed_precision_bf16 = mode.is_bf16();
         }
-        let requested_hybrid = args.build_hybrid_config(model_cfg.n_layers, model_cfg.d_model)?;
-        let final_hybrid_enabled = requested_hybrid
-            .as_ref()
-            .map_or(model_cfg.hybrid.is_enabled(), HybridLayerConfig::is_enabled);
-        args.validate_freeze_flags(final_hybrid_enabled)?;
         model_cfg.validate();
         let migrate_anchored_decay = args.resolved_anchored_decay() && !model_cfg.anchored_decay;
-        let graft_hybrid = requested_hybrid
-            .filter(|cfg| *cfg != model_cfg.hybrid)
-            .map(|cfg| (cfg, args.graft_zero_init_enabled()));
         let banner = format!(
             "finetune: loaded pretrained weights from '{}' -> saving new checkpoints to '{}' (step counter reset to 0, steps={})",
             src_dir.display(),
@@ -3053,7 +2933,6 @@ pub(crate) fn run_train_ddp_on_devices(
             DdpInitWeights::CheckpointDir {
                 dir: src_dir.to_path_buf(),
                 migrate_anchored_decay,
-                graft_hybrid,
             },
             0usize,
             0u64,
@@ -3064,7 +2943,6 @@ pub(crate) fn run_train_ddp_on_devices(
         let tokenizer = TextTokenizer::from_optional_file(args.tokenizer.as_deref())?;
         let precision = precision_override.unwrap_or(PrecisionMode::Fp32);
         let model_cfg = args.build_model_config(tokenizer.vocab_size(), precision)?;
-        args.validate_freeze_flags(model_cfg.hybrid.is_enabled())?;
         (
             tokenizer,
             model_cfg,
@@ -3181,7 +3059,6 @@ pub(crate) fn run_train_ddp_on_devices(
         explicit_devices,
         initial_model_cfg,
         init_weights,
-        freeze_mode,
         args.seed,
         args.weight_decay,
         args.grad_clip,
@@ -3207,33 +3084,6 @@ pub(crate) fn run_train_ddp_on_devices(
         println!(
             "[anchored-decay] migrated legacy time_decay_raw -> base_w_c + delta (zero output discontinuity)"
         );
-    }
-    if init_info.grafted_hybrid {
-        println!(
-            "[hybrid-graft] replaced ttt={:?} swa={:?} zero_init={}",
-            model_cfg.hybrid.ttt_layers, model_cfg.hybrid.swa_layers, init_info.graft_zero_init
-        );
-    }
-    match freeze_mode {
-        DdpFreezeMode::FreezeBackbone => {
-            let total = init_info.trainable_params + init_info.frozen_params;
-            let pct = if total > 0 {
-                (init_info.trainable_params as f64) * 100.0 / (total as f64)
-            } else {
-                0.0
-            };
-            println!(
-                "[hybrid-freeze] backbone frozen | trainable={} ({pct:.2}%) frozen={} total={total}",
-                init_info.trainable_params, init_info.frozen_params
-            );
-        }
-        DdpFreezeMode::UnfreezeAll => {
-            println!(
-                "[hybrid-unfreeze] all parameters trainable | trainable={} frozen={}",
-                init_info.trainable_params, init_info.frozen_params
-            );
-        }
-        DdpFreezeMode::None => {}
     }
 
     let ckpt_cfg = CheckpointConfig {
@@ -3292,13 +3142,12 @@ pub(crate) fn run_train_ddp_on_devices(
     log_amp_policy_warning(amp_policy, backend_name);
 
     println!(
-        "model: d_model={} n_layers={} ffn_mult={} params={} | precision={} | hybrid={} | dense_rwkv={} bitlinear(v={}, o={}) bitlinear_all={} | dynamic_decay={} (rank={}) tie_embeddings={} grad_checkpoint={} anchored_decay={} | lif(beta={}, v_th={}, D={}, hard_reset={}) bipolar={} | lr={} (sched={}, warmup={}, min_ratio={}{})",
+        "model: d_model={} n_layers={} ffn_mult={} params={} | precision={} | dense_rwkv={} bitlinear(v={}, o={}) bitlinear_all={} | dynamic_decay={} (rank={}) tie_embeddings={} grad_checkpoint={} anchored_decay={} | lif(beta={}, v_th={}, D={}, hard_reset={}) bipolar={} | lr={} (sched={}, warmup={}, min_ratio={}{})",
         model_cfg.d_model,
         model_cfg.n_layers,
         model_cfg.ffn_mult,
         init_info.num_params,
         amp_policy.label(),
-        format_hybrid_summary(&model_cfg.hybrid),
         model_cfg.use_dense_baseline,
         model_cfg.use_bitlinear_v_proj,
         model_cfg.use_bitlinear_o_proj,
@@ -3757,7 +3606,6 @@ mod tests {
             ],
             model_cfg.clone(),
             DdpInitWeights::SafetensorsBytes(init_bytes),
-            DdpFreezeMode::None,
             seed,
             weight_decay,
             grad_clip,
@@ -4269,7 +4117,6 @@ mod tests {
             ],
             model_cfg,
             DdpInitWeights::SafetensorsBytes(init_bytes),
-            DdpFreezeMode::None,
             seed,
             weight_decay,
             grad_clip,
@@ -4325,315 +4172,6 @@ mod tests {
             r0_vs_ref < 2e-2,
             "BF16 wire sync param diff {r0_vs_ref} >= 2e-2 vs FP32 reference"
         );
-    }
-
-    /// Extracts `(is_require_grad, shape, f32_values)` for every floating-point parameter in
-    /// deterministic `Module::visit` order.
-    fn extract_params_with_grad_flags(model: &SpikingRwkv) -> Vec<(bool, Vec<usize>, Vec<f32>)> {
-        struct FlaggedExtractor {
-            out: Vec<(bool, Vec<usize>, Vec<f32>)>,
-        }
-        impl ModuleVisitor for FlaggedExtractor {
-            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
-                let req = param.is_require_grad();
-                let val = param.val();
-                let shape = val.dims().to_vec();
-                let data = val
-                    .cast(FloatDType::F32)
-                    .into_data()
-                    .try_to_vec::<f32>()
-                    .expect("extract f32 param");
-                self.out.push((req, shape, data));
-            }
-        }
-        let mut v = FlaggedExtractor { out: Vec::new() };
-        model.visit(&mut v);
-        v.out
-    }
-
-    #[test]
-    fn ddp_hybrid_graft_freeze_backbone_parity_and_frozen_weights_untouched() {
-        let tmp = unique_ddp_temp_dir("hybrid_freeze");
-        let src_ckpt_dir = tmp.join("pure_ckpt");
-        let ddp_ckpt_dir = tmp.join("ddp_graft_ckpt");
-        let corpus_path = tmp.join("corpus.txt");
-
-        let corpus = "TerSpike v2 Hybrid TTT-Linear and SWA Sync-DDP frozen backbone parity test!\n"
-            .repeat(24);
-        fs::write(&corpus_path, &corpus).expect("write corpus");
-
-        // 1. Save a 4-layer pure-RWKV source checkpoint (`d_model=32, n_layers=4, ffn_mult=2`).
-        let pure_args = CliArgs::parse_from([
-            "snn-cli",
-            "--data",
-            corpus_path.to_str().unwrap(),
-            "--ckpt-dir",
-            src_ckpt_dir.to_str().unwrap(),
-            "--d-model",
-            "32",
-            "--n-layers",
-            "4",
-            "--ffn-mult",
-            "2",
-            "--bitlinear-all",
-            "--batch-size",
-            "2",
-            "--seq-len",
-            "8",
-            "--steps",
-            "1",
-            "--eval-every",
-            "1",
-            "--eval-batches",
-            "1",
-            "--save-every",
-            "1",
-            "--seed",
-            "42",
-        ]);
-        crate::run_train(&pure_args).expect("save pure 4-layer source checkpoint");
-
-        let hybrid_cfg = HybridLayerConfig {
-            ttt_layers: vec![1],
-            swa_layers: vec![3],
-            swa_window: 16,
-            swa_q_heads: 4,
-            swa_kv_heads: 2,
-            rope_theta: 10_000.0,
-            ttt_heads: 4,
-            ttt_chunk_size: 4,
-            ttt_ridge_lambda: 1.0,
-        };
-
-        let src_ckpt_cfg = load_checkpoint_config(&src_ckpt_dir).expect("load source config");
-        let (base_device, backend_name) = select_inference_device_at(0);
-        let seed = 2029u64;
-        let lr = 5e-3f64;
-        let weight_decay = 0.01f32;
-        let grad_clip = 1.0f32;
-        let batch_size = 2usize;
-        let seq_len = 8usize;
-
-        // 2. Spawn 2-replica Sync-DDP that loads pure RWKV, grafts TTT=1 & SWA=3 on Rank 0,
-        //    broadcasts bit-identical grafted weights to Rank 1, and freezes non-grafted backbone!
-        let mut engine = DdpEngine::spawn(
-            &[0, 1],
-            vec![
-                (base_device.clone(), backend_name),
-                (base_device.clone(), backend_name),
-            ],
-            src_ckpt_cfg.model.clone(),
-            DdpInitWeights::CheckpointDir {
-                dir: src_ckpt_dir.clone(),
-                migrate_anchored_decay: false,
-                graft_hybrid: Some((hybrid_cfg.clone(), true)),
-            },
-            DdpFreezeMode::FreezeBackbone,
-            seed,
-            weight_decay,
-            grad_clip,
-            false,
-            None,
-            None,
-            None,
-        )
-        .expect("spawn hybrid-grafted frozen-backbone DdpEngine");
-
-        let info = engine.init_info().clone();
-        assert!(info.grafted_hybrid);
-        assert!(info.model_cfg.hybrid.is_enabled());
-        assert_eq!(info.model_cfg.hybrid.ttt_layers, vec![1]);
-        assert_eq!(info.model_cfg.hybrid.swa_layers, vec![3]);
-        assert!(info.trainable_params > 0, "grafted layers must be trainable");
-        assert!(info.frozen_params > 0, "backbone layers must be frozen");
-
-        // Snapshot initial weights on Rank 0 and Rank 1 (must be bit-identical after broadcast!)
-        let init_r0 = engine.extract_rank_params(0).expect("init r0 params");
-        let init_r1 = engine.extract_rank_params(1).expect("init r1 params");
-        assert_eq!(
-            max_param_diff(&init_r0, &init_r1),
-            0.0,
-            "Rank 0 and Rank 1 must start with bit-identical grafted weights"
-        );
-
-        // Build deterministic batches and run 2 Sync-DDP steps
-        let mut data_rng = StdRng::seed_from_u64(seed + 11);
-        let mut mk_batch = || {
-            let mut inputs = Vec::with_capacity(batch_size * seq_len);
-            let mut targets = Vec::with_capacity(batch_size * seq_len);
-            for _ in 0..(batch_size * seq_len) {
-                inputs.push(data_rng.random_range(0..info.model_cfg.vocab_size as i64));
-                targets.push(data_rng.random_range(0..info.model_cfg.vocab_size as i64));
-            }
-            MicroBatch::Lm {
-                batch_size,
-                seq_len,
-                inputs,
-                targets,
-            }
-        };
-        let step_batches = vec![(mk_batch(), mk_batch()), (mk_batch(), mk_batch())];
-
-        for (b0, b1) in &step_batches {
-            let stats = engine
-                .step(vec![vec![b0.clone()], vec![b1.clone()]], lr, None)
-                .expect("frozen-backbone DDP step must succeed");
-            assert!(stats.train_loss.is_finite());
-        }
-
-        let after_r0 = engine.extract_rank_params(0).expect("after r0 params");
-        let after_r1 = engine.extract_rank_params(1).expect("after r1 params");
-        engine.shutdown().expect("shutdown hybrid DdpEngine");
-
-        // Verify Rank 0 == Rank 1 exact parity after frozen-backbone Sync-DDP updates!
-        let r0_vs_r1 = max_param_diff(&after_r0, &after_r1);
-        assert!(
-            r0_vs_r1 < 1e-6,
-            "Rank 0 vs Rank 1 diverged under frozen-backbone Sync-DDP: diff={r0_vs_r1}"
-        );
-
-        // Determine the exact frozen/trainable mask from a matching grafted+frozen model
-        let mask_dev = base_device.clone().autodiff();
-        let mask_model = info.model_cfg.init(&mask_dev).freeze_non_grafted_layers();
-        let flagged = extract_params_with_grad_flags(&mask_model);
-        assert_eq!(flagged.len(), init_r0.len());
-
-        let mut frozen_tensors = 0usize;
-        let mut trainable_tensors = 0usize;
-        let mut max_frozen_diff = 0.0f32;
-        let mut max_trainable_diff = 0.0f32;
-        for (idx, (req_grad, shape, _)) in flagged.iter().enumerate() {
-            assert_eq!(shape, &init_r0[idx].0);
-            let diff = init_r0[idx]
-                .1
-                .iter()
-                .zip(after_r0[idx].1.iter())
-                .map(|(&a, &b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            if *req_grad {
-                trainable_tensors += 1;
-                if diff > max_trainable_diff {
-                    max_trainable_diff = diff;
-                }
-            } else {
-                frozen_tensors += 1;
-                if diff > max_frozen_diff {
-                    max_frozen_diff = diff;
-                }
-            }
-        }
-        assert!(frozen_tensors > 0 && trainable_tensors > 0);
-        assert_eq!(
-            max_frozen_diff, 0.0,
-            "frozen backbone weights must remain 100% untouched (max_frozen_diff={max_frozen_diff})"
-        );
-        assert!(
-            max_trainable_diff > 0.0,
-            "grafted trainable weights must update during Sync-DDP"
-        );
-
-        // 3. Also test full `run_train_ddp_on_devices` CLI entrypoint with `--finetune --graft-ttt 1 --graft-swa 3 --freeze-backbone`
-        //    followed by `--resume --unfreeze-all`!
-        let ddp_ft_args = CliArgs::parse_from([
-            "snn-cli",
-            "--finetune",
-            src_ckpt_dir.to_str().unwrap(),
-            "--data",
-            corpus_path.to_str().unwrap(),
-            "--ckpt-dir",
-            ddp_ckpt_dir.to_str().unwrap(),
-            "--devices",
-            "0,1",
-            "--graft-ttt",
-            "1",
-            "--graft-swa",
-            "3",
-            "--swa-window",
-            "16",
-            "--swa-q-heads",
-            "4",
-            "--swa-kv-heads",
-            "2",
-            "--ttt-heads",
-            "4",
-            "--ttt-chunk-size",
-            "4",
-            "--freeze-backbone",
-            "--batch-size",
-            "2",
-            "--grad-accum",
-            "1",
-            "--seq-len",
-            "8",
-            "--steps",
-            "2",
-            "--lr",
-            "3e-3",
-            "--eval-every",
-            "2",
-            "--eval-batches",
-            "1",
-            "--save-every",
-            "2",
-            "--seed",
-            "42",
-        ]);
-        let ft_sum = run_train_ddp_on_devices(
-            &ddp_ft_args,
-            &[0, 1],
-            vec![
-                (base_device.clone(), backend_name),
-                (base_device.clone(), backend_name),
-            ],
-        )
-        .expect("DDP finetune graft + freeze-backbone must succeed");
-        assert_eq!(ft_sum.steps_completed, 2);
-        assert!(ft_sum.final_train_loss.is_finite());
-
-        let saved_ddp_cfg = load_checkpoint_config(&ddp_ckpt_dir).expect("load ddp grafted config");
-        assert_eq!(saved_ddp_cfg.model.hybrid.ttt_layers, vec![1]);
-        assert_eq!(saved_ddp_cfg.model.hybrid.swa_layers, vec![3]);
-
-        // Stage 2: DDP `--resume --unfreeze-all`
-        let ddp_resume_args = CliArgs::parse_from([
-            "snn-cli",
-            "--resume",
-            "--unfreeze-all",
-            "--data",
-            corpus_path.to_str().unwrap(),
-            "--ckpt-dir",
-            ddp_ckpt_dir.to_str().unwrap(),
-            "--devices",
-            "0,1",
-            "--batch-size",
-            "2",
-            "--grad-accum",
-            "1",
-            "--seq-len",
-            "8",
-            "--steps",
-            "1",
-            "--lr",
-            "1e-3",
-            "--eval-every",
-            "1",
-            "--eval-batches",
-            "1",
-            "--save-every",
-            "1",
-            "--seed",
-            "42",
-        ]);
-        let res_sum = run_train_ddp_on_devices(
-            &ddp_resume_args,
-            &[0, 1],
-            vec![(base_device.clone(), backend_name), (base_device, backend_name)],
-        )
-        .expect("DDP resume --unfreeze-all must succeed");
-        assert_eq!(res_sum.steps_completed, 3);
-        assert!(res_sum.final_train_loss.is_finite());
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -4697,7 +4235,6 @@ mod tests {
             ],
             model_cfg.clone(),
             DdpInitWeights::SafetensorsBytes(Arc::clone(&init_bytes)),
-            DdpFreezeMode::None,
             seed,
             weight_decay,
             grad_clip,
@@ -4731,7 +4268,6 @@ mod tests {
             ],
             model_cfg,
             DdpInitWeights::SafetensorsBytes(init_bytes),
-            DdpFreezeMode::None,
             seed,
             weight_decay,
             grad_clip,
@@ -4820,7 +4356,6 @@ mod tests {
                 ],
                 model_cfg.clone(),
                 DdpInitWeights::Fresh,
-                DdpFreezeMode::None,
                 seed,
                 0.01,
                 1.0,

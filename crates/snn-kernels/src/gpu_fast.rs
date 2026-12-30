@@ -3448,7 +3448,7 @@ pub fn launch_ln_and_chan_mix_shift_into(
 }
 
 /// Standalone 1D FP32 LayerNorm kernel (`ln_params_1d` packs `[gamma (d), beta (d)]`), used for
-/// `ln_out` and hybrid block `ln1`.
+/// `ln_out`.
 #[cube(launch)]
 #[allow(clippy::assign_op_pattern)]
 pub fn layer_norm_1d_kernel(
@@ -3622,7 +3622,7 @@ pub fn launch_sigmoid_gate_residual_add_into(
     );
 }
 
-/// Simple in-place residual addition `x[c] += delta[c]` (used for hybrid SWA/TTT residual blocks).
+/// Simple in-place residual addition `x[c] += delta[c]`.
 #[cube(launch)]
 pub fn residual_add_inplace_kernel(delta: &[f32], x: &mut [f32], d_model: u32) {
     let c = ABSOLUTE_POS;

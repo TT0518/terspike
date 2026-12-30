@@ -666,7 +666,8 @@ pub fn grow_depth(
         .set_require_grad(true)
     };
 
-    if let Some(tm) = &mut new_block.time_mix {
+    {
+        let tm = &mut new_block.time_mix;
         if let Some(r) = &mut tm.r_proj {
             r.weight = init_2d(d_model, d_model, rng.fill_normal(d_model * d_model, base_std));
         }
@@ -746,18 +747,6 @@ pub fn grow_depth(
     model.config.n_layers = new_n_layers;
     model.config.d_ffn_per_layer = Some(next_widths);
 
-    // Shift any hybrid layer indices at or after `insert_idx`.
-    for idx in &mut model.config.hybrid.ttt_layers {
-        if *idx >= insert_idx {
-            *idx += 1;
-        }
-    }
-    for idx in &mut model.config.hybrid.swa_layers {
-        if *idx >= insert_idx {
-            *idx += 1;
-        }
-    }
-
     Ok((
         model,
         GrowDepthReport {
@@ -836,17 +825,7 @@ pub fn profile_ffn_importance(
         let mut x = valid_model.embed.forward(tokens);
         for (l, block) in valid_model.blocks.iter().enumerate() {
             let h1 = block.ln1.forward(x.clone());
-            let tm_delta = if let Some(tm) = &block.time_mix {
-                tm.forward(h1).out.cast(FloatDType::F32)
-            } else if let Some(swa) = &block.swa_time_mix {
-                swa.forward(h1).cast(FloatDType::F32)
-            } else if let Some(ttt) = &block.ttt_time_mix {
-                ttt.forward(h1).cast(FloatDType::F32)
-            } else {
-                return Err(format!(
-                    "profile_ffn_importance: layer {l} has no active TimeMix"
-                ));
-            };
+            let tm_delta = block.time_mix.forward(h1).out.cast(FloatDType::F32);
             x = x + tm_delta;
 
             let h2 = block.ln2.forward(x.clone());
@@ -1148,12 +1127,8 @@ pub fn measure_layer_contribution(
         contrib_sum += batch_contrib_sum;
 
         let cm_fr = blk_out.chan_fire_rate.into_scalar::<f32>() as f64;
-        let batch_fr = if let Some(tm_fr_t) = blk_out.time_fire_rate {
-            let tm_fr = tm_fr_t.into_scalar::<f32>() as f64;
-            (tm_fr * d_model_f + cm_fr * d_ffn_f) / (d_model_f + d_ffn_f)
-        } else {
-            cm_fr
-        };
+        let tm_fr = blk_out.time_fire_rate.into_scalar::<f32>() as f64;
+        let batch_fr = (tm_fr * d_model_f + cm_fr * d_ffn_f) / (d_model_f + d_ffn_f);
         fire_rate_weighted_sum += batch_fr * (n_tok as f64);
         tokens_measured += n_tok;
     }
@@ -1200,18 +1175,6 @@ pub fn prune_layer(
     if let Some(widths) = &mut model.config.d_ffn_per_layer {
         widths.remove(layer_idx);
     }
-
-    // Update hybrid layer indices: drop `layer_idx` if present and decrement indices > `layer_idx`.
-    let shift_remove = |vec: &mut Vec<usize>| {
-        vec.retain(|&idx| idx != layer_idx);
-        for idx in vec.iter_mut() {
-            if *idx > layer_idx {
-                *idx -= 1;
-            }
-        }
-    };
-    shift_remove(&mut model.config.hybrid.ttt_layers);
-    shift_remove(&mut model.config.hybrid.swa_layers);
 
     Ok((
         model,
@@ -1386,7 +1349,8 @@ mod tests {
 
         model.embed.weight = make_p(cfg.vocab_size, cfg.d_model, 0.5, &mut rng);
         for block in &mut model.blocks {
-            if let Some(tm) = &mut block.time_mix {
+            {
+                let tm = &mut block.time_mix;
                 if let Some(w1) = &mut tm.decay_w1 {
                     let [r, c] = w1.weight.val().dims();
                     w1.weight = make_p(r, c, base_std, &mut rng);
@@ -1854,8 +1818,6 @@ mod tests {
 
         let o_id = model.blocks[depth_rep.insert_idx]
             .time_mix
-            .as_ref()
-            .unwrap()
             .o_proj
             .bit
             .as_ref()

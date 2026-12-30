@@ -115,12 +115,12 @@ impl FastAdamWConfig {
 ///
 /// Rules:
 /// - `base_weight_decay <= 0.0` -> `0.0`.
-/// - `D >= 2` (2D linear/BitLinear/Int8BitLinear/embedding/LoRA matrices, 3D `w_init`) -> `base_weight_decay`.
+/// - `D >= 2` (2D linear/BitLinear/Int8BitLinear/embedding/LoRA matrices) -> `base_weight_decay`.
 /// - `D == 1` when `exempt_1d == true`:
 ///   - `time_decay_raw` with `anchored_decay == true` -> `base_weight_decay` (pulls learnable
 ///     deltas toward `0` around the fixed multiscale anchor `base_w_c`).
-///   - All other 1D parameters (LayerNorm `gamma`/`beta`, `ttt_ln_weight`/`ttt_ln_bias`,
-///     `time_mix_*`, `chan_mix_*`, biases, and unanchored `time_decay_raw`) -> `0.0`.
+///   - All other 1D parameters (LayerNorm `gamma`/`beta`, `time_mix_*`, `chan_mix_*`,
+///     biases, and unanchored `time_decay_raw`) -> `0.0`.
 #[inline]
 pub fn resolve_param_weight_decay(
     rank: usize,
@@ -632,11 +632,10 @@ mod tests {
             "r_proj_bit".to_string(),
             "weight".to_string(),
         ];
-        let p_ttt_w = vec![
+        let p_3d_w = vec![
             "blocks".to_string(),
             "1".to_string(),
-            "ttt_time_mix".to_string(),
-            "w_init".to_string(),
+            "custom_3d_weight".to_string(),
         ];
 
         // 1D LayerNorm gamma/beta and time_mix_* are always exempt
@@ -660,7 +659,7 @@ mod tests {
             0.01
         );
         assert_eq!(
-            resolve_param_weight_decay(3, &p_ttt_w, 0.01, true, true),
+            resolve_param_weight_decay(3, &p_3d_w, 0.01, true, true),
             0.01
         );
     }

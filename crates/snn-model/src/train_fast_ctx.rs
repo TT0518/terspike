@@ -149,19 +149,18 @@ impl StepWeightCache {
         };
 
         for block in &model.blocks {
-            if let Some(tm) = &block.time_mix {
-                if let Some(r_bit) = &tm.r_proj_bit {
-                    insert_param(r_bit.weight.id, r_bit.weight.val());
-                }
-                if let Some(k_bit) = &tm.k_proj_bit {
-                    insert_param(k_bit.weight.id, k_bit.weight.val());
-                }
-                if let Some(v_bit) = &tm.v_proj_bit {
-                    insert_param(v_bit.weight.id, v_bit.weight.val());
-                }
-                if let Some(o_bit) = &tm.o_proj.bit {
-                    insert_param(o_bit.weight.id, o_bit.weight.val());
-                }
+            let tm = &block.time_mix;
+            if let Some(r_bit) = &tm.r_proj_bit {
+                insert_param(r_bit.weight.id, r_bit.weight.val());
+            }
+            if let Some(k_bit) = &tm.k_proj_bit {
+                insert_param(k_bit.weight.id, k_bit.weight.val());
+            }
+            if let Some(v_bit) = &tm.v_proj_bit {
+                insert_param(v_bit.weight.id, v_bit.weight.val());
+            }
+            if let Some(o_bit) = &tm.o_proj.bit {
+                insert_param(o_bit.weight.id, o_bit.weight.val());
             }
             let cm = &block.channel_mix;
             if let Some(k_bit) = &cm.k_proj_bit {
@@ -1137,7 +1136,7 @@ mod tests {
     use burn::tensor::{Int, TensorData};
     use snn_core::LifConfig;
 
-    use crate::{HybridLayerConfig, SpikingRwkvConfig, count_parameters};
+    use crate::{SpikingRwkvConfig, count_parameters};
 
     fn base_device() -> Device {
         Device::default()
@@ -1582,62 +1581,6 @@ mod tests {
         }
         let mut fz = FiniteZeroChecker { grads: &e2e.grads };
         model.visit(&mut fz);
-    }
-
-    #[test]
-    fn train_fast_hybrid_frozen_backbone_and_bf16_flag_compatibility() {
-        let train_dev = base_device().autodiff().gradient_checkpointing();
-        train_dev.seed(999);
-
-        let hybrid = HybridLayerConfig {
-            ttt_layers: vec![0],
-            swa_layers: vec![1],
-            swa_window: 8,
-            swa_q_heads: 4,
-            swa_kv_heads: 2,
-            rope_theta: 10_000.0,
-            ttt_heads: 4,
-            ttt_chunk_size: 4,
-            ttt_ridge_lambda: 1.0,
-        };
-        let cfg = SpikingRwkvConfig::new(32, 32, 3)
-            .with_ffn_mult(2)
-            .with_bitlinear_all(true)
-            .with_tie_embeddings(true)
-            .with_mixed_precision_bf16(true)
-            .with_grad_checkpoint(true)
-            .with_hybrid(hybrid);
-
-        let model = cfg.init(&train_dev).freeze_non_grafted_layers();
-        let mut cache = StepWeightCache::new();
-        cache.refresh(&model);
-        // Layer 0 = TTT (3 ChannelMix ternary), Layer 1 = SWA (3 ChannelMix ternary), Layer 2 = RWKV (4 TimeMix + 3 ChannelMix = 7) -> 13 total
-        assert_eq!(cache.len(), 13);
-
-        let tokens =
-            Tensor::<2, Int>::from_data(TensorData::new(vec![3i64; 12], [2, 6]), &train_dev);
-        let targets =
-            Tensor::<2, Int>::from_data(TensorData::new(vec![4i64; 12], [2, 6]), &train_dev);
-
-        let out = model.forward_backward_train_fast(tokens, targets, None, &cache, 4, 1.0);
-        let loss = out.loss_tensor.into_scalar::<f32>();
-        assert!(loss.is_finite() && loss > 0.0);
-        assert_eq!(cache.quantize_call_count(), 13);
-
-        // Frozen embed.weight must NOT receive a gradient; trainable grafted params MUST receive finite grads.
-        assert!(out.grads.get::<2>(model.embed.weight.id).is_none());
-        let mut checker = ParamGradChecker {
-            grads: &out.grads,
-            param_count: 0,
-            missing: Vec::new(),
-            zero_norm: Vec::new(),
-            non_finite: Vec::new(),
-        };
-        model.visit(&mut checker);
-        assert!(checker.param_count > 0);
-        assert!(checker.missing.is_empty());
-        assert!(checker.non_finite.is_empty());
-        assert!(checker.zero_norm.is_empty());
     }
 
     #[test]

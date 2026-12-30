@@ -34,22 +34,18 @@ use snn_kernels::gpu_fast::{
     launch_copy_f32_buffer, launch_embed_lookup_and_reset_spikes, launch_int8_bitlinear_gemv_into,
     launch_layer_norm_1d_into, launch_lm_head_fp32_gemv_into, launch_lm_head_int8_gemv_into,
     launch_ln_and_chan_mix_shift_into, launch_ln_and_time_mix_shift_into,
-    launch_residual_add_inplace, launch_rwkv_lif_step_fused_into,
-    launch_sigmoid_gate_residual_add_into, launch_spike_bitlinear_event_driven_into,
-    launch_zero_f32_buffer, lm_head_fp32_gemv_into_cpu, lm_head_int8_gemv_into_cpu,
-    pack_int8_rows_warp_coalesced_u32, quantize_col_major_linear_rows_int8,
-    quantize_lm_head_rows_int8, repack_col_major_2bit_from_bitplanes,
-    repack_row_major_2bit_from_bitplanes, rwkv_lif_step_fused_cpu,
-    spike_bitlinear_event_driven_into_cpu,
+    launch_rwkv_lif_step_fused_into, launch_sigmoid_gate_residual_add_into,
+    launch_spike_bitlinear_event_driven_into, launch_zero_f32_buffer, lm_head_fp32_gemv_into_cpu,
+    lm_head_int8_gemv_into_cpu, pack_int8_rows_warp_coalesced_u32,
+    quantize_col_major_linear_rows_int8, quantize_lm_head_rows_int8,
+    repack_col_major_2bit_from_bitplanes, repack_row_major_2bit_from_bitplanes,
+    rwkv_lif_step_fused_cpu, spike_bitlinear_event_driven_into_cpu,
 };
 
-use crate::hybrid_swa::FastSwaTimeMix;
-use crate::hybrid_ttt::FastTttTimeMix;
 use crate::{
-    CpuLayerNorm, CpuLinear, DecayDiagnosticsReport, PackedBlockTimeMix, PackedContProj,
-    PackedDynamicDecay, PackedMemoryReport, PackedRwkvLayerState, PackedRwkvState,
-    PackedSpikeProj, PackedSpikingRwkv, PackedTimeMixState, SpikingRwkvConfig,
-    build_decay_diagnostics_report, mix_vec_into, sigmoid_f32,
+    CpuLayerNorm, CpuLinear, DecayDiagnosticsReport, PackedContProj, PackedDynamicDecay,
+    PackedMemoryReport, PackedRwkvLayerState, PackedRwkvState, PackedSpikeProj, PackedSpikingRwkv,
+    SpikingRwkvConfig, build_decay_diagnostics_report, mix_vec_into, sigmoid_f32,
 };
 
 const BYTES_PER_DECIMAL_MB: f64 = 1_000_000.0;
@@ -275,8 +271,8 @@ impl GpuProfileAccumulator {
 ///    or FP32 dense fallback when `!use_bitlinear_all` / `use_dense_baseline`).
 /// 3. Per-layer event-driven `SpikeBitLinear` repacked 2-bit weights scaled by `avg_fire_rate`
 ///    (`round(avg_fire_rate * d_in * d_out.div_ceil(16) * 4 B)`, or FP32 dense fallback).
-/// 4. Per-layer FP32 LayerNorms, token-shift mixes, static decay/scale or dynamic decay LoRA
-///    (`decay_w1` + `decay_w2`), and hybrid SWA/TTT projections if enabled.
+/// 4. Per-layer FP32 LayerNorms, token-shift mixes, and static decay/scale or dynamic decay LoRA
+///    (`decay_w1` + `decay_w2`).
 /// 5. Exact `O(1)` recurrent state Read + Write (`2 * state_o1_bytes`).
 /// 6. Final `ln_out`, `lm_head` (`1 B/weight + 4 B/row` when `lm_head_int8`, else `4 B/weight`
 ///    FP32), and `[vocab_size]` FP32 output logits write.
@@ -300,10 +296,6 @@ pub fn estimate_gpu_fast_vram_bytes_per_token(
     let sum_d_ffn: u64 = widths.iter().copied().sum();
     let v = config.vocab_size as u64;
     let l = config.n_layers as u64;
-
-    let n_swa = config.hybrid.swa_layers.len() as u64;
-    let n_ttt = config.hybrid.ttt_layers.len() as u64;
-    let n_rwkv = l.saturating_sub(n_swa.saturating_add(n_ttt));
 
     // 1. Embedding lookup (1 token row in FP32)
     let embed_read_bytes = d.saturating_mul(4);
@@ -374,65 +366,14 @@ pub fn estimate_gpu_fast_vram_bytes_per_token(
         ch_total_bytes = ch_total_bytes.saturating_add(ch_layer);
     }
 
-    // 4. Optional Hybrid SWA / TTT layers
-    let swa_total_bytes = if n_swa > 0 {
-        let hd = d / (config.hybrid.swa_q_heads as u64);
-        let kv_dim = (config.hybrid.swa_kv_heads as u64).saturating_mul(hd);
-        let proj_bf16 = (2u64.saturating_mul(d).saturating_mul(d)
-            + 2u64.saturating_mul(d).saturating_mul(kv_dim))
-            .saturating_mul(2);
-        let ln1_fp32 = 2u64.saturating_mul(d).saturating_mul(4);
-        n_swa.saturating_mul(proj_bf16.saturating_add(ln1_fp32))
-    } else {
-        0
-    };
-    let ttt_total_bytes = if n_ttt > 0 {
-        let h = config.hybrid.ttt_heads as u64;
-        let proj_bf16 =
-            (4u64.saturating_mul(d).saturating_mul(d) + d.saturating_mul(h)).saturating_mul(2);
-        let norms_fp32 = 4u64.saturating_mul(d).saturating_mul(4);
-        n_ttt.saturating_mul(proj_bf16.saturating_add(norms_fp32))
-    } else {
-        0
-    };
+    // 4. O(1) State Read + Write (2x state size)
+    let rwkv_state_bytes = l
+        .saturating_mul(4u64.saturating_mul(d))
+        .saturating_add(sum_d_ffn)
+        .saturating_mul(4);
+    let state_rw_bytes = 2u64.saturating_mul(rwkv_state_bytes);
 
-    // 5. O(1) State Read + Write (2x state size)
-    let rwkv_state_bytes = n_rwkv
-        .saturating_mul(3u64.saturating_mul(d).saturating_mul(4))
-        .saturating_add(
-            l.saturating_mul(d)
-                .saturating_add(sum_d_ffn)
-                .saturating_mul(4),
-        );
-    let swa_state_rw_bytes = if n_swa > 0 {
-        let hd = d / (config.hybrid.swa_q_heads as u64);
-        let kv_dim = (config.hybrid.swa_kv_heads as u64).saturating_mul(hd);
-        // Read window + write 1 slot of K & V in BF16
-        n_swa
-            .saturating_mul(2)
-            .saturating_mul((config.hybrid.swa_window as u64).saturating_add(1))
-            .saturating_mul(kv_dim)
-            .saturating_mul(2)
-    } else {
-        0
-    };
-    let ttt_state_rw_bytes = if n_ttt > 0 {
-        let h = config.hybrid.ttt_heads as u64;
-        let hd = d / h;
-        2u64.saturating_mul(n_ttt)
-            .saturating_mul(h)
-            .saturating_mul(hd)
-            .saturating_mul(hd)
-            .saturating_mul(4)
-    } else {
-        0
-    };
-    let state_rw_bytes = 2u64
-        .saturating_mul(rwkv_state_bytes)
-        .saturating_add(swa_state_rw_bytes)
-        .saturating_add(ttt_state_rw_bytes);
-
-    // 6. Final ln_out (2d * 4B) + lm_head + output logits write (v * 4B)
+    // 5. Final ln_out (2d * 4B) + lm_head + output logits write (v * 4B)
     let ln_out_bytes = 2u64.saturating_mul(d).saturating_mul(4);
     let lm_head_bytes = if lm_head_int8 {
         let d_words4 = d.div_ceil(4);
@@ -446,10 +387,8 @@ pub fn estimate_gpu_fast_vram_bytes_per_token(
     let logits_write_bytes = v.saturating_mul(4);
 
     embed_read_bytes
-        .saturating_add(n_rwkv.saturating_mul(rwkv_tm_per_layer))
+        .saturating_add(l.saturating_mul(rwkv_tm_per_layer))
         .saturating_add(ch_total_bytes)
-        .saturating_add(swa_total_bytes)
-        .saturating_add(ttt_total_bytes)
         .saturating_add(state_rw_bytes)
         .saturating_add(ln_out_bytes)
         .saturating_add(lm_head_bytes)
@@ -461,41 +400,16 @@ pub fn estimate_gpu_fast_vram_bytes_per_token(
 // ============================================================================
 
 #[derive(Clone, Copy, Debug)]
-enum LayerTimeStateLayout {
-    Rwkv {
-        time_state_off: usize,
-        time_lif_v_off: usize,
-        time_prev_x_off: usize,
-    },
-    Swa {
-        swa_idx: usize,
-    },
-    Ttt {
-        ttt_idx: usize,
-    },
-}
-
-#[derive(Clone, Copy, Debug)]
 struct LayerStateOffsets {
-    time: LayerTimeStateLayout,
+    time_state_off: usize,
+    time_lif_v_off: usize,
+    time_prev_x_off: usize,
     chan_lif_v_off: usize,
     chan_d_ffn: usize,
     chan_prev_x_off: usize,
 }
 
-#[derive(Clone, Debug)]
-struct HybridSwaHostState {
-    k_cache: Vec<u16>,
-    v_cache: Vec<u16>,
-    pos: usize,
-    len: usize,
-}
-
-#[derive(Clone, Debug)]
-struct HybridTttHostState {
-    fast_w: Vec<f32>,
-    w_init: Vec<f32>,
-}
+type StateAndDecaysAnalysis = (Vec<LayerStateOffsets>, usize, Vec<(usize, Vec<f32>)>);
 
 enum GpuStateStorage {
     Gpu {
@@ -533,8 +447,6 @@ pub struct GpuRwkvState {
     d_model: usize,
     layouts: Vec<LayerStateOffsets>,
     storage: GpuStateStorage,
-    swa_states: Vec<HybridSwaHostState>,
-    ttt_states: Vec<HybridTttHostState>,
 }
 
 impl Clone for GpuRwkvState {
@@ -546,24 +458,13 @@ impl Clone for GpuRwkvState {
 
 impl GpuRwkvState {
     /// Exact `O(1)` recurrent state payload size in bytes across all layers
-    /// (`n_layers * (4 * d_model + d_ffn) * 4` for pure Spiking-RWKV, e.g., `901,120 B = 880.0 KiB`
+    /// (`n_layers * (4 * d_model + d_ffn) * 4`, e.g., `901,120 B = 880.0 KiB`
     /// on 500M; matches [`PackedRwkvState::memory_bytes`] identically).
     pub fn memory_bytes(&self) -> usize {
-        let flat_bytes = match &self.storage {
+        match &self.storage {
             GpuStateStorage::Gpu { flat_len, .. } => flat_len * size_of::<f32>(),
             GpuStateStorage::CpuSim { flat_f32 } => flat_f32.len() * size_of::<f32>(),
-        };
-        let swa_bytes: usize = self
-            .swa_states
-            .iter()
-            .map(|s| (s.k_cache.len() + s.v_cache.len()) * size_of::<u16>())
-            .sum();
-        let ttt_bytes: usize = self
-            .ttt_states
-            .iter()
-            .map(|t| t.fast_w.len() * size_of::<f32>())
-            .sum();
-        flat_bytes + swa_bytes + ttt_bytes
+        }
     }
 
     /// Zeros all recurrent state buffers in-place on GPU (1 kernel launch) or CPU-sim, restoring
@@ -580,15 +481,6 @@ impl GpuRwkvState {
             GpuStateStorage::CpuSim { flat_f32 } => {
                 flat_f32.fill(0.0_f32);
             }
-        }
-        for swa in &mut self.swa_states {
-            swa.k_cache.fill(0u16);
-            swa.v_cache.fill(0u16);
-            swa.pos = 0;
-            swa.len = 0;
-        }
-        for ttt in &mut self.ttt_states {
-            ttt.fast_w.copy_from_slice(&ttt.w_init);
         }
     }
 
@@ -617,8 +509,6 @@ impl GpuRwkvState {
             d_model: self.d_model,
             layouts: self.layouts.clone(),
             storage,
-            swa_states: self.swa_states.clone(),
-            ttt_states: self.ttt_states.clone(),
         }
     }
 
@@ -643,31 +533,10 @@ impl GpuRwkvState {
             .iter()
             .map(|lay| {
                 let d_ffn = lay.chan_d_ffn;
-                let time = match lay.time {
-                    LayerTimeStateLayout::Rwkv {
-                        time_state_off,
-                        time_lif_v_off,
-                        time_prev_x_off,
-                    } => PackedTimeMixState::Rwkv {
-                        time_state: flat[time_state_off..time_state_off + d].to_vec(),
-                        time_lif_v: flat[time_lif_v_off..time_lif_v_off + d].to_vec(),
-                        time_prev_x: flat[time_prev_x_off..time_prev_x_off + d].to_vec(),
-                    },
-                    LayerTimeStateLayout::Swa { swa_idx } => {
-                        let s = &self.swa_states[swa_idx];
-                        PackedTimeMixState::Swa {
-                            k_cache: s.k_cache.clone(),
-                            v_cache: s.v_cache.clone(),
-                            pos: s.pos,
-                            len: s.len,
-                        }
-                    }
-                    LayerTimeStateLayout::Ttt { ttt_idx } => PackedTimeMixState::Ttt {
-                        fast_w: self.ttt_states[ttt_idx].fast_w.clone(),
-                    },
-                };
                 PackedRwkvLayerState {
-                    time,
+                    time_state: flat[lay.time_state_off..lay.time_state_off + d].to_vec(),
+                    time_lif_v: flat[lay.time_lif_v_off..lay.time_lif_v_off + d].to_vec(),
+                    time_prev_x: flat[lay.time_prev_x_off..lay.time_prev_x_off + d].to_vec(),
                     channel_lif_v: flat[lay.chan_lif_v_off..lay.chan_lif_v_off + d_ffn].to_vec(),
                     channel_prev_x: flat[lay.chan_prev_x_off..lay.chan_prev_x_off + d].to_vec(),
                 }
@@ -695,57 +564,18 @@ impl GpuRwkvState {
 
         for (src_l, lay) in src.layers.iter().zip(self.layouts.iter()) {
             let d_ffn = lay.chan_d_ffn;
+            assert_eq!(src_l.time_state.len(), d);
+            assert_eq!(src_l.time_lif_v.len(), d);
+            assert_eq!(src_l.time_prev_x.len(), d);
             assert_eq!(src_l.channel_lif_v.len(), d_ffn);
             assert_eq!(src_l.channel_prev_x.len(), d);
+            temp[lay.time_state_off..lay.time_state_off + d].copy_from_slice(&src_l.time_state);
+            temp[lay.time_lif_v_off..lay.time_lif_v_off + d].copy_from_slice(&src_l.time_lif_v);
+            temp[lay.time_prev_x_off..lay.time_prev_x_off + d].copy_from_slice(&src_l.time_prev_x);
             temp[lay.chan_lif_v_off..lay.chan_lif_v_off + d_ffn]
                 .copy_from_slice(&src_l.channel_lif_v);
             temp[lay.chan_prev_x_off..lay.chan_prev_x_off + d]
                 .copy_from_slice(&src_l.channel_prev_x);
-
-            match (&src_l.time, lay.time) {
-                (
-                    PackedTimeMixState::Rwkv {
-                        time_state,
-                        time_lif_v,
-                        time_prev_x,
-                    },
-                    LayerTimeStateLayout::Rwkv {
-                        time_state_off,
-                        time_lif_v_off,
-                        time_prev_x_off,
-                    },
-                ) => {
-                    assert_eq!(time_state.len(), d);
-                    assert_eq!(time_lif_v.len(), d);
-                    assert_eq!(time_prev_x.len(), d);
-                    temp[time_state_off..time_state_off + d].copy_from_slice(time_state);
-                    temp[time_lif_v_off..time_lif_v_off + d].copy_from_slice(time_lif_v);
-                    temp[time_prev_x_off..time_prev_x_off + d].copy_from_slice(time_prev_x);
-                }
-                (
-                    PackedTimeMixState::Swa {
-                        k_cache,
-                        v_cache,
-                        pos,
-                        len,
-                    },
-                    LayerTimeStateLayout::Swa { swa_idx },
-                ) => {
-                    let dst_s = &mut self.swa_states[swa_idx];
-                    assert_eq!(k_cache.len(), dst_s.k_cache.len());
-                    assert_eq!(v_cache.len(), dst_s.v_cache.len());
-                    dst_s.k_cache.copy_from_slice(k_cache);
-                    dst_s.v_cache.copy_from_slice(v_cache);
-                    dst_s.pos = *pos;
-                    dst_s.len = *len;
-                }
-                (PackedTimeMixState::Ttt { fast_w }, LayerTimeStateLayout::Ttt { ttt_idx }) => {
-                    let dst_t = &mut self.ttt_states[ttt_idx];
-                    assert_eq!(fast_w.len(), dst_t.fast_w.len());
-                    dst_t.fast_w.copy_from_slice(fast_w);
-                }
-                _ => panic!("PackedTimeMixState variant mismatch in load_from_packed_state"),
-            }
         }
 
         match &mut self.storage {
@@ -917,13 +747,6 @@ struct SimTimeMix {
 }
 
 #[derive(Debug)]
-enum SimBlockTimeMix {
-    Rwkv(Box<SimTimeMix>),
-    Swa(FastSwaTimeMix),
-    Ttt(FastTttTimeMix),
-}
-
-#[derive(Debug)]
 struct SimChannelMix {
     time_mix_k: Vec<f32>,
     time_mix_r: Vec<f32>,
@@ -935,7 +758,7 @@ struct SimChannelMix {
 #[derive(Debug)]
 struct SimRwkvBlock {
     ln1: CpuLayerNorm,
-    time_mix: SimBlockTimeMix,
+    time_mix: SimTimeMix,
     ln2: CpuLayerNorm,
     channel_mix: SimChannelMix,
 }
@@ -977,19 +800,6 @@ struct SimScratch {
     k_ffn: Vec<f32>,
     r_ch: Vec<f32>,
     kv_out: Vec<f32>,
-    swa_q: Vec<f32>,
-    swa_k: Vec<f32>,
-    swa_v: Vec<f32>,
-    swa_scores: Vec<f32>,
-    swa_ctx: Vec<f32>,
-    ttt_q: Vec<f32>,
-    ttt_k: Vec<f32>,
-    ttt_v: Vec<f32>,
-    ttt_gate: Vec<f32>,
-    ttt_pred: Vec<f32>,
-    ttt_u: Vec<f32>,
-    ttt_o_raw: Vec<f32>,
-    ttt_o_norm: Vec<f32>,
 }
 
 impl SimScratch {
@@ -1003,16 +813,6 @@ impl SimScratch {
         } else {
             0
         };
-        let has_swa = !cfg.hybrid.swa_layers.is_empty();
-        let swa_kv_dim = if has_swa {
-            cfg.hybrid.swa_kv_heads * (d / cfg.hybrid.swa_q_heads)
-        } else {
-            0
-        };
-        let swa_win = if has_swa { cfg.hybrid.swa_window } else { 0 };
-        let has_ttt = !cfg.hybrid.ttt_layers.is_empty();
-        let ttt_heads = if has_ttt { cfg.hybrid.ttt_heads } else { 0 };
-        let ttt_hd = if has_ttt { d / cfg.hybrid.ttt_heads } else { 0 };
 
         Self {
             x: vec![0.0; d],
@@ -1035,19 +835,6 @@ impl SimScratch {
             k_ffn: vec![0.0; max_d_ffn],
             r_ch: vec![0.0; d],
             kv_out: vec![0.0; d],
-            swa_q: vec![0.0; if has_swa { d } else { 0 }],
-            swa_k: vec![0.0; swa_kv_dim],
-            swa_v: vec![0.0; swa_kv_dim],
-            swa_scores: vec![0.0; swa_win],
-            swa_ctx: vec![0.0; if has_swa { d } else { 0 }],
-            ttt_q: vec![0.0; if has_ttt { d } else { 0 }],
-            ttt_k: vec![0.0; if has_ttt { d } else { 0 }],
-            ttt_v: vec![0.0; if has_ttt { d } else { 0 }],
-            ttt_gate: vec![0.0; ttt_heads],
-            ttt_pred: vec![0.0; ttt_hd],
-            ttt_u: vec![0.0; ttt_hd],
-            ttt_o_raw: vec![0.0; if has_ttt { d } else { 0 }],
-            ttt_o_norm: vec![0.0; if has_ttt { d } else { 0 }],
         }
     }
 }
@@ -1058,7 +845,6 @@ struct CpuSimFastEngine {
     blocks: Vec<SimRwkvBlock>,
     ln_out: CpuLayerNorm,
     lm_head: SimLmHead,
-    pool: snn_kernels::cpu_fast::CpuThreadPool,
     scratch: Mutex<SimScratch>,
 }
 
@@ -1185,20 +971,6 @@ struct HwTimeMix {
     o_proj: HwSpikeProj,
 }
 
-enum HwBlockTimeMix {
-    Rwkv(Box<HwTimeMix>),
-    Swa {
-        ln1_params_1d: GpuFastHandle,
-        ln1_eps: f32,
-        swa: FastSwaTimeMix,
-    },
-    Ttt {
-        ln1_params_1d: GpuFastHandle,
-        ln1_eps: f32,
-        ttt: FastTttTimeMix,
-    },
-}
-
 struct HwChannelMix {
     /// `[ln2_gamma (d), ln2_beta (d), ch_mix_k (d), ch_mix_r (d)]`
     cm_params_1d: GpuFastHandle,
@@ -1209,7 +981,7 @@ struct HwChannelMix {
 }
 
 struct HwRwkvBlock {
-    time_mix: HwBlockTimeMix,
+    time_mix: HwTimeMix,
     channel_mix: HwChannelMix,
 }
 
@@ -1264,7 +1036,6 @@ struct HwScratch {
     global_xscale_f32: GpuFastHandle,
     dummy_ro_f32: GpuFastHandle,
     dummy_ro_u32: GpuFastHandle,
-    hybrid_host_scratch: Option<SimScratch>,
 }
 
 struct HwGpuFastEngine {
@@ -1275,7 +1046,6 @@ struct HwGpuFastEngine {
     ln_out_params_1d: GpuFastHandle,
     ln_out_eps: f32,
     lm_head: HwLmHead,
-    hybrid_pool: snn_kernels::cpu_fast::CpuThreadPool,
     scratch: Mutex<HwScratch>,
 }
 
@@ -1308,13 +1078,11 @@ pub struct FastGpuSpikingRwkv {
     per_layer_decays: Vec<(usize, Vec<f32>)>,
     state_layouts: Vec<LayerStateOffsets>,
     state_flat_len: usize,
-    swa_kv_elems: Vec<usize>,
-    ttt_w_inits: Vec<Vec<f32>>,
     backend: FastGpuBackend,
 }
 
 impl FastGpuSpikingRwkv {
-    /// Converts a loaded [`PackedSpikingRwkv`] (`SNNP0001`/`SNNP0002`/`SNNP0003`) into a
+    /// Converts a loaded [`PackedSpikingRwkv`] (`SNNP0001`/`SNNP0002`) into a
     /// [`FastGpuSpikingRwkv`] engine.
     ///
     /// Automatically uploads repacked 2-bit weights to the active CubeCL hardware GPU (`"cuda"`,
@@ -1347,43 +1115,33 @@ impl FastGpuSpikingRwkv {
     /// Builds [`FastGpuSpikingRwkv`] explicitly on the deterministic repacked 2-bit `"cpu-sim"`
     /// simulation backend.
     pub fn from_packed_cpu_sim(packed: &PackedSpikingRwkv, lm_head_int8: bool) -> Self {
-        let (state_layouts, state_flat_len, swa_kv_elems, ttt_w_inits, per_layer_decays) =
+        let (state_layouts, state_flat_len, per_layer_decays) =
             Self::analyze_state_and_decays(packed);
 
         let blocks = packed
             .blocks
             .iter()
             .map(|b| {
-                let time_mix = match &b.time_mix {
-                    PackedBlockTimeMix::Rwkv(tm) => {
-                        SimBlockTimeMix::Rwkv(Box::new(SimTimeMix {
-                            time_decay: tm.time_decay.clone(),
-                            state_norm_scale: tm.state_norm_scale.clone(),
-                            time_mix_r: tm.time_mix_r.clone(),
-                            time_mix_k: tm.time_mix_k.clone(),
-                            time_mix_v: tm.time_mix_v.clone(),
-                            dynamic_decay: tm.dynamic_decay.as_ref().map(|dd| SimDynamicDecay {
-                                time_decay_raw: dd.time_decay_raw.clone(),
-                                time_mix_w: dd.time_mix_w.clone(),
-                                decay_w1: dd.decay_w1.clone(),
-                                decay_w2: dd.decay_w2.clone(),
-                            }),
-                            r_proj: SimContProj::from_packed(&tm.r_proj),
-                            k_proj: SimContProj::from_packed(&tm.k_proj),
-                            v_proj: SimContProj::from_packed(&tm.v_proj),
-                            o_proj: SimSpikeProj::from_packed(&tm.o_proj),
-                        }))
-                    }
-                    PackedBlockTimeMix::Swa(swa) => {
-                        SimBlockTimeMix::Swa(FastSwaTimeMix::from_packed(swa))
-                    }
-                    PackedBlockTimeMix::Ttt(ttt) => {
-                        SimBlockTimeMix::Ttt(FastTttTimeMix::from_packed(ttt))
-                    }
-                };
+                let tm = &b.time_mix;
                 SimRwkvBlock {
                     ln1: b.ln1.clone(),
-                    time_mix,
+                    time_mix: SimTimeMix {
+                        time_decay: tm.time_decay.clone(),
+                        state_norm_scale: tm.state_norm_scale.clone(),
+                        time_mix_r: tm.time_mix_r.clone(),
+                        time_mix_k: tm.time_mix_k.clone(),
+                        time_mix_v: tm.time_mix_v.clone(),
+                        dynamic_decay: tm.dynamic_decay.as_ref().map(|dd| SimDynamicDecay {
+                            time_decay_raw: dd.time_decay_raw.clone(),
+                            time_mix_w: dd.time_mix_w.clone(),
+                            decay_w1: dd.decay_w1.clone(),
+                            decay_w2: dd.decay_w2.clone(),
+                        }),
+                        r_proj: SimContProj::from_packed(&tm.r_proj),
+                        k_proj: SimContProj::from_packed(&tm.k_proj),
+                        v_proj: SimContProj::from_packed(&tm.v_proj),
+                        o_proj: SimSpikeProj::from_packed(&tm.o_proj),
+                    },
                     ln2: b.ln2.clone(),
                     channel_mix: SimChannelMix {
                         time_mix_k: b.channel_mix.time_mix_k.clone(),
@@ -1440,7 +1198,6 @@ impl FastGpuSpikingRwkv {
             blocks,
             ln_out: packed.ln_out.clone(),
             lm_head,
-            pool: snn_kernels::cpu_fast::CpuThreadPool::new(1),
             scratch: Mutex::new(SimScratch::new(&packed.config)),
         };
 
@@ -1452,68 +1209,38 @@ impl FastGpuSpikingRwkv {
             per_layer_decays,
             state_layouts,
             state_flat_len,
-            swa_kv_elems,
-            ttt_w_inits,
             backend: FastGpuBackend::CpuSim(Box::new(sim)),
         }
     }
 
-    #[allow(clippy::type_complexity)]
-    fn analyze_state_and_decays(
-        packed: &PackedSpikingRwkv,
-    ) -> (
-        Vec<LayerStateOffsets>,
-        usize,
-        Vec<usize>,
-        Vec<Vec<f32>>,
-        Vec<(usize, Vec<f32>)>,
-    ) {
+    fn analyze_state_and_decays(packed: &PackedSpikingRwkv) -> StateAndDecaysAnalysis {
         let d = packed.config.d_model;
         let mut cursor = 0usize;
         let mut layouts = Vec::with_capacity(packed.blocks.len());
-        let mut swa_kv_elems = Vec::new();
-        let mut ttt_w_inits = Vec::new();
-        let mut per_layer_decays = Vec::new();
+        let mut per_layer_decays = Vec::with_capacity(packed.blocks.len());
 
         for (idx, b) in packed.blocks.iter().enumerate() {
             let d_ffn_l = packed.config.d_ffn_for_layer(idx);
-            let time = match &b.time_mix {
-                PackedBlockTimeMix::Rwkv(tm) => {
-                    per_layer_decays.push((idx, tm.time_decay.clone()));
-                    let time_state_off = cursor;
-                    let time_lif_v_off = cursor + d;
-                    let time_prev_x_off = cursor + 2 * d;
-                    cursor += 3 * d;
-                    LayerTimeStateLayout::Rwkv {
-                        time_state_off,
-                        time_lif_v_off,
-                        time_prev_x_off,
-                    }
-                }
-                PackedBlockTimeMix::Swa(swa) => {
-                    let swa_idx = swa_kv_elems.len();
-                    swa_kv_elems.push(swa.kv_cache_elems());
-                    LayerTimeStateLayout::Swa { swa_idx }
-                }
-                PackedBlockTimeMix::Ttt(ttt) => {
-                    let ttt_idx = ttt_w_inits.len();
-                    ttt_w_inits.push(ttt.w_init.clone());
-                    LayerTimeStateLayout::Ttt { ttt_idx }
-                }
-            };
+            per_layer_decays.push((idx, b.time_mix.time_decay.clone()));
+            let time_state_off = cursor;
+            let time_lif_v_off = cursor + d;
+            let time_prev_x_off = cursor + 2 * d;
+            cursor += 3 * d;
             let chan_lif_v_off = cursor;
             cursor += d_ffn_l;
             let chan_prev_x_off = cursor;
             cursor += d;
             layouts.push(LayerStateOffsets {
-                time,
+                time_state_off,
+                time_lif_v_off,
+                time_prev_x_off,
                 chan_lif_v_off,
                 chan_d_ffn: d_ffn_l,
                 chan_prev_x_off,
             });
         }
 
-        (layouts, cursor, swa_kv_elems, ttt_w_inits, per_layer_decays)
+        (layouts, cursor, per_layer_decays)
     }
 
     fn build_hardware_gpu(
@@ -1522,7 +1249,7 @@ impl FastGpuSpikingRwkv {
         client: GpuFastClient,
         backend_name: &'static str,
     ) -> Self {
-        let (state_layouts, state_flat_len, swa_kv_elems, ttt_w_inits, per_layer_decays) =
+        let (state_layouts, state_flat_len, per_layer_decays) =
             Self::analyze_state_and_decays(packed);
 
         let d = packed.config.d_model;
@@ -1537,70 +1264,49 @@ impl FastGpuSpikingRwkv {
             .blocks
             .iter()
             .map(|b| {
-                let time_mix = match &b.time_mix {
-                    PackedBlockTimeMix::Rwkv(tm) => {
-                        let mut tm_1d = pack_ln_params(&b.ln1, d);
-                        tm_1d.extend_from_slice(&tm.time_mix_r);
-                        tm_1d.extend_from_slice(&tm.time_mix_k);
-                        tm_1d.extend_from_slice(&tm.time_mix_v);
+                let tm = &b.time_mix;
+                let mut tm_1d = pack_ln_params(&b.ln1, d);
+                tm_1d.extend_from_slice(&tm.time_mix_r);
+                tm_1d.extend_from_slice(&tm.time_mix_k);
+                tm_1d.extend_from_slice(&tm.time_mix_v);
 
-                        let (decay_vec, dyn_decay) = match &tm.dynamic_decay {
-                            Some(PackedDynamicDecay {
-                                time_decay_raw,
-                                time_mix_w,
-                                decay_w1,
-                                decay_w2,
-                            }) => {
-                                tm_1d.extend_from_slice(time_mix_w);
-                                (
-                                    time_decay_raw.clone(),
-                                    Some(HwDynamicDecay {
-                                        decay_w1: GpuDenseLinear::upload(
-                                            &client,
-                                            decay_w1,
-                                            &dummy_ro_f32,
-                                        ),
-                                        decay_w2: GpuDenseLinear::upload(
-                                            &client,
-                                            decay_w2,
-                                            &dummy_ro_f32,
-                                        ),
-                                    }),
-                                )
-                            }
-                            None => {
-                                let mut ds = Vec::with_capacity(2 * d);
-                                ds.extend_from_slice(&tm.time_decay);
-                                ds.extend_from_slice(&tm.state_norm_scale);
-                                (ds, None)
-                            }
-                        };
-
-                        let tm_params_len = tm_1d.len();
-                        let decay_params_len = decay_vec.len();
-                        HwBlockTimeMix::Rwkv(Box::new(HwTimeMix {
-                            tm_params_1d: gpu_upload_f32(&client, &tm_1d),
-                            tm_params_len,
-                            ln1_eps: b.ln1.eps,
-                            decay_params: gpu_upload_f32(&client, &decay_vec),
-                            decay_params_len,
-                            dynamic_decay: dyn_decay,
-                            r_proj: HwContProj::upload(&client, &tm.r_proj, &dummy_ro_f32),
-                            k_proj: HwContProj::upload(&client, &tm.k_proj, &dummy_ro_f32),
-                            v_proj: HwContProj::upload(&client, &tm.v_proj, &dummy_ro_f32),
-                            o_proj: HwSpikeProj::upload(&client, &tm.o_proj, &dummy_ro_f32),
-                        }))
+                let (decay_vec, dyn_decay) = match &tm.dynamic_decay {
+                    Some(PackedDynamicDecay {
+                        time_decay_raw,
+                        time_mix_w,
+                        decay_w1,
+                        decay_w2,
+                    }) => {
+                        tm_1d.extend_from_slice(time_mix_w);
+                        (
+                            time_decay_raw.clone(),
+                            Some(HwDynamicDecay {
+                                decay_w1: GpuDenseLinear::upload(&client, decay_w1, &dummy_ro_f32),
+                                decay_w2: GpuDenseLinear::upload(&client, decay_w2, &dummy_ro_f32),
+                            }),
+                        )
                     }
-                    PackedBlockTimeMix::Swa(swa) => HwBlockTimeMix::Swa {
-                        ln1_params_1d: gpu_upload_f32(&client, &pack_ln_params(&b.ln1, d)),
-                        ln1_eps: b.ln1.eps,
-                        swa: FastSwaTimeMix::from_packed(swa),
-                    },
-                    PackedBlockTimeMix::Ttt(ttt) => HwBlockTimeMix::Ttt {
-                        ln1_params_1d: gpu_upload_f32(&client, &pack_ln_params(&b.ln1, d)),
-                        ln1_eps: b.ln1.eps,
-                        ttt: FastTttTimeMix::from_packed(ttt),
-                    },
+                    None => {
+                        let mut ds = Vec::with_capacity(2 * d);
+                        ds.extend_from_slice(&tm.time_decay);
+                        ds.extend_from_slice(&tm.state_norm_scale);
+                        (ds, None)
+                    }
+                };
+
+                let tm_params_len = tm_1d.len();
+                let decay_params_len = decay_vec.len();
+                let time_mix = HwTimeMix {
+                    tm_params_1d: gpu_upload_f32(&client, &tm_1d),
+                    tm_params_len,
+                    ln1_eps: b.ln1.eps,
+                    decay_params: gpu_upload_f32(&client, &decay_vec),
+                    decay_params_len,
+                    dynamic_decay: dyn_decay,
+                    r_proj: HwContProj::upload(&client, &tm.r_proj, &dummy_ro_f32),
+                    k_proj: HwContProj::upload(&client, &tm.k_proj, &dummy_ro_f32),
+                    v_proj: HwContProj::upload(&client, &tm.v_proj, &dummy_ro_f32),
+                    o_proj: HwSpikeProj::upload(&client, &tm.o_proj, &dummy_ro_f32),
                 };
 
                 let mut cm_1d = pack_ln_params(&b.ln2, d);
@@ -1686,11 +1392,6 @@ impl FastGpuSpikingRwkv {
         };
         let idx_buf_len = 2 + max_dim;
         let logits_and_meta_len = vocab_size + 1;
-        let hybrid_host_scratch = packed
-            .config
-            .hybrid
-            .is_enabled()
-            .then(|| SimScratch::new(&packed.config));
 
         let zero_idx = vec![0u32; idx_buf_len];
         let scratch = HwScratch {
@@ -1722,7 +1423,6 @@ impl FastGpuSpikingRwkv {
             global_xscale_f32: gpu_alloc_f32(&client, 1),
             dummy_ro_f32,
             dummy_ro_u32,
-            hybrid_host_scratch,
         };
 
         let hw = HwGpuFastEngine {
@@ -1733,7 +1433,6 @@ impl FastGpuSpikingRwkv {
             ln_out_params_1d,
             ln_out_eps,
             lm_head,
-            hybrid_pool: snn_kernels::cpu_fast::CpuThreadPool::new(1),
             scratch: Mutex::new(scratch),
         };
 
@@ -1745,8 +1444,6 @@ impl FastGpuSpikingRwkv {
             per_layer_decays,
             state_layouts,
             state_flat_len,
-            swa_kv_elems,
-            ttt_w_inits,
             backend: FastGpuBackend::Hardware(Box::new(hw)),
         }
     }
@@ -1807,31 +1504,10 @@ impl FastGpuSpikingRwkv {
             },
         };
 
-        let swa_states = self
-            .swa_kv_elems
-            .iter()
-            .map(|&elems| HybridSwaHostState {
-                k_cache: vec![0u16; elems],
-                v_cache: vec![0u16; elems],
-                pos: 0,
-                len: 0,
-            })
-            .collect();
-        let ttt_states = self
-            .ttt_w_inits
-            .iter()
-            .map(|w_init| HybridTttHostState {
-                fast_w: w_init.clone(),
-                w_init: w_init.clone(),
-            })
-            .collect();
-
         GpuRwkvState {
             d_model: self.config.d_model,
             layouts: self.state_layouts.clone(),
             storage,
-            swa_states,
-            ttt_states,
         }
     }
 
@@ -2077,264 +1753,165 @@ impl FastGpuSpikingRwkv {
             rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
         }
 
-        // 1. All residual blocks on GPU (ZERO intermediate host syncs on pure Spiking-RWKV!)
+        // 1. All residual blocks on GPU (ZERO intermediate host syncs!)
         for (block, lay) in hw.blocks.iter().zip(self.state_layouts.iter()) {
-            match (&block.time_mix, lay.time) {
-                (
-                    HwBlockTimeMix::Rwkv(tm),
-                    LayerTimeStateLayout::Rwkv {
-                        time_state_off,
-                        time_lif_v_off,
-                        time_prev_x_off,
-                    },
-                ) => {
-                    let t_shift = PROFILED.then(Instant::now);
-                    let has_dyn = tm.dynamic_decay.is_some();
-                    launch_ln_and_time_mix_shift_into(
-                        client,
-                        sc.x.clone(),
-                        tm.tm_params_1d.clone(),
-                        tm.tm_params_len,
-                        state_handle.clone(),
-                        self.state_flat_len,
-                        sc.xr.clone(),
-                        sc.xk.clone(),
-                        sc.xv.clone(),
-                        sc.xw.clone(),
-                        sc.xw_len,
-                        d,
-                        time_prev_x_off,
-                        tm.ln1_eps,
-                        has_dyn,
-                    );
-                    if let Some(dd) = &tm.dynamic_decay {
-                        launch_lm_head_fp32_gemv_into(
-                            client,
-                            sc.xw.clone(),
-                            dd.decay_w1.weights.clone(),
-                            dd.decay_w1.bias.clone(),
-                            dd.decay_w1.bias_len,
-                            dd.decay_w1.has_bias,
-                            sc.dummy_ro_u32.clone(),
-                            1,
-                            0,
-                            false,
-                            sc.h_lora.clone(),
-                            dd.decay_w1.d_out,
-                            dd.decay_w1.d_in,
-                            dd.decay_w1.d_out,
-                            true,
-                            true, // fused tanh!
-                        );
-                        launch_lm_head_fp32_gemv_into(
-                            client,
-                            sc.h_lora.clone(),
-                            dd.decay_w2.weights.clone(),
-                            dd.decay_w2.bias.clone(),
-                            dd.decay_w2.bias_len,
-                            dd.decay_w2.has_bias,
-                            sc.dummy_ro_u32.clone(),
-                            1,
-                            0,
-                            false,
-                            sc.delta_w.clone(),
-                            dd.decay_w2.d_out,
-                            dd.decay_w2.d_in,
-                            dd.decay_w2.d_out,
-                            true,
-                            false,
-                        );
-                    }
-                    if let Some(t) = t_shift {
-                        sync_if_profiled(client, &sc.dummy_ro_u32);
-                        rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
-                    }
+            let tm = &block.time_mix;
+            let t_shift = PROFILED.then(Instant::now);
+            let has_dyn = tm.dynamic_decay.is_some();
+            launch_ln_and_time_mix_shift_into(
+                client,
+                sc.x.clone(),
+                tm.tm_params_1d.clone(),
+                tm.tm_params_len,
+                state_handle.clone(),
+                self.state_flat_len,
+                sc.xr.clone(),
+                sc.xk.clone(),
+                sc.xv.clone(),
+                sc.xw.clone(),
+                sc.xw_len,
+                d,
+                lay.time_prev_x_off,
+                tm.ln1_eps,
+                has_dyn,
+            );
+            if let Some(dd) = &tm.dynamic_decay {
+                launch_lm_head_fp32_gemv_into(
+                    client,
+                    sc.xw.clone(),
+                    dd.decay_w1.weights.clone(),
+                    dd.decay_w1.bias.clone(),
+                    dd.decay_w1.bias_len,
+                    dd.decay_w1.has_bias,
+                    sc.dummy_ro_u32.clone(),
+                    1,
+                    0,
+                    false,
+                    sc.h_lora.clone(),
+                    dd.decay_w1.d_out,
+                    dd.decay_w1.d_in,
+                    dd.decay_w1.d_out,
+                    true,
+                    true, // fused tanh!
+                );
+                launch_lm_head_fp32_gemv_into(
+                    client,
+                    sc.h_lora.clone(),
+                    dd.decay_w2.weights.clone(),
+                    dd.decay_w2.bias.clone(),
+                    dd.decay_w2.bias_len,
+                    dd.decay_w2.has_bias,
+                    sc.dummy_ro_u32.clone(),
+                    1,
+                    0,
+                    false,
+                    sc.delta_w.clone(),
+                    dd.decay_w2.d_out,
+                    dd.decay_w2.d_in,
+                    dd.decay_w2.d_out,
+                    true,
+                    false,
+                );
+            }
+            if let Some(t) = t_shift {
+                sync_if_profiled(client, &sc.dummy_ro_u32);
+                rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
+            }
 
-                    let t_int8 = PROFILED.then(Instant::now);
-                    launch_cont(
-                        &tm.r_proj,
-                        sc.xr.clone(),
-                        sc.r_raw.clone(),
-                        &sc.global_xq_i32,
-                        &sc.global_xscale_f32,
-                        &sc.dummy_ro_u32,
-                    );
-                    launch_cont(
-                        &tm.k_proj,
-                        sc.xk.clone(),
-                        sc.k_raw.clone(),
-                        &sc.global_xq_i32,
-                        &sc.global_xscale_f32,
-                        &sc.dummy_ro_u32,
-                    );
-                    launch_cont(
-                        &tm.v_proj,
-                        sc.xv.clone(),
-                        sc.v_buf.clone(),
-                        &sc.global_xq_i32,
-                        &sc.global_xscale_f32,
-                        &sc.dummy_ro_u32,
-                    );
-                    if let Some(t) = t_int8 {
-                        sync_if_profiled(client, &sc.dummy_ro_u32);
-                        int8_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
-                    }
+            let t_int8 = PROFILED.then(Instant::now);
+            launch_cont(
+                &tm.r_proj,
+                sc.xr.clone(),
+                sc.r_raw.clone(),
+                &sc.global_xq_i32,
+                &sc.global_xscale_f32,
+                &sc.dummy_ro_u32,
+            );
+            launch_cont(
+                &tm.k_proj,
+                sc.xk.clone(),
+                sc.k_raw.clone(),
+                &sc.global_xq_i32,
+                &sc.global_xscale_f32,
+                &sc.dummy_ro_u32,
+            );
+            launch_cont(
+                &tm.v_proj,
+                sc.xv.clone(),
+                sc.v_buf.clone(),
+                &sc.global_xq_i32,
+                &sc.global_xscale_f32,
+                &sc.dummy_ro_u32,
+            );
+            if let Some(t) = t_int8 {
+                sync_if_profiled(client, &sc.dummy_ro_u32);
+                int8_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
+            }
 
-                    let t_lif = PROFILED.then(Instant::now);
-                    let (dw_h, dw_len) = if has_dyn {
-                        (sc.delta_w.clone(), sc.delta_w_len)
-                    } else {
-                        (sc.dummy_ro_f32.clone(), 1)
-                    };
-                    launch_rwkv_lif_step_fused_into(
-                        client,
-                        sc.k_raw.clone(),
-                        sc.v_buf.clone(),
-                        tm.decay_params.clone(),
-                        tm.decay_params_len,
-                        dw_h,
-                        dw_len,
-                        state_handle.clone(),
-                        self.state_flat_len,
-                        sc.spikes_f32.clone(),
-                        sc.active_idx_and_counts.clone(),
-                        sc.idx_buf_len,
-                        sc.active_val.clone(),
-                        sc.val_buf_len,
-                        d,
-                        time_state_off,
-                        time_lif_v_off,
-                        0,
-                        1,
-                        2,
-                        lif,
-                        has_dyn,
-                        dense_baseline,
-                        true,
-                    );
-                    if let Some(t) = t_lif {
-                        sync_if_profiled(client, &sc.dummy_ro_u32);
-                        rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
-                    }
+            let t_lif = PROFILED.then(Instant::now);
+            let (dw_h, dw_len) = if has_dyn {
+                (sc.delta_w.clone(), sc.delta_w_len)
+            } else {
+                (sc.dummy_ro_f32.clone(), 1)
+            };
+            launch_rwkv_lif_step_fused_into(
+                client,
+                sc.k_raw.clone(),
+                sc.v_buf.clone(),
+                tm.decay_params.clone(),
+                tm.decay_params_len,
+                dw_h,
+                dw_len,
+                state_handle.clone(),
+                self.state_flat_len,
+                sc.spikes_f32.clone(),
+                sc.active_idx_and_counts.clone(),
+                sc.idx_buf_len,
+                sc.active_val.clone(),
+                sc.val_buf_len,
+                d,
+                lay.time_state_off,
+                lay.time_lif_v_off,
+                0,
+                1,
+                2,
+                lif,
+                has_dyn,
+                dense_baseline,
+                true,
+            );
+            if let Some(t) = t_lif {
+                sync_if_profiled(client, &sc.dummy_ro_u32);
+                rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
+            }
 
-                    let t_spk = PROFILED.then(Instant::now);
-                    launch_spike(
-                        &tm.o_proj,
-                        &sc.active_idx_and_counts,
-                        sc.idx_buf_len,
-                        &sc.active_val,
-                        sc.val_buf_len,
-                        &sc.spikes_f32,
-                        sc.o_out.clone(),
-                        &sc.dummy_ro_u32,
-                    );
-                    if let Some(t) = t_spk {
-                        sync_if_profiled(client, &sc.dummy_ro_u32);
-                        spike_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
-                    }
+            let t_spk = PROFILED.then(Instant::now);
+            launch_spike(
+                &tm.o_proj,
+                &sc.active_idx_and_counts,
+                sc.idx_buf_len,
+                &sc.active_val,
+                sc.val_buf_len,
+                &sc.spikes_f32,
+                sc.o_out.clone(),
+                &sc.dummy_ro_u32,
+            );
+            if let Some(t) = t_spk {
+                sync_if_profiled(client, &sc.dummy_ro_u32);
+                spike_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
+            }
 
-                    let t_gate = PROFILED.then(Instant::now);
-                    launch_sigmoid_gate_residual_add_into(
-                        client,
-                        sc.r_raw.clone(),
-                        sc.o_out.clone(),
-                        sc.x.clone(),
-                        d,
-                    );
-                    if let Some(t) = t_gate {
-                        sync_if_profiled(client, &sc.dummy_ro_u32);
-                        rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
-                    }
-                }
-                (
-                    HwBlockTimeMix::Swa {
-                        ln1_params_1d,
-                        ln1_eps,
-                        swa,
-                    },
-                    LayerTimeStateLayout::Swa { swa_idx },
-                ) => {
-                    let t_hyb = PROFILED.then(Instant::now);
-                    launch_layer_norm_1d_into(
-                        client,
-                        sc.x.clone(),
-                        ln1_params_1d.clone(),
-                        sc.h_norm.clone(),
-                        d,
-                        *ln1_eps,
-                    );
-                    let h1_host = gpu_read_f32(client, sc.h_norm.clone(), d);
-                    let hsc = sc
-                        .hybrid_host_scratch
-                        .as_mut()
-                        .expect("hybrid host scratch allocated");
-                    let swa_st = &mut state.swa_states[swa_idx];
-                    swa.forward_step_into(
-                        &h1_host,
-                        &mut swa_st.k_cache,
-                        &mut swa_st.v_cache,
-                        &mut swa_st.pos,
-                        &mut swa_st.len,
-                        &mut hsc.swa_q,
-                        &mut hsc.swa_k,
-                        &mut hsc.swa_v,
-                        &mut hsc.swa_scores,
-                        &mut hsc.swa_ctx,
-                        &mut hsc.o_out,
-                        &hw.hybrid_pool,
-                    );
-                    let o_up = gpu_upload_f32(client, &hsc.o_out);
-                    launch_residual_add_inplace(client, o_up, sc.x.clone(), d);
-                    if let Some(t) = t_hyb {
-                        sync_if_profiled(client, &sc.dummy_ro_u32);
-                        rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
-                    }
-                }
-                (
-                    HwBlockTimeMix::Ttt {
-                        ln1_params_1d,
-                        ln1_eps,
-                        ttt,
-                    },
-                    LayerTimeStateLayout::Ttt { ttt_idx },
-                ) => {
-                    let t_hyb = PROFILED.then(Instant::now);
-                    launch_layer_norm_1d_into(
-                        client,
-                        sc.x.clone(),
-                        ln1_params_1d.clone(),
-                        sc.h_norm.clone(),
-                        d,
-                        *ln1_eps,
-                    );
-                    let h1_host = gpu_read_f32(client, sc.h_norm.clone(), d);
-                    let hsc = sc
-                        .hybrid_host_scratch
-                        .as_mut()
-                        .expect("hybrid host scratch allocated");
-                    let ttt_st = &mut state.ttt_states[ttt_idx];
-                    ttt.forward_step_into(
-                        &h1_host,
-                        &mut ttt_st.fast_w,
-                        &mut hsc.ttt_q,
-                        &mut hsc.ttt_k,
-                        &mut hsc.ttt_v,
-                        &mut hsc.ttt_gate,
-                        &mut hsc.ttt_pred,
-                        &mut hsc.ttt_u,
-                        &mut hsc.ttt_o_raw,
-                        &mut hsc.ttt_o_norm,
-                        &mut hsc.o_out,
-                        &hw.hybrid_pool,
-                    );
-                    let o_up = gpu_upload_f32(client, &hsc.o_out);
-                    launch_residual_add_inplace(client, o_up, sc.x.clone(), d);
-                    if let Some(t) = t_hyb {
-                        sync_if_profiled(client, &sc.dummy_ro_u32);
-                        rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
-                    }
-                }
-                _ => panic!("GpuRwkvState layout mismatch against HwBlockTimeMix"),
+            let t_gate = PROFILED.then(Instant::now);
+            launch_sigmoid_gate_residual_add_into(
+                client,
+                sc.r_raw.clone(),
+                sc.o_out.clone(),
+                sc.x.clone(),
+                d,
+            );
+            if let Some(t) = t_gate {
+                sync_if_profiled(client, &sc.dummy_ro_u32);
+                rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
             }
 
             // ChannelMix (100% on GPU!)
@@ -2582,196 +2159,137 @@ impl FastGpuSpikingRwkv {
                 rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
             }
 
-            match (&block.time_mix, lay.time) {
-                (
-                    SimBlockTimeMix::Rwkv(tm),
-                    LayerTimeStateLayout::Rwkv {
-                        time_state_off,
-                        time_lif_v_off,
-                        time_prev_x_off,
-                    },
-                ) => {
-                    let t_shift = PROFILED.then(Instant::now);
-                    {
-                        let prev_x = &mut flat[time_prev_x_off..time_prev_x_off + d];
-                        mix_vec_into(&sc.h, prev_x, &tm.time_mix_r, &mut sc.xr);
-                        mix_vec_into(&sc.h, prev_x, &tm.time_mix_k, &mut sc.xk);
-                        mix_vec_into(&sc.h, prev_x, &tm.time_mix_v, &mut sc.xv);
-                        if let Some(dd) = &tm.dynamic_decay {
-                            mix_vec_into(&sc.h, prev_x, &dd.time_mix_w, &mut sc.xw);
-                            lm_head_fp32_gemv_into_cpu(
-                                &sc.xw,
-                                &dd.decay_w1.weight,
-                                dd.decay_w1.bias.as_deref(),
-                                dd.decay_w1.d_in,
-                                dd.decay_w1.d_out,
-                                true,
-                                true,
-                                &mut sc.h_lora,
-                            );
-                            lm_head_fp32_gemv_into_cpu(
-                                &sc.h_lora,
-                                &dd.decay_w2.weight,
-                                dd.decay_w2.bias.as_deref(),
-                                dd.decay_w2.d_in,
-                                dd.decay_w2.d_out,
-                                true,
-                                false,
-                                &mut sc.delta_w,
-                            );
-                        }
-                        prev_x.copy_from_slice(&sc.h);
-                    }
-                    if let Some(t) = t_shift {
-                        rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
-                    }
-
-                    let t_int8 = PROFILED.then(Instant::now);
-                    tm.r_proj.forward_into(&sc.xr, &mut sc.r_raw, &mut sc.x_q_i32);
-                    tm.k_proj.forward_into(&sc.xk, &mut sc.k_raw, &mut sc.x_q_i32);
-                    tm.v_proj.forward_into(&sc.xv, &mut sc.v_buf, &mut sc.x_q_i32);
-                    if let Some(t) = t_int8 {
-                        int8_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
-                    }
-
-                    let t_lif = PROFILED.then(Instant::now);
-                    let k_active = {
-                        assert_eq!(time_lif_v_off, time_state_off + d);
-                        let (ts_slice, tlv_slice) =
-                            flat[time_state_off..time_state_off + 2 * d].split_at_mut(d);
-                        if let Some(dd) = &tm.dynamic_decay {
-                            rwkv_lif_step_fused_cpu(
-                                &sc.k_raw,
-                                &sc.v_buf,
-                                &dd.time_decay_raw,
-                                None,
-                                Some(&sc.delta_w),
-                                ts_slice,
-                                tlv_slice,
-                                &mut sc.spikes_f32[..d],
-                                &mut sc.active_idx[..d],
-                                &mut sc.active_val[..d],
-                                lif,
-                                dense_baseline,
-                            )
-                        } else {
-                            rwkv_lif_step_fused_cpu(
-                                &sc.k_raw,
-                                &sc.v_buf,
-                                &tm.time_decay,
-                                Some(&tm.state_norm_scale),
-                                None,
-                                ts_slice,
-                                tlv_slice,
-                                &mut sc.spikes_f32[..d],
-                                &mut sc.active_idx[..d],
-                                &mut sc.active_val[..d],
-                                lif,
-                                dense_baseline,
-                            )
-                        }
-                    };
-                    active_spikes += k_active;
-                    if let Some(t) = t_lif {
-                        rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
-                    }
-
-                    let t_spk = PROFILED.then(Instant::now);
-                    match &tm.o_proj {
-                        SimSpikeProj::Bit2 {
-                            d_in,
-                            d_out,
-                            out_words_per_in,
-                            gamma,
-                            packed_col_major_2bit,
-                        } => {
-                            spike_bitlinear_event_driven_into_cpu(
-                                &sc.active_idx,
-                                &sc.active_val,
-                                k_active,
-                                packed_col_major_2bit,
-                                *d_in,
-                                *d_out,
-                                *out_words_per_in,
-                                *gamma,
-                                &mut sc.o_out,
-                                &mut sc.acc_i32,
-                            );
-                        }
-                        SimSpikeProj::Dense(lin) => {
-                            lm_head_fp32_gemv_into_cpu(
-                                &sc.spikes_f32[..d],
-                                &lin.weight,
-                                lin.bias.as_deref(),
-                                lin.d_in,
-                                lin.d_out,
-                                true,
-                                false,
-                                &mut sc.o_out,
-                            );
-                        }
-                    }
-                    if let Some(t) = t_spk {
-                        spike_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
-                    }
-
-                    let t_gate = PROFILED.then(Instant::now);
-                    for c in 0..d {
-                        sc.x[c] += sigmoid_f32(sc.r_raw[c]) * sc.o_out[c];
-                    }
-                    if let Some(t) = t_gate {
-                        rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
-                    }
-                }
-                (SimBlockTimeMix::Swa(swa), LayerTimeStateLayout::Swa { swa_idx }) => {
-                    let t_hyb = PROFILED.then(Instant::now);
-                    let swa_st = &mut state.swa_states[swa_idx];
-                    swa.forward_step_into(
-                        &sc.h,
-                        &mut swa_st.k_cache,
-                        &mut swa_st.v_cache,
-                        &mut swa_st.pos,
-                        &mut swa_st.len,
-                        &mut sc.swa_q,
-                        &mut sc.swa_k,
-                        &mut sc.swa_v,
-                        &mut sc.swa_scores,
-                        &mut sc.swa_ctx,
-                        &mut sc.o_out,
-                        &sim.pool,
+            let tm = &block.time_mix;
+            let t_shift = PROFILED.then(Instant::now);
+            {
+                let prev_x = &mut flat[lay.time_prev_x_off..lay.time_prev_x_off + d];
+                mix_vec_into(&sc.h, prev_x, &tm.time_mix_r, &mut sc.xr);
+                mix_vec_into(&sc.h, prev_x, &tm.time_mix_k, &mut sc.xk);
+                mix_vec_into(&sc.h, prev_x, &tm.time_mix_v, &mut sc.xv);
+                if let Some(dd) = &tm.dynamic_decay {
+                    mix_vec_into(&sc.h, prev_x, &dd.time_mix_w, &mut sc.xw);
+                    lm_head_fp32_gemv_into_cpu(
+                        &sc.xw,
+                        &dd.decay_w1.weight,
+                        dd.decay_w1.bias.as_deref(),
+                        dd.decay_w1.d_in,
+                        dd.decay_w1.d_out,
+                        true,
+                        true,
+                        &mut sc.h_lora,
                     );
-                    for c in 0..d {
-                        sc.x[c] += sc.o_out[c];
-                    }
-                    if let Some(t) = t_hyb {
-                        rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
-                    }
-                }
-                (SimBlockTimeMix::Ttt(ttt), LayerTimeStateLayout::Ttt { ttt_idx }) => {
-                    let t_hyb = PROFILED.then(Instant::now);
-                    let ttt_st = &mut state.ttt_states[ttt_idx];
-                    ttt.forward_step_into(
-                        &sc.h,
-                        &mut ttt_st.fast_w,
-                        &mut sc.ttt_q,
-                        &mut sc.ttt_k,
-                        &mut sc.ttt_v,
-                        &mut sc.ttt_gate,
-                        &mut sc.ttt_pred,
-                        &mut sc.ttt_u,
-                        &mut sc.ttt_o_raw,
-                        &mut sc.ttt_o_norm,
-                        &mut sc.o_out,
-                        &sim.pool,
+                    lm_head_fp32_gemv_into_cpu(
+                        &sc.h_lora,
+                        &dd.decay_w2.weight,
+                        dd.decay_w2.bias.as_deref(),
+                        dd.decay_w2.d_in,
+                        dd.decay_w2.d_out,
+                        true,
+                        false,
+                        &mut sc.delta_w,
                     );
-                    for c in 0..d {
-                        sc.x[c] += sc.o_out[c];
-                    }
-                    if let Some(t) = t_hyb {
-                        rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
-                    }
                 }
-                _ => panic!("GpuRwkvState layout mismatch against SimBlockTimeMix"),
+                prev_x.copy_from_slice(&sc.h);
+            }
+            if let Some(t) = t_shift {
+                rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
+            }
+
+            let t_int8 = PROFILED.then(Instant::now);
+            tm.r_proj.forward_into(&sc.xr, &mut sc.r_raw, &mut sc.x_q_i32);
+            tm.k_proj.forward_into(&sc.xk, &mut sc.k_raw, &mut sc.x_q_i32);
+            tm.v_proj.forward_into(&sc.xv, &mut sc.v_buf, &mut sc.x_q_i32);
+            if let Some(t) = t_int8 {
+                int8_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
+            }
+
+            let t_lif = PROFILED.then(Instant::now);
+            let k_active = {
+                assert_eq!(lay.time_lif_v_off, lay.time_state_off + d);
+                let (ts_slice, tlv_slice) =
+                    flat[lay.time_state_off..lay.time_state_off + 2 * d].split_at_mut(d);
+                if let Some(dd) = &tm.dynamic_decay {
+                    rwkv_lif_step_fused_cpu(
+                        &sc.k_raw,
+                        &sc.v_buf,
+                        &dd.time_decay_raw,
+                        None,
+                        Some(&sc.delta_w),
+                        ts_slice,
+                        tlv_slice,
+                        &mut sc.spikes_f32[..d],
+                        &mut sc.active_idx[..d],
+                        &mut sc.active_val[..d],
+                        lif,
+                        dense_baseline,
+                    )
+                } else {
+                    rwkv_lif_step_fused_cpu(
+                        &sc.k_raw,
+                        &sc.v_buf,
+                        &tm.time_decay,
+                        Some(&tm.state_norm_scale),
+                        None,
+                        ts_slice,
+                        tlv_slice,
+                        &mut sc.spikes_f32[..d],
+                        &mut sc.active_idx[..d],
+                        &mut sc.active_val[..d],
+                        lif,
+                        dense_baseline,
+                    )
+                }
+            };
+            active_spikes += k_active;
+            if let Some(t) = t_lif {
+                rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
+            }
+
+            let t_spk = PROFILED.then(Instant::now);
+            match &tm.o_proj {
+                SimSpikeProj::Bit2 {
+                    d_in,
+                    d_out,
+                    out_words_per_in,
+                    gamma,
+                    packed_col_major_2bit,
+                } => {
+                    spike_bitlinear_event_driven_into_cpu(
+                        &sc.active_idx,
+                        &sc.active_val,
+                        k_active,
+                        packed_col_major_2bit,
+                        *d_in,
+                        *d_out,
+                        *out_words_per_in,
+                        *gamma,
+                        &mut sc.o_out,
+                        &mut sc.acc_i32,
+                    );
+                }
+                SimSpikeProj::Dense(lin) => {
+                    lm_head_fp32_gemv_into_cpu(
+                        &sc.spikes_f32[..d],
+                        &lin.weight,
+                        lin.bias.as_deref(),
+                        lin.d_in,
+                        lin.d_out,
+                        true,
+                        false,
+                        &mut sc.o_out,
+                    );
+                }
+            }
+            if let Some(t) = t_spk {
+                spike_bitlinear_us += t.elapsed().as_secs_f64() * 1e6;
+            }
+
+            let t_gate = PROFILED.then(Instant::now);
+            for c in 0..d {
+                sc.x[c] += sigmoid_f32(sc.r_raw[c]) * sc.o_out[c];
+            }
+            if let Some(t) = t_gate {
+                rwkv_decay_lif_us += t.elapsed().as_secs_f64() * 1e6;
             }
 
             // ChannelMix
@@ -2938,7 +2456,7 @@ impl FastGpuSpikingRwkv {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HybridLayerConfig, ModelPreset, SpikingRwkv, SpikingRwkvConfig};
+    use crate::{ModelPreset, SpikingRwkv, SpikingRwkvConfig};
     use burn::module::{Param, ParamId};
     use burn::prelude::*;
     use snn_core::LifConfig;
@@ -2988,60 +2506,36 @@ mod tests {
         model.embed.weight = det_param_2d(&mut rng, cfg.vocab_size, cfg.d_model, 0.6, &device);
         let base_scale = 1.0f32 / (cfg.d_model as f32).sqrt();
         for block in &mut model.blocks {
-            if let Some(tm) = &mut block.time_mix {
-                if let Some(w1) = &mut tm.decay_w1 {
-                    let [r, c] = w1.weight.val().dims();
-                    w1.weight = det_param_2d(&mut rng, r, c, base_scale, &device);
-                }
-                if let Some(w2) = &mut tm.decay_w2 {
-                    let [r, c] = w2.weight.val().dims();
-                    w2.weight = det_param_2d(&mut rng, r, c, 0.3, &device);
-                }
-                for l in [&mut tm.r_proj, &mut tm.k_proj, &mut tm.v_proj]
-                    .into_iter()
-                    .flatten()
-                {
-                    let [r, c] = l.weight.val().dims();
-                    l.weight = det_param_2d(&mut rng, r, c, base_scale, &device);
-                }
-                for b in [&mut tm.r_proj_bit, &mut tm.k_proj_bit, &mut tm.v_proj_bit]
-                    .into_iter()
-                    .flatten()
-                {
-                    b.weight = det_param_2d(&mut rng, b.d_in, b.d_out, base_scale, &device);
-                }
-                if let Some(b) = &mut tm.o_proj.bit {
-                    let s = 1.0f32 / (b.d_in as f32).sqrt();
-                    b.weight = det_param_2d(&mut rng, b.d_in, b.d_out, s, &device);
-                }
-                if let Some(l) = &mut tm.o_proj.dense {
-                    let [r, c] = l.weight.val().dims();
-                    let s = 1.0f32 / (r as f32).sqrt();
-                    l.weight = det_param_2d(&mut rng, r, c, s, &device);
-                }
+            let tm = &mut block.time_mix;
+            if let Some(w1) = &mut tm.decay_w1 {
+                let [r, c] = w1.weight.val().dims();
+                w1.weight = det_param_2d(&mut rng, r, c, base_scale, &device);
             }
-            if let Some(swa) = &mut block.swa_time_mix {
-                for l in [
-                    &mut swa.q_proj,
-                    &mut swa.k_proj,
-                    &mut swa.v_proj,
-                    &mut swa.o_proj,
-                ] {
-                    let [r, c] = l.weight.val().dims();
-                    l.weight = det_param_2d(&mut rng, r, c, base_scale, &device);
-                }
+            if let Some(w2) = &mut tm.decay_w2 {
+                let [r, c] = w2.weight.val().dims();
+                w2.weight = det_param_2d(&mut rng, r, c, 0.3, &device);
             }
-            if let Some(ttt) = &mut block.ttt_time_mix {
-                for l in [
-                    &mut ttt.q_proj,
-                    &mut ttt.k_proj,
-                    &mut ttt.v_proj,
-                    &mut ttt.o_proj,
-                    &mut ttt.gate_proj,
-                ] {
-                    let [r, c] = l.weight.val().dims();
-                    l.weight = det_param_2d(&mut rng, r, c, base_scale, &device);
-                }
+            for l in [&mut tm.r_proj, &mut tm.k_proj, &mut tm.v_proj]
+                .into_iter()
+                .flatten()
+            {
+                let [r, c] = l.weight.val().dims();
+                l.weight = det_param_2d(&mut rng, r, c, base_scale, &device);
+            }
+            for b in [&mut tm.r_proj_bit, &mut tm.k_proj_bit, &mut tm.v_proj_bit]
+                .into_iter()
+                .flatten()
+            {
+                b.weight = det_param_2d(&mut rng, b.d_in, b.d_out, base_scale, &device);
+            }
+            if let Some(b) = &mut tm.o_proj.bit {
+                let s = 1.0f32 / (b.d_in as f32).sqrt();
+                b.weight = det_param_2d(&mut rng, b.d_in, b.d_out, s, &device);
+            }
+            if let Some(l) = &mut tm.o_proj.dense {
+                let [r, c] = l.weight.val().dims();
+                let s = 1.0f32 / (r as f32).sqrt();
+                l.weight = det_param_2d(&mut rng, r, c, s, &device);
             }
             for l in [&mut block.channel_mix.k_proj, &mut block.channel_mix.r_proj]
                 .into_iter()
@@ -3129,23 +2623,6 @@ mod tests {
                 .with_ffn_mult(2)
                 .with_dense_baseline(true)
                 .with_tie_embeddings(false),
-            // Hybrid SWA + TTT compatibility
-            SpikingRwkvConfig::new(128, 64, 3)
-                .with_ffn_mult(2)
-                .with_lif(LifConfig::default().with_max_spike_level(2))
-                .with_bitlinear_all(true)
-                .with_tie_embeddings(true)
-                .with_hybrid(HybridLayerConfig {
-                    ttt_layers: vec![1],
-                    swa_layers: vec![2],
-                    swa_window: 16,
-                    swa_q_heads: 4,
-                    swa_kv_heads: 2,
-                    rope_theta: 10_000.0,
-                    ttt_heads: 4,
-                    ttt_chunk_size: 8,
-                    ttt_ridge_lambda: 1.0,
-                }),
         ];
 
         for (case_idx, cfg) in cases.iter().enumerate() {

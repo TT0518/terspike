@@ -54,9 +54,9 @@ use snn_model::train_fast_ctx::{
 };
 use snn_model::{
     AmpPolicy, CpuProfileAccumulator, DecayDiagnosticsReport, FastPackedSpikingRwkv,
-    GpuPackedSpikingRwkv, HALF_LIFE_BUCKET_LABELS, HybridLayerConfig, ModelPreset,
-    PackedMemoryReport, PackedRwkvState, PackedSpikingRwkv, PrecisionMode, ScaleMemoryEstimate,
-    SpikingRwkv, SpikingRwkvConfig, VramEstimate,
+    GpuPackedSpikingRwkv, HALF_LIFE_BUCKET_LABELS, ModelPreset, PackedMemoryReport,
+    PackedRwkvState, PackedSpikingRwkv, PrecisionMode, ScaleMemoryEstimate, SpikingRwkv,
+    SpikingRwkvConfig, VramEstimate,
 };
 
 use crate::data::{
@@ -805,73 +805,6 @@ pub struct CliArgs {
     #[arg(long)]
     pub diagnose_json: Option<PathBuf>,
 
-    /// Comma-separated 0-based layer indices whose `TimeMix` is grafted with GQA Sliding Window
-    /// Attention (`HybridSwaTimeMix`, e.g. `19,21`).
-    #[arg(long)]
-    pub graft_swa: Option<String>,
-
-    /// Comma-separated 0-based layer indices whose `TimeMix` is grafted with Woodbury TTT-Linear
-    /// (`TttLinearTimeMix`, e.g. `6,13`).
-    #[arg(long)]
-    pub graft_ttt: Option<String>,
-
-    /// Shorthand preset for TerSpike v2 500M Hybrid Grafting (`ttt=[6, 13], swa=[19, 21],
-    /// window=512, q_heads=10, kv_heads=2, ttt_heads=10, chunk=16, ridge=1.0`).
-    #[arg(long, default_value_t = false)]
-    pub graft_hybrid_500m: bool,
-
-    /// Zero-initialize output projection (`o_proj`) of newly grafted SWA/TTT layers for smooth
-    /// residual grafting (enabled by default; pass `--no-graft-zero-init` or
-    /// `--graft-zero-init=false` to keep random initialization).
-    #[arg(
-        long,
-        default_value_t = true,
-        num_args = 0..=1,
-        default_missing_value = "true",
-        action = clap::ArgAction::Set,
-        overrides_with = "no_graft_zero_init"
-    )]
-    pub graft_zero_init: bool,
-
-    /// Disable zero-initialization of newly grafted SWA/TTT `o_proj` weights.
-    #[arg(long, default_value_t = false, overrides_with = "graft_zero_init")]
-    pub no_graft_zero_init: bool,
-
-    /// Freeze all non-grafted backbone parameters (`embed`, `lm_head`, `ln_out`, all `channel_mix`
-    /// & `ln2`, and untouched RWKV `time_mix` + `ln1`), training only grafted SWA/TTT layers and
-    /// their `ln1` (Stage 1 warmup; requires hybrid layers to be enabled).
-    #[arg(long, default_value_t = false)]
-    pub freeze_backbone: bool,
-
-    /// Explicitly ensure all parameters are trainable (`require_grad = true`) on `--resume` or
-    /// `--finetune` (Stage 2 full alignment; mutually exclusive with `--freeze-backbone`).
-    #[arg(long, default_value_t = false)]
-    pub unfreeze_all: bool,
-
-    /// Sliding attention window size `W` for grafted SWA layers (default `512`).
-    #[arg(long, default_value_t = 512)]
-    pub swa_window: usize,
-
-    /// Number of query heads for grafted SWA layers (default `10`).
-    #[arg(long, default_value_t = 10)]
-    pub swa_q_heads: usize,
-
-    /// Number of key/value heads for grafted SWA GQA layers (default `2`).
-    #[arg(long, default_value_t = 2)]
-    pub swa_kv_heads: usize,
-
-    /// Number of heads for grafted Woodbury TTT-Linear layers (default `10`).
-    #[arg(long, default_value_t = 10)]
-    pub ttt_heads: usize,
-
-    /// Chunk size `C` for grafted Woodbury TTT-Linear chunk-parallel training (default `16`).
-    #[arg(long, default_value_t = 16)]
-    pub ttt_chunk_size: usize,
-
-    /// Implicit ridge regularization `lambda` for grafted Woodbury TTT-Linear (default `1.0`).
-    #[arg(long, default_value_t = 1.0)]
-    pub ttt_ridge: f32,
-
     /// Enable TerSpike v2 Autonomous Growth / Biphasic Sleep (NREM <-> REM) controller.
     #[arg(long, default_value_t = false)]
     pub sleep_cycle: bool,
@@ -945,50 +878,6 @@ pub struct CliArgs {
     pub sleep_aux_jsonl: Option<PathBuf>,
 }
 
-/// Parses comma-separated 0-based layer indices (e.g. `"6,13"` or `"19,21"`) for `--graft-ttt` /
-/// `--graft-swa`, rejecting empty entries, non-integers, and duplicate indices.
-pub fn parse_layer_indices(raw: &str, flag_name: &str) -> Result<Vec<usize>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!("{flag_name} must not be empty (expected comma-separated 0-based layer indices, e.g. '19,21')");
-    }
-    let mut indices = Vec::new();
-    for part in trimmed.split(',') {
-        let token = part.trim();
-        if token.is_empty() {
-            bail!("invalid empty entry in {flag_name} '{raw}'");
-        }
-        let idx: usize = token.parse().with_context(|| {
-            format!("invalid layer index '{token}' in {flag_name} '{raw}' (expected non-negative integer)")
-        })?;
-        if indices.contains(&idx) {
-            bail!("duplicate layer index {idx} in {flag_name} '{raw}'");
-        }
-        indices.push(idx);
-    }
-    indices.sort_unstable();
-    Ok(indices)
-}
-
-/// Formats a concise one-line summary of [`HybridLayerConfig`] for CLI banners.
-pub(crate) fn format_hybrid_summary(hybrid: &HybridLayerConfig) -> String {
-    if !hybrid.is_enabled() {
-        "off".to_string()
-    } else {
-        format!(
-            "ttt={:?}(H={},C={},lam={}) swa={:?}(W={},Q={},KV={})",
-            hybrid.ttt_layers,
-            hybrid.ttt_heads,
-            hybrid.ttt_chunk_size,
-            hybrid.ttt_ridge_lambda,
-            hybrid.swa_layers,
-            hybrid.swa_window,
-            hybrid.swa_q_heads,
-            hybrid.swa_kv_heads,
-        )
-    }
-}
-
 impl CliArgs {
     /// Returns whether Semantic Salience Auto-Pinning is enabled for Prefill.
     pub fn auto_salience_enabled(&self) -> bool {
@@ -1020,63 +909,6 @@ impl CliArgs {
     /// Returns whether GPU-side BF16 wire compression (`numel > 4096`) is enabled for Sync-DDP.
     pub fn ddp_bf16_sync_enabled(&self) -> bool {
         self.ddp_bf16_sync && !self.no_ddp_bf16_sync
-    }
-
-    /// Returns whether zero-initialization of newly grafted SWA/TTT `o_proj` weights is enabled.
-    pub fn graft_zero_init_enabled(&self) -> bool {
-        self.graft_zero_init && !self.no_graft_zero_init
-    }
-
-    /// Returns `true` if any hybrid grafting flag (`--graft-hybrid-500m`, `--graft-ttt`, `--graft-swa`) was passed.
-    pub fn has_graft_request(&self) -> bool {
-        self.graft_hybrid_500m || self.graft_ttt.is_some() || self.graft_swa.is_some()
-    }
-
-    /// Builds and validates an optional [`HybridLayerConfig`] from CLI grafting flags against
-    /// `(n_layers, d_model)`. Returns `Ok(None)` when no grafting flags were passed.
-    pub fn build_hybrid_config(
-        &self,
-        n_layers: usize,
-        d_model: usize,
-    ) -> Result<Option<HybridLayerConfig>> {
-        if !self.has_graft_request() {
-            return Ok(None);
-        }
-        let mut cfg = if self.graft_hybrid_500m {
-            HybridLayerConfig::preset_500m()
-        } else {
-            HybridLayerConfig::default()
-        };
-        if let Some(raw) = self.graft_ttt.as_deref() {
-            cfg.ttt_layers = parse_layer_indices(raw, "--graft-ttt")?;
-        }
-        if let Some(raw) = self.graft_swa.as_deref() {
-            cfg.swa_layers = parse_layer_indices(raw, "--graft-swa")?;
-        }
-        cfg.swa_window = self.swa_window;
-        cfg.swa_q_heads = self.swa_q_heads;
-        cfg.swa_kv_heads = self.swa_kv_heads;
-        cfg.ttt_heads = self.ttt_heads;
-        cfg.ttt_chunk_size = self.ttt_chunk_size;
-        cfg.ttt_ridge_lambda = self.ttt_ridge;
-
-        cfg.try_validate(n_layers, d_model)
-            .map_err(|err| anyhow::anyhow!("invalid hybrid grafting configuration: {err}"))?;
-        Ok(Some(cfg))
-    }
-
-    /// Validates `--freeze-backbone` / `--unfreeze-all` compatibility with whether the model has
-    /// hybrid layers enabled.
-    pub fn validate_freeze_flags(&self, hybrid_enabled: bool) -> Result<()> {
-        if self.freeze_backbone && self.unfreeze_all {
-            bail!("--freeze-backbone and --unfreeze-all are mutually exclusive; specify only one");
-        }
-        if self.freeze_backbone && !hybrid_enabled {
-            bail!(
-                "--freeze-backbone requires hybrid layers to be enabled (pass --graft-ttt / --graft-swa / --graft-hybrid-500m or load a hybrid checkpoint)"
-            );
-        }
-        Ok(())
     }
 
     /// Resolves `d_model` with precedence: explicit `--d-model` > `--preset` > legacy default `256`.
@@ -1228,10 +1060,6 @@ impl CliArgs {
             .with_max_spike_level(max_spike_level)
             .with_bipolar(self.bipolar);
 
-        let hybrid_cfg = self
-            .build_hybrid_config(n_layers, d_model)?
-            .unwrap_or_default();
-
         let cfg = SpikingRwkvConfig::new(vocab_size, d_model, n_layers)
             .with_ffn_mult(ffn_mult)
             .with_lif(lif)
@@ -1244,8 +1072,7 @@ impl CliArgs {
             .with_grad_checkpoint(self.grad_checkpoint)
             .with_dense_baseline(self.dense_rwkv)
             .with_anchored_decay(self.resolved_anchored_decay())
-            .with_precision(precision)
-            .with_hybrid(hybrid_cfg);
+            .with_precision(precision);
         cfg.validate();
         Ok(cfg)
     }
@@ -1694,7 +1521,7 @@ pub fn run_export_packed(args: &CliArgs) -> Result<PackedMemoryReport> {
     let (device, backend_name) = select_inference_device();
     let (model, ckpt_cfg) = load_checkpoint(&args.ckpt_dir, &device)?;
     println!(
-        "snn-cli export-packed | backend={} | d_model={} n_layers={} ffn_mult={} | bitlinear(v={}, o={}) bitlinear_all={} | dynamic_decay={} (rank={}) tie_embeddings={} anchored_decay={} | hybrid={}",
+        "snn-cli export-packed | backend={} | d_model={} n_layers={} ffn_mult={} | bitlinear(v={}, o={}) bitlinear_all={} | dynamic_decay={} (rank={}) tie_embeddings={} anchored_decay={}",
         backend_name,
         ckpt_cfg.model.d_model,
         ckpt_cfg.model.n_layers,
@@ -1706,7 +1533,6 @@ pub fn run_export_packed(args: &CliArgs) -> Result<PackedMemoryReport> {
         ckpt_cfg.model.decay_lora_rank,
         ckpt_cfg.model.tie_embeddings,
         ckpt_cfg.model.anchored_decay,
-        format_hybrid_summary(&ckpt_cfg.model.hybrid),
     );
     let packed = model.into_packed_inference();
     export_packed_checkpoint(&packed, export_path)
@@ -2704,9 +2530,6 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
     if args.resume && args.finetune.is_some() {
         bail!("--resume and --finetune are mutually exclusive; specify only one");
     }
-    if args.freeze_backbone && args.unfreeze_all {
-        bail!("--freeze-backbone and --unfreeze-all are mutually exclusive; specify only one");
-    }
     if args.ce_chunk_tokens == 0 {
         bail!("--ce-chunk-tokens must be >= 1");
     }
@@ -2759,14 +2582,6 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
         if let Some(mode) = precision_override {
             model_cfg.mixed_precision_bf16 = mode.is_bf16();
         }
-        if let Some(req_hybrid) = args.build_hybrid_config(model_cfg.n_layers, model_cfg.d_model)?
-            && req_hybrid != model_cfg.hybrid
-        {
-            bail!(
-                "cannot graft new hybrid layers during --resume; use --finetune <ckpt_dir> with --graft-ttt / --graft-swa / --graft-hybrid-500m instead"
-            );
-        }
-        args.validate_freeze_flags(model_cfg.hybrid.is_enabled())?;
         model_cfg.validate();
         let train_device = if model_cfg.grad_checkpoint {
             eval_device.clone().autodiff().gradient_checkpointing()
@@ -2781,25 +2596,6 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
             model_cfg = model.config().clone();
             println!(
                 "[anchored-decay] migrated legacy time_decay_raw -> base_w_c + delta (zero output discontinuity)"
-            );
-        }
-        if args.freeze_backbone {
-            model = model.freeze_non_grafted_layers();
-            let (trainable, frozen) = model.trainable_param_counts();
-            let total = trainable + frozen;
-            let pct = if total > 0 {
-                (trainable as f64) * 100.0 / (total as f64)
-            } else {
-                0.0
-            };
-            println!(
-                "[hybrid-freeze] backbone frozen | trainable={trainable} ({pct:.2}%) frozen={frozen} total={total}"
-            );
-        } else if args.unfreeze_all {
-            model = model.unfreeze_all_layers();
-            let (trainable, frozen) = model.trainable_param_counts();
-            println!(
-                "[hybrid-unfreeze] all parameters trainable | trainable={trainable} frozen={frozen}"
             );
         }
         let target_step = completed_steps + args.steps;
@@ -2841,11 +2637,6 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
         if let Some(mode) = precision_override {
             model_cfg.mixed_precision_bf16 = mode.is_bf16();
         }
-        let requested_hybrid = args.build_hybrid_config(model_cfg.n_layers, model_cfg.d_model)?;
-        let final_hybrid_enabled = requested_hybrid
-            .as_ref()
-            .map_or(model_cfg.hybrid.is_enabled(), HybridLayerConfig::is_enabled);
-        args.validate_freeze_flags(final_hybrid_enabled)?;
         model_cfg.validate();
         let train_device = if model_cfg.grad_checkpoint {
             eval_device.clone().autodiff().gradient_checkpointing()
@@ -2860,36 +2651,6 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
             model_cfg = model.config().clone();
             println!(
                 "[anchored-decay] migrated legacy time_decay_raw -> base_w_c + delta (zero output discontinuity)"
-            );
-        }
-        if let Some(hybrid_cfg) = requested_hybrid
-            && model_cfg.hybrid != hybrid_cfg
-        {
-            let zero_init = args.graft_zero_init_enabled();
-            model = model.graft_hybrid_layers(hybrid_cfg, zero_init, &train_device);
-            model_cfg = model.config().clone();
-            println!(
-                "[hybrid-graft] replaced ttt={:?} swa={:?} zero_init={}",
-                model_cfg.hybrid.ttt_layers, model_cfg.hybrid.swa_layers, zero_init
-            );
-        }
-        if args.freeze_backbone {
-            model = model.freeze_non_grafted_layers();
-            let (trainable, frozen) = model.trainable_param_counts();
-            let total = trainable + frozen;
-            let pct = if total > 0 {
-                (trainable as f64) * 100.0 / (total as f64)
-            } else {
-                0.0
-            };
-            println!(
-                "[hybrid-freeze] backbone frozen | trainable={trainable} ({pct:.2}%) frozen={frozen} total={total}"
-            );
-        } else if args.unfreeze_all {
-            model = model.unfreeze_all_layers();
-            let (trainable, frozen) = model.trainable_param_counts();
-            println!(
-                "[hybrid-unfreeze] all parameters trainable | trainable={trainable} frozen={frozen}"
             );
         }
         let banner = format!(
@@ -2912,33 +2673,13 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
         let tokenizer = TextTokenizer::from_optional_file(args.tokenizer.as_deref())?;
         let precision = precision_override.unwrap_or(PrecisionMode::Fp32);
         let model_cfg = args.build_model_config(tokenizer.vocab_size(), precision)?;
-        args.validate_freeze_flags(model_cfg.hybrid.is_enabled())?;
         let train_device = if model_cfg.grad_checkpoint {
             eval_device.clone().autodiff().gradient_checkpointing()
         } else {
             eval_device.clone().autodiff()
         };
         train_device.seed(args.seed);
-        let mut model = model_cfg.init(&train_device);
-        if args.freeze_backbone {
-            model = model.freeze_non_grafted_layers();
-            let (trainable, frozen) = model.trainable_param_counts();
-            let total = trainable + frozen;
-            let pct = if total > 0 {
-                (trainable as f64) * 100.0 / (total as f64)
-            } else {
-                0.0
-            };
-            println!(
-                "[hybrid-freeze] backbone frozen | trainable={trainable} ({pct:.2}%) frozen={frozen} total={total}"
-            );
-        } else if args.unfreeze_all {
-            model = model.unfreeze_all_layers();
-            let (trainable, frozen) = model.trainable_param_counts();
-            println!(
-                "[hybrid-unfreeze] all parameters trainable | trainable={trainable} frozen={frozen}"
-            );
-        }
+        let model = model_cfg.init(&train_device);
         (
             tokenizer,
             model_cfg,
@@ -3100,13 +2841,12 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
     log_amp_policy_warning(amp_policy, backend_name);
 
     println!(
-        "model: d_model={} n_layers={} ffn_mult={} params={} | precision={} | hybrid={} | dense_rwkv={} bitlinear(v={}, o={}) bitlinear_all={} | dynamic_decay={} (rank={}) tie_embeddings={} grad_checkpoint={} anchored_decay={} | lif(beta={}, v_th={}, D={}, hard_reset={}) bipolar={} | lr={} (sched={}, warmup={}, min_ratio={}{})",
+        "model: d_model={} n_layers={} ffn_mult={} params={} | precision={} | dense_rwkv={} bitlinear(v={}, o={}) bitlinear_all={} | dynamic_decay={} (rank={}) tie_embeddings={} grad_checkpoint={} anchored_decay={} | lif(beta={}, v_th={}, D={}, hard_reset={}) bipolar={} | lr={} (sched={}, warmup={}, min_ratio={}{})",
         model_cfg.d_model,
         model_cfg.n_layers,
         model_cfg.ffn_mult,
         model.num_params(),
         amp_policy.label(),
-        format_hybrid_summary(&model_cfg.hybrid),
         model_cfg.use_dense_baseline,
         model_cfg.use_bitlinear_v_proj,
         model_cfg.use_bitlinear_o_proj,
@@ -6363,11 +6103,7 @@ snn-harness --load-packed model.snnp{tok_arg} --port 8080\n\
         } else {
             ""
         },
-        snnp_magic = if cfg.hybrid.is_enabled() {
-            "SNNP0003"
-        } else {
-            "SNNP0002"
-        },
+        snnp_magic = "SNNP0002",
     );
 
     let readme_path = out_dir.join("README.md");
@@ -6590,19 +6326,6 @@ mod tests {
             bench_iters: 100,
             diagnose_decay: false,
             diagnose_json: None,
-            graft_swa: None,
-            graft_ttt: None,
-            graft_hybrid_500m: false,
-            graft_zero_init: true,
-            no_graft_zero_init: false,
-            freeze_backbone: false,
-            unfreeze_all: false,
-            swa_window: 512,
-            swa_q_heads: 10,
-            swa_kv_heads: 2,
-            ttt_heads: 10,
-            ttt_chunk_size: 16,
-            ttt_ridge: 1.0,
             sleep_cycle: false,
             sleep_max_params: 80_000_000,
             sleep_max_layers: 24,
@@ -8979,243 +8702,6 @@ mod tests {
         assert!(out_str.contains("cpu-fast("));
         assert!(out_str.contains("CPU 1-Token Profile"));
         assert!(out_str.contains("[salience]"));
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn hybrid_graft_cli_parsing_validation_and_500m_dry_run_vram() {
-        // 1. Default zero-init is true; `--no-graft-zero-init` and `--graft-zero-init=false` override it
-        let defaults = CliArgs::try_parse_from(["snn-cli"]).expect("parse default args");
-        assert!(defaults.graft_zero_init_enabled());
-        assert!(!defaults.has_graft_request());
-        assert!(!defaults.freeze_backbone);
-        assert!(!defaults.unfreeze_all);
-        assert_eq!(defaults.swa_window, 512);
-        assert_eq!(defaults.swa_q_heads, 10);
-        assert_eq!(defaults.swa_kv_heads, 2);
-        assert_eq!(defaults.ttt_heads, 10);
-        assert_eq!(defaults.ttt_chunk_size, 16);
-        assert!((defaults.ttt_ridge - 1.0).abs() < 1e-6);
-
-        let no_zi = CliArgs::try_parse_from(["snn-cli", "--no-graft-zero-init"]).unwrap();
-        assert!(!no_zi.graft_zero_init_enabled());
-        let zi_false = CliArgs::try_parse_from(["snn-cli", "--graft-zero-init=false"]).unwrap();
-        assert!(!zi_false.graft_zero_init_enabled());
-        let zi_re_on = CliArgs::try_parse_from([
-            "snn-cli",
-            "--no-graft-zero-init",
-            "--graft-zero-init",
-        ])
-        .unwrap();
-        assert!(zi_re_on.graft_zero_init_enabled());
-
-        // 2. Explicit `--graft-ttt` + `--graft-swa` + tuning overrides + `--freeze-backbone`
-        let custom = CliArgs::try_parse_from([
-            "snn-cli",
-            "--d-model",
-            "32",
-            "--n-layers",
-            "4",
-            "--graft-ttt",
-            "1",
-            "--graft-swa",
-            "3",
-            "--swa-window",
-            "16",
-            "--swa-q-heads",
-            "4",
-            "--swa-kv-heads",
-            "2",
-            "--ttt-heads",
-            "4",
-            "--ttt-chunk-size",
-            "4",
-            "--ttt-ridge",
-            "0.5",
-            "--freeze-backbone",
-        ])
-        .unwrap();
-        assert!(custom.has_graft_request());
-        assert!(custom.freeze_backbone);
-        let h_cfg = custom
-            .build_hybrid_config(4, 32)
-            .expect("valid custom hybrid config")
-            .expect("hybrid config must be Some");
-        assert_eq!(h_cfg.ttt_layers, vec![1]);
-        assert_eq!(h_cfg.swa_layers, vec![3]);
-        assert_eq!(h_cfg.swa_window, 16);
-        assert_eq!(h_cfg.swa_q_heads, 4);
-        assert_eq!(h_cfg.swa_kv_heads, 2);
-        assert_eq!(h_cfg.ttt_heads, 4);
-        assert_eq!(h_cfg.ttt_chunk_size, 4);
-        assert!((h_cfg.ttt_ridge_lambda - 0.5).abs() < 1e-6);
-        assert!(custom.validate_freeze_flags(true).is_ok());
-
-        // 3. Reject `--freeze-backbone` when hybrid is NOT enabled, and reject `--freeze-backbone` + `--unfreeze-all`
-        let freeze_only = CliArgs::try_parse_from(["snn-cli", "--freeze-backbone"]).unwrap();
-        let err_no_hybrid = freeze_only.validate_freeze_flags(false).unwrap_err().to_string();
-        assert!(err_no_hybrid.contains("--freeze-backbone"));
-
-        let conflict = CliArgs::try_parse_from([
-            "snn-cli",
-            "--graft-hybrid-500m",
-            "--freeze-backbone",
-            "--unfreeze-all",
-        ])
-        .unwrap();
-        let err_conflict = conflict.validate_freeze_flags(true).unwrap_err().to_string();
-        assert!(err_conflict.contains("mutually exclusive"));
-
-        // 4. Reject invalid CSV, duplicates, out-of-bounds, and TTT/SWA overlap
-        assert!(parse_layer_indices("", "--graft-swa").is_err());
-        assert!(parse_layer_indices("1,,2", "--graft-swa").is_err());
-        assert!(parse_layer_indices("-1", "--graft-swa").is_err());
-        assert!(parse_layer_indices("abc", "--graft-ttt").is_err());
-        assert!(parse_layer_indices("2,2", "--graft-ttt").is_err());
-
-        let oob = CliArgs::try_parse_from([
-            "snn-cli",
-            "--graft-swa",
-            "4",
-            "--swa-q-heads",
-            "4",
-            "--swa-kv-heads",
-            "2",
-        ])
-        .unwrap();
-        assert!(oob.build_hybrid_config(4, 32).is_err());
-
-        let overlap = CliArgs::try_parse_from([
-            "snn-cli",
-            "--graft-ttt",
-            "1,2",
-            "--graft-swa",
-            "2,3",
-            "--swa-q-heads",
-            "4",
-            "--swa-kv-heads",
-            "2",
-            "--ttt-heads",
-            "4",
-        ])
-        .unwrap();
-        let err_overlap = overlap.build_hybrid_config(4, 32).unwrap_err().to_string();
-        assert!(
-            err_overlap.contains("both"),
-            "expected overlap error, got: {err_overlap}"
-        );
-
-        // 5. `--preset 500m --graft-hybrid-500m --bf16 --grad-checkpoint --dry-run-vram`
-        let hybrid_500m = CliArgs::try_parse_from([
-            "snn-cli",
-            "--preset",
-            "500m",
-            "--graft-hybrid-500m",
-            "--bf16",
-            "--grad-checkpoint",
-            "--dry-run-vram",
-        ])
-        .unwrap();
-        let est = run_dry_run_vram(&hybrid_500m).expect("hybrid 500m dry-run-vram must succeed");
-        assert!(est.config.hybrid.is_enabled());
-        assert_eq!(est.config.hybrid.ttt_layers, vec![6, 13]);
-        assert_eq!(est.config.hybrid.swa_layers, vec![19, 21]);
-        assert_eq!(est.config.hybrid.swa_window, 512);
-        assert_eq!(est.config.hybrid.swa_q_heads, 10);
-        assert_eq!(est.config.hybrid.swa_kv_heads, 2);
-        assert_eq!(est.config.hybrid.ttt_heads, 10);
-        assert_eq!(est.config.hybrid.ttt_chunk_size, 16);
-        // Analytical Hybrid 500M specs (~487.9M params, ~89-91% ternary, O(1) state ~2.5-3.2 MiB)
-        assert!(
-            est.params.total_params >= 480_000_000 && est.params.total_params <= 493_000_000,
-            "unexpected hybrid 500M total_params={}",
-            est.params.total_params
-        );
-        let ternary_ratio = est.params.ternary_ratio();
-        assert!(
-            (0.88..=0.92).contains(&ternary_ratio),
-            "unexpected hybrid 500M ternary_ratio={ternary_ratio:.4}"
-        );
-        let state_mib = (est.inference.rwkv_state_o1_bytes as f64) / (1024.0 * 1024.0);
-        assert!(
-            (2.4..=3.2).contains(&state_mib),
-            "unexpected hybrid 500M state_mib={state_mib:.3}"
-        );
-        assert_eq!(est.inference.state_swa_kv_bytes, 1024 * 1024);
-        assert!(est.inference.state_ttt_fast_w_bytes > 0);
-        assert_eq!(est.gpu_verdicts[0].status, snn_model::GpuFitStatus::Ok);
-    }
-
-    #[test]
-    fn hybrid_finetune_graft_freeze_and_resume_reject_non_hybrid_freeze() {
-        let tmp = unique_temp_dir("hybrid_freeze_unit");
-        let corpus_path = tmp.join("corpus.txt");
-        let ckpt_pure = tmp.join("ckpt_pure");
-        let ckpt_graft = tmp.join("ckpt_graft");
-
-        let corpus = "Hybrid TTT-Linear and SWA grafting warmup test corpus!\n".repeat(24);
-        fs::write(&corpus_path, &corpus).expect("write corpus");
-
-        // 1. Fresh run with `--freeze-backbone` on pure RWKV must be rejected
-        let mut bad_fresh = base_args(ckpt_pure.clone());
-        bad_fresh.data = Some(corpus_path.clone());
-        bad_fresh.freeze_backbone = true;
-        assert!(
-            run_train(&bad_fresh).is_err(),
-            "--freeze-backbone on non-hybrid fresh run must fail"
-        );
-
-        // 2. Train pure 4-layer RWKV
-        let mut pure_args = base_args(ckpt_pure.clone());
-        pure_args.data = Some(corpus_path.clone());
-        pure_args.d_model = Some(32);
-        pure_args.n_layers = Some(4);
-        pure_args.ffn_mult = Some(2);
-        pure_args.bitlinear_all = Some(true);
-        pure_args.steps = 2;
-        run_train(&pure_args).expect("pure RWKV train must succeed");
-
-        // 3. `--finetune` with `--freeze-backbone` WITHOUT grafting on pure RWKV must fail
-        let mut bad_ft = base_args(ckpt_graft.clone());
-        bad_ft.finetune = Some(ckpt_pure.clone());
-        bad_ft.data = Some(corpus_path.clone());
-        bad_ft.freeze_backbone = true;
-        assert!(
-            run_train(&bad_ft).is_err(),
-            "--freeze-backbone on pure RWKV finetune without --graft-* must fail"
-        );
-
-        // 4. `--finetune` with `--graft-ttt 1 --graft-swa 3 --freeze-backbone` succeeds
-        let mut ft_args = base_args(ckpt_graft.clone());
-        ft_args.finetune = Some(ckpt_pure);
-        ft_args.data = Some(corpus_path.clone());
-        ft_args.steps = 2;
-        ft_args.graft_ttt = Some("1".to_string());
-        ft_args.graft_swa = Some("3".to_string());
-        ft_args.swa_window = 16;
-        ft_args.swa_q_heads = 4;
-        ft_args.swa_kv_heads = 2;
-        ft_args.ttt_heads = 4;
-        ft_args.ttt_chunk_size = 4;
-        ft_args.freeze_backbone = true;
-        let ft_sum = run_train(&ft_args).expect("hybrid graft finetune with freeze must succeed");
-        assert_eq!(ft_sum.steps_completed, 2);
-        assert!(ft_sum.final_train_loss.is_finite());
-
-        let grafted_cfg = load_checkpoint_config(&ckpt_graft).expect("load grafted config.json");
-        assert_eq!(grafted_cfg.model.hybrid.ttt_layers, vec![1]);
-        assert_eq!(grafted_cfg.model.hybrid.swa_layers, vec![3]);
-
-        // 5. `--resume --unfreeze-all` inherits hybrid config cleanly and trains Stage 2
-        let mut resume_args = base_args(ckpt_graft.clone());
-        resume_args.resume = true;
-        resume_args.data = Some(corpus_path);
-        resume_args.steps = 1;
-        resume_args.unfreeze_all = true;
-        let res_sum = run_train(&resume_args).expect("hybrid resume with --unfreeze-all must succeed");
-        assert_eq!(res_sum.steps_completed, 3);
-        assert!(res_sum.final_train_loss.is_finite());
 
         let _ = fs::remove_dir_all(&tmp);
     }

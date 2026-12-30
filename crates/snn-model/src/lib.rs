@@ -11,8 +11,6 @@
 pub mod bit_linear;
 pub mod cpu_fast_engine;
 pub mod gpu_fast_engine;
-pub mod hybrid_swa;
-pub mod hybrid_ttt;
 pub mod presets;
 pub mod topology;
 pub mod train_fast_ctx;
@@ -22,8 +20,6 @@ pub use bit_linear::{
     Int8BitLinearConfig, PackedBitLinear, PackedInt8BitLinear,
 };
 pub use cpu_fast_engine::{CpuProfileAccumulator, CpuStepProfile, FastPackedSpikingRwkv};
-pub use hybrid_swa::{HybridSwaTimeMix, SwaLayerState, bf16_bits_to_f32, f32_to_bf16_bits};
-pub use hybrid_ttt::{TttLayerState, TttLinearTimeMix};
 pub use presets::{
     BITPLANE_CHANNEL_ALIGN, FastVramOptions, GpuFitStatus, InferenceFootprint, ModelPreset,
     ModelPresetSpec, PRESET_MAX_SPIKE_LEVEL, PRESET_VOCAB_SIZE, ParamBreakdown, TargetGpuVerdict,
@@ -42,7 +38,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use burn::module::{Module, ModuleMapper, ModuleVisitor, Param, ParamId};
+use burn::module::{Module, Param, ParamId};
 use burn::nn::{
     Embedding, EmbeddingConfig, Initializer, LayerNorm, LayerNormConfig, Linear, LinearConfig,
 };
@@ -50,8 +46,6 @@ use burn::optim::{GradientsAccumulator, GradientsParams};
 use burn::prelude::*;
 use burn::tensor::FloatDType;
 use burn::tensor::activation::{relu, sigmoid, silu};
-use hybrid_swa::{PackedSwaTimeMix, compute_rope_inv_freq};
-use hybrid_ttt::PackedTttTimeMix;
 use serde::{Deserialize, Serialize};
 use snn_core::{LifConfig, effective_synapse_rate, firing_rate_tensor, lif_step};
 use snn_kernels::{
@@ -68,11 +62,6 @@ pub const SNNP_MAGIC_V1: &[u8; 8] = b"SNNP0001";
 /// pure-RWKV models, supporting optional dynamic decay LoRA weights and tied embeddings.
 pub const SNNP_MAGIC_V2: &[u8; 8] = b"SNNP0002";
 
-/// Binary magic header (`"SNNP0003"`) written by [`PackedSpikingRwkv::save_packed`] when
-/// [`HybridLayerConfig::is_enabled`] is `true` (per-block `TimeMixKind` dispatch with BF16
-/// SWA/TTT linear projections and FP32 norms/`w_init`).
-pub const SNNP_MAGIC_V3: &[u8; 8] = b"SNNP0003";
-
 /// Current default pure-RWKV binary magic header (`"SNNP0002"`).
 pub const SNNP_MAGIC: &[u8; 8] = SNNP_MAGIC_V2;
 
@@ -86,236 +75,6 @@ fn default_true() -> bool {
 
 fn default_decay_lora_rank() -> usize {
     64
-}
-
-fn default_swa_window() -> usize {
-    512
-}
-
-fn default_swa_q_heads() -> usize {
-    10
-}
-
-fn default_swa_kv_heads() -> usize {
-    2
-}
-
-fn default_rope_theta() -> f32 {
-    10_000.0
-}
-
-fn default_ttt_heads() -> usize {
-    10
-}
-
-fn default_ttt_chunk_size() -> usize {
-    16
-}
-
-fn default_ttt_ridge_lambda() -> f32 {
-    1.0
-}
-
-/// TimeMix architecture kind for each residual block in [`SpikingRwkv`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TimeMixKind {
-    /// Standard Spiking-RWKV multiscale decay + LIF TimeMix.
-    Rwkv,
-    /// Grafted Grouped-Query Sliding Window Attention (GQA-SWA) with RoPE.
-    Swa,
-    /// Grafted Multi-Head TTT-Linear (Woodbury chunk-parallel / Sherman-Morrison).
-    Ttt,
-}
-
-/// Optional hybrid layer grafting configuration for [`SpikingRwkvConfig`].
-///
-/// Defaults to empty `ttt_layers` / `swa_layers` so all existing pure-RWKV configs and
-/// checkpoints deserialize and execute with 100% backward compatibility.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct HybridLayerConfig {
-    /// 0-based layer indices whose `TimeMix` is replaced with [`TttLinearTimeMix`].
-    #[serde(default)]
-    pub ttt_layers: Vec<usize>,
-    /// 0-based layer indices whose `TimeMix` is replaced with [`HybridSwaTimeMix`].
-    #[serde(default)]
-    pub swa_layers: Vec<usize>,
-    /// Sliding attention window size `W` for SWA layers (default `512`).
-    #[serde(default = "default_swa_window")]
-    pub swa_window: usize,
-    /// Number of query heads for SWA layers (default `10`; `d_model % swa_q_heads == 0`).
-    #[serde(default = "default_swa_q_heads")]
-    pub swa_q_heads: usize,
-    /// Number of key/value heads for SWA GQA (default `2`; `swa_q_heads % swa_kv_heads == 0`).
-    #[serde(default = "default_swa_kv_heads")]
-    pub swa_kv_heads: usize,
-    /// RoPE base frequency `theta` for SWA layers (default `10_000.0`).
-    #[serde(default = "default_rope_theta")]
-    pub rope_theta: f32,
-    /// Number of heads for TTT-Linear layers (default `10`; `d_model % ttt_heads == 0`).
-    #[serde(default = "default_ttt_heads")]
-    pub ttt_heads: usize,
-    /// Woodbury chunk size `C` for TTT-Linear training (default `16`).
-    #[serde(default = "default_ttt_chunk_size")]
-    pub ttt_chunk_size: usize,
-    /// Implicit ridge regularization parameter `lambda` for TTT-Linear (default `1.0`).
-    #[serde(default = "default_ttt_ridge_lambda")]
-    pub ttt_ridge_lambda: f32,
-}
-
-impl Default for HybridLayerConfig {
-    fn default() -> Self {
-        Self {
-            ttt_layers: Vec::new(),
-            swa_layers: Vec::new(),
-            swa_window: default_swa_window(),
-            swa_q_heads: default_swa_q_heads(),
-            swa_kv_heads: default_swa_kv_heads(),
-            rope_theta: default_rope_theta(),
-            ttt_heads: default_ttt_heads(),
-            ttt_chunk_size: default_ttt_chunk_size(),
-            ttt_ridge_lambda: default_ttt_ridge_lambda(),
-        }
-    }
-}
-
-impl HybridLayerConfig {
-    /// Returns `true` when at least one layer is configured as TTT-Linear or SWA.
-    #[inline]
-    pub fn is_enabled(&self) -> bool {
-        !self.ttt_layers.is_empty() || !self.swa_layers.is_empty()
-    }
-
-    /// Official TerSpike v2 500M hybrid grafting preset (`18 RWKV + 2 TTT + 2 SWA`):
-    /// `ttt_layers = [6, 13]`, `swa_layers = [19, 21]`, `W = 512`, `10Q/2KV`, `10 TTT heads`,
-    /// `chunk = 16`, `lambda = 1.0`.
-    pub fn preset_500m() -> Self {
-        Self {
-            ttt_layers: vec![6, 13],
-            swa_layers: vec![19, 21],
-            swa_window: 512,
-            swa_q_heads: 10,
-            swa_kv_heads: 2,
-            rope_theta: 10_000.0,
-            ttt_heads: 10,
-            ttt_chunk_size: 16,
-            ttt_ridge_lambda: 1.0,
-        }
-    }
-
-    /// Returns the [`TimeMixKind`] assigned to `layer_idx`.
-    #[inline]
-    pub fn layer_kind(&self, layer_idx: usize) -> TimeMixKind {
-        if self.swa_layers.contains(&layer_idx) {
-            TimeMixKind::Swa
-        } else if self.ttt_layers.contains(&layer_idx) {
-            TimeMixKind::Ttt
-        } else {
-            TimeMixKind::Rwkv
-        }
-    }
-
-    /// Validates all hybrid layer invariants against `(n_layers, d_model)`, returning a
-    /// descriptive error message on failure.
-    pub fn try_validate(&self, n_layers: usize, d_model: usize) -> Result<(), String> {
-        if !self.is_enabled() {
-            return Ok(());
-        }
-
-        // Check bounds & duplicates in ttt_layers
-        for (i, &idx) in self.ttt_layers.iter().enumerate() {
-            if idx >= n_layers {
-                return Err(format!(
-                    "hybrid ttt_layers index {idx} out of bounds for n_layers={n_layers}"
-                ));
-            }
-            if self.ttt_layers[..i].contains(&idx) {
-                return Err(format!("duplicate layer index {idx} in hybrid ttt_layers"));
-            }
-        }
-        // Check bounds, duplicates, and disjointness in swa_layers
-        for (i, &idx) in self.swa_layers.iter().enumerate() {
-            if idx >= n_layers {
-                return Err(format!(
-                    "hybrid swa_layers index {idx} out of bounds for n_layers={n_layers}"
-                ));
-            }
-            if self.swa_layers[..i].contains(&idx) {
-                return Err(format!("duplicate layer index {idx} in hybrid swa_layers"));
-            }
-            if self.ttt_layers.contains(&idx) {
-                return Err(format!(
-                    "layer index {idx} cannot appear in both ttt_layers and swa_layers"
-                ));
-            }
-        }
-
-        if !self.swa_layers.is_empty() {
-            if self.swa_window == 0 {
-                return Err("hybrid swa_window must be > 0".to_string());
-            }
-            if self.swa_q_heads == 0 {
-                return Err("hybrid swa_q_heads must be > 0".to_string());
-            }
-            if self.swa_kv_heads == 0 {
-                return Err("hybrid swa_kv_heads must be > 0".to_string());
-            }
-            if !d_model.is_multiple_of(self.swa_q_heads) {
-                return Err(format!(
-                    "d_model ({d_model}) must be divisible by swa_q_heads ({})",
-                    self.swa_q_heads
-                ));
-            }
-            let head_dim = d_model / self.swa_q_heads;
-            if !head_dim.is_multiple_of(2) {
-                return Err(format!(
-                    "SWA head_dim ({head_dim} = d_model / swa_q_heads) must be even for RoPE"
-                ));
-            }
-            if !self.swa_q_heads.is_multiple_of(self.swa_kv_heads) {
-                return Err(format!(
-                    "swa_q_heads ({}) must be divisible by swa_kv_heads ({})",
-                    self.swa_q_heads, self.swa_kv_heads
-                ));
-            }
-            if !self.rope_theta.is_finite() || self.rope_theta <= 0.0 {
-                return Err(format!(
-                    "hybrid rope_theta ({}) must be finite and > 0",
-                    self.rope_theta
-                ));
-            }
-        }
-
-        if !self.ttt_layers.is_empty() {
-            if self.ttt_heads == 0 {
-                return Err("hybrid ttt_heads must be > 0".to_string());
-            }
-            if !d_model.is_multiple_of(self.ttt_heads) {
-                return Err(format!(
-                    "d_model ({d_model}) must be divisible by ttt_heads ({})",
-                    self.ttt_heads
-                ));
-            }
-            if self.ttt_chunk_size == 0 {
-                return Err("hybrid ttt_chunk_size must be > 0".to_string());
-            }
-            if !self.ttt_ridge_lambda.is_finite() || self.ttt_ridge_lambda <= 0.0 {
-                return Err(format!(
-                    "hybrid ttt_ridge_lambda ({}) must be finite and > 0",
-                    self.ttt_ridge_lambda
-                ));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Validates all hybrid layer invariants against `(n_layers, d_model)`, panicking on error.
-    pub fn validate(&self, n_layers: usize, d_model: usize) {
-        if let Err(msg) = self.try_validate(n_layers, d_model) {
-            panic!("{msg}");
-        }
-    }
 }
 
 /// Compute precision mode for mixed-precision training and forward passes (Section 5 Autocast).
@@ -516,10 +275,6 @@ pub struct SpikingRwkvConfig {
     /// when constructed explicitly via `with_d_ffn_per_layer`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub d_ffn_per_layer: Option<Vec<usize>>,
-    /// Optional hybrid TTT-Linear + GQA SWA layer grafting configuration.
-    /// Defaults to disabled (empty `ttt_layers`/`swa_layers`) for 100% backward compatibility.
-    #[serde(default)]
-    pub hybrid: HybridLayerConfig,
 }
 
 impl Default for SpikingRwkvConfig {
@@ -548,7 +303,6 @@ impl SpikingRwkvConfig {
             anchored_decay: false,
             mixed_precision_bf16: false,
             d_ffn_per_layer: None,
-            hybrid: HybridLayerConfig::default(),
         }
     }
 
@@ -628,12 +382,6 @@ impl SpikingRwkvConfig {
     /// Sets the [`PrecisionMode`] (`Fp32` or `Bf16`).
     pub fn with_precision(mut self, mode: PrecisionMode) -> Self {
         self.mixed_precision_bf16 = mode.is_bf16();
-        self
-    }
-
-    /// Configures hybrid TTT-Linear + GQA SWA layers on this model config.
-    pub fn with_hybrid(mut self, hybrid: HybridLayerConfig) -> Self {
-        self.hybrid = hybrid;
         self
     }
 
@@ -741,10 +489,6 @@ impl SpikingRwkvConfig {
 
         let d_words = d.div_ceil(32);
 
-        let n_swa = self.hybrid.swa_layers.len() as u64;
-        let n_ttt = self.hybrid.ttt_layers.len() as u64;
-        let n_rwkv = l.saturating_sub(n_swa.saturating_add(n_ttt));
-
         // Embeddings, LM head (bias=false, skipped when tie_embeddings=true), and final LayerNorm (gamma + beta)
         let embed_params = v.saturating_mul(d);
         let lm_head_params = if self.tie_embeddings {
@@ -754,15 +498,14 @@ impl SpikingRwkvConfig {
         };
         let ln_out_params = 2u64.saturating_mul(d);
 
-        // Per-layer common (all L layers): ln1(2d) + ln2(2d) + chan_mix_{k,r}(2d) = 6d
-        let common_scalar_params = l.saturating_mul(6u64.saturating_mul(d));
-        // Per-RWKV-TimeMix scalar params: time_decay(d) + time_mix_{r,k,v}(3d) = 4d
-        let rwkv_scalar_params = n_rwkv.saturating_mul(4u64.saturating_mul(d));
+        // Per-layer scalar params (all L layers):
+        // ln1(2d) + ln2(2d) + time_decay(d) + time_mix_{r,k,v}(3d) + chan_mix_{k,r}(2d) = 10d
+        let scalar_params = l.saturating_mul(10u64.saturating_mul(d));
 
-        // Optional v2 dynamic decay LoRA params (RWKV layers only): time_mix_w(d) + decay_w1(d * rank) + decay_w2(rank * d)
+        // Optional v2 dynamic decay LoRA params: time_mix_w(d) + decay_w1(d * rank) + decay_w2(rank * d)
         let dynamic_decay_params = if self.use_dynamic_decay {
             let r = self.decay_lora_rank as u64;
-            n_rwkv.saturating_mul(
+            l.saturating_mul(
                 2u64.saturating_mul(d)
                     .saturating_mul(r)
                     .saturating_add(d),
@@ -777,33 +520,7 @@ impl SpikingRwkvConfig {
         let sum_ch_k_params = d.saturating_mul(sum_d_ffn);
         let sum_ch_r_params = l.saturating_mul(d.saturating_mul(d));
 
-        let swa_params = if n_swa > 0 {
-            let hd = d / (self.hybrid.swa_q_heads as u64);
-            let kv_dim = (self.hybrid.swa_kv_heads as u64).saturating_mul(hd);
-            let per_swa = 2u64
-                .saturating_mul(d)
-                .saturating_mul(d)
-                .saturating_add(2u64.saturating_mul(d).saturating_mul(kv_dim));
-            n_swa.saturating_mul(per_swa)
-        } else {
-            0
-        };
-
-        let ttt_params = if n_ttt > 0 {
-            let h = self.hybrid.ttt_heads as u64;
-            let hd = d / h;
-            let per_ttt = 4u64
-                .saturating_mul(d)
-                .saturating_mul(d)
-                .saturating_add(d.saturating_mul(h))
-                .saturating_add(h.saturating_mul(hd).saturating_mul(hd))
-                .saturating_add(2u64.saturating_mul(d));
-            n_ttt.saturating_mul(per_ttt)
-        } else {
-            0
-        };
-
-        let rwkv_tm_proj_params = n_rwkv.saturating_mul(o_proj_params.saturating_add(tm_rkv_params));
+        let tm_proj_params = l.saturating_mul(o_proj_params.saturating_add(tm_rkv_params));
         let ch_proj_params = sum_v_proj_ch_params
             .saturating_add(sum_ch_k_params)
             .saturating_add(sum_ch_r_params);
@@ -811,13 +528,10 @@ impl SpikingRwkvConfig {
         let total_params = embed_params
             .saturating_add(lm_head_params)
             .saturating_add(ln_out_params)
-            .saturating_add(common_scalar_params)
-            .saturating_add(rwkv_scalar_params)
+            .saturating_add(scalar_params)
             .saturating_add(dynamic_decay_params)
-            .saturating_add(rwkv_tm_proj_params)
-            .saturating_add(ch_proj_params)
-            .saturating_add(swa_params)
-            .saturating_add(ttt_params);
+            .saturating_add(tm_proj_params)
+            .saturating_add(ch_proj_params);
 
         let mut ternary_params = 0u64;
         let mut packed_ternary_bytes = 0u64;
@@ -831,9 +545,9 @@ impl SpikingRwkvConfig {
 
         if !self.use_dense_baseline {
             if self.use_bitlinear_o_proj {
-                ternary_params = ternary_params.saturating_add(n_rwkv.saturating_mul(o_proj_params));
+                ternary_params = ternary_params.saturating_add(l.saturating_mul(o_proj_params));
                 packed_ternary_bytes = packed_ternary_bytes
-                    .saturating_add(n_rwkv.saturating_mul(packed_bytes_for(d_words, d)));
+                    .saturating_add(l.saturating_mul(packed_bytes_for(d_words, d)));
             }
             if self.use_bitlinear_v_proj {
                 ternary_params = ternary_params.saturating_add(sum_v_proj_ch_params);
@@ -845,13 +559,12 @@ impl SpikingRwkvConfig {
             }
             if self.use_bitlinear_all {
                 ternary_params = ternary_params
-                    .saturating_add(n_rwkv.saturating_mul(tm_rkv_params))
+                    .saturating_add(l.saturating_mul(tm_rkv_params))
                     .saturating_add(sum_ch_k_params.saturating_add(sum_ch_r_params));
                 packed_ternary_bytes = packed_ternary_bytes
                     .saturating_add(
-                        n_rwkv.saturating_mul(3u64.saturating_mul(packed_bytes_for(d_words, d))),
-                    )
-                    .saturating_add(l.saturating_mul(packed_bytes_for(d_words, d)));
+                        l.saturating_mul(4u64.saturating_mul(packed_bytes_for(d_words, d))),
+                    );
                 for &d_ffn_l in &widths {
                     packed_ternary_bytes =
                         packed_ternary_bytes.saturating_add(packed_bytes_for(d_words, d_ffn_l));
@@ -869,39 +582,11 @@ impl SpikingRwkvConfig {
             1.0
         };
 
-        // O(1) recurrent state: RWKV TimeMix (3d FP32) + ChannelMix (L*d + sum(d_ffn[l]) FP32)
-        // + SWA Ring KV (2 * W * kv_h * d_h BF16) + TTT FastW (H * d_h^2 FP32).
-        let rwkv_tm_state = n_rwkv.saturating_mul(3u64.saturating_mul(d)).saturating_mul(4);
-        let chan_state = l
-            .saturating_mul(d)
+        // O(1) recurrent state: TimeMix (3*L*d FP32) + ChannelMix (L*d + sum(d_ffn[l]) FP32).
+        let state_bytes_o1 = l
+            .saturating_mul(4u64.saturating_mul(d))
             .saturating_add(sum_d_ffn)
             .saturating_mul(4);
-        let swa_state = if n_swa > 0 {
-            let hd = d / (self.hybrid.swa_q_heads as u64);
-            n_swa
-                .saturating_mul(2)
-                .saturating_mul(self.hybrid.swa_window as u64)
-                .saturating_mul(self.hybrid.swa_kv_heads as u64)
-                .saturating_mul(hd)
-                .saturating_mul(2)
-        } else {
-            0
-        };
-        let ttt_state = if n_ttt > 0 {
-            let h = self.hybrid.ttt_heads as u64;
-            let hd = d / h;
-            n_ttt
-                .saturating_mul(h)
-                .saturating_mul(hd)
-                .saturating_mul(hd)
-                .saturating_mul(4)
-        } else {
-            0
-        };
-        let state_bytes_o1 = rwkv_tm_state
-            .saturating_add(chan_state)
-            .saturating_add(swa_state)
-            .saturating_add(ttt_state);
 
         let transformer_kv_cache_fp16_bytes = self.transformer_kv_cache_bytes(context_len);
         let transformer_kv_cache_fp32_bytes = transformer_kv_cache_fp16_bytes.saturating_mul(2);
@@ -944,7 +629,6 @@ impl SpikingRwkvConfig {
             panic!("{msg}");
         }
         self.lif.validate();
-        self.hybrid.validate(self.n_layers, self.d_model);
     }
 
     /// Initializes a [`SpikingRwkv`] model on `device`.
@@ -2437,20 +2121,13 @@ impl SpikingChannelMix {
     }
 }
 
-/// Pre-LayerNorm residual Spiking-RWKV (or grafted SWA / TTT-Linear) block (`TimeMix` + `ChannelMix`).
-///
-/// Uses explicit `Option` slots so Burn's `SafetensorsStore` key paths (`blocks.i.time_mix.*`)
-/// remain 100% backward-compatible with all pure-RWKV checkpoints.
+/// Pre-LayerNorm residual Spiking-RWKV block (`TimeMix` + `ChannelMix`).
 #[derive(Module, Debug)]
 pub struct SpikingRwkvBlock {
     /// Pre-TimeMix LayerNorm.
     pub ln1: LayerNorm,
-    /// Spiking-RWKV TimeMix sub-layer (`Some` for RWKV layers, `None` for grafted SWA/TTT layers).
-    pub time_mix: Option<SpikingTimeMix>,
-    /// Grafted GQA Sliding Window Attention TimeMix sub-layer (`Some` for SWA layers).
-    pub swa_time_mix: Option<HybridSwaTimeMix>,
-    /// Grafted Multi-Head TTT-Linear TimeMix sub-layer (`Some` for TTT layers).
-    pub ttt_time_mix: Option<TttLinearTimeMix>,
+    /// Spiking-RWKV TimeMix sub-layer.
+    pub time_mix: SpikingTimeMix,
     /// Pre-ChannelMix LayerNorm.
     pub ln2: LayerNorm,
     /// Spiking ChannelMix sub-layer.
@@ -2462,8 +2139,8 @@ pub struct SpikingRwkvBlock {
 pub struct BlockOutput {
     /// Residual block output `[B, T, d_model]`.
     pub out: Tensor<3>,
-    /// Optional on-device `[1]` TimeMix firing rate (`Some` for RWKV layers, `None` for SWA/TTT).
-    pub time_fire_rate: Option<Tensor<1>>,
+    /// On-device `[1]` TimeMix firing rate.
+    pub time_fire_rate: Tensor<1>,
     /// On-device `[1]` ChannelMix firing rate.
     pub chan_fire_rate: Tensor<1>,
     /// Optional on-device `[1]` TimeMix ternary weight zero ratio.
@@ -2473,58 +2150,37 @@ pub struct BlockOutput {
 }
 
 impl SpikingRwkvBlock {
-    /// Initializes a pure-RWKV [`SpikingRwkvBlock`] (or layer 0 according to `config.hybrid`).
+    /// Initializes a [`SpikingRwkvBlock`] using layer 0 dimensions.
     pub fn new(config: &SpikingRwkvConfig, device: &Device) -> Self {
         Self::new_for_layer(config, 0, device)
     }
 
-    /// Initializes a [`SpikingRwkvBlock`] for `layer_idx`, dispatching `TimeMix` according to
-    /// `config.hybrid.layer_kind(layer_idx)` and ChannelMix width according to `config.d_ffn_for_layer(layer_idx)`.
+    /// Initializes a [`SpikingRwkvBlock`] for `layer_idx`, sizing ChannelMix width according to
+    /// `config.d_ffn_for_layer(layer_idx)`.
     pub fn new_for_layer(config: &SpikingRwkvConfig, layer_idx: usize, device: &Device) -> Self {
+        Self::new_rwkv_with_d_ffn(config, config.d_ffn_for_layer(layer_idx), device)
+    }
+
+    /// Initializes a pure-RWKV [`SpikingRwkvBlock`] with an explicit ChannelMix width `d_ffn`
+    /// (used by [`crate::topology::grow_depth`]).
+    pub(crate) fn new_rwkv_with_d_ffn(
+        config: &SpikingRwkvConfig,
+        d_ffn: usize,
+        device: &Device,
+    ) -> Self {
         let d_model = config.d_model;
-        let d_ffn = config.d_ffn_for_layer(layer_idx);
-        let (time_mix, swa_time_mix, ttt_time_mix) = match config.hybrid.layer_kind(layer_idx) {
-            TimeMixKind::Rwkv => {
-                let mut tm = SpikingTimeMix::new_with_all_options(
-                    d_model,
-                    config.lif.clone(),
-                    config.use_bitlinear_o_proj,
-                    config.use_bitlinear_all,
-                    config.use_dynamic_decay,
-                    config.decay_lora_rank,
-                    config.use_dense_baseline,
-                    config.anchored_decay,
-                    device,
-                );
-                tm.mixed_precision_bf16 = config.mixed_precision_bf16;
-                (Some(tm), None, None)
-            }
-            TimeMixKind::Swa => {
-                let swa = HybridSwaTimeMix::new(
-                    d_model,
-                    config.hybrid.swa_q_heads,
-                    config.hybrid.swa_kv_heads,
-                    config.hybrid.swa_window,
-                    config.hybrid.rope_theta,
-                    false,
-                    config.mixed_precision_bf16,
-                    device,
-                );
-                (None, Some(swa), None)
-            }
-            TimeMixKind::Ttt => {
-                let ttt = TttLinearTimeMix::new(
-                    d_model,
-                    config.hybrid.ttt_heads,
-                    config.hybrid.ttt_chunk_size,
-                    config.hybrid.ttt_ridge_lambda,
-                    false,
-                    config.mixed_precision_bf16,
-                    device,
-                );
-                (None, None, Some(ttt))
-            }
-        };
+        let mut time_mix = SpikingTimeMix::new_with_all_options(
+            d_model,
+            config.lif.clone(),
+            config.use_bitlinear_o_proj,
+            config.use_bitlinear_all,
+            config.use_dynamic_decay,
+            config.decay_lora_rank,
+            config.use_dense_baseline,
+            config.anchored_decay,
+            device,
+        );
+        time_mix.mixed_precision_bf16 = config.mixed_precision_bf16;
         let mut channel_mix = SpikingChannelMix::new_with_options(
             d_model,
             d_ffn,
@@ -2538,84 +2194,21 @@ impl SpikingRwkvBlock {
         Self {
             ln1: LayerNormConfig::new(d_model).init(device),
             time_mix,
-            swa_time_mix,
-            ttt_time_mix,
             ln2: LayerNormConfig::new(d_model).init(device),
             channel_mix,
         }
     }
 
-    /// Initializes a pure-RWKV [`SpikingRwkvBlock`] with an explicit ChannelMix width `d_ffn`
-    /// (used by [`crate::topology::grow_depth`]).
-    pub(crate) fn new_rwkv_with_d_ffn(
-        config: &SpikingRwkvConfig,
-        d_ffn: usize,
-        device: &Device,
-    ) -> Self {
-        let d_model = config.d_model;
-        let mut tm = SpikingTimeMix::new_with_all_options(
-            d_model,
-            config.lif.clone(),
-            config.use_bitlinear_o_proj,
-            config.use_bitlinear_all,
-            config.use_dynamic_decay,
-            config.decay_lora_rank,
-            config.use_dense_baseline,
-            config.anchored_decay,
-            device,
-        );
-        tm.mixed_precision_bf16 = config.mixed_precision_bf16;
-        let mut channel_mix = SpikingChannelMix::new_with_options(
-            d_model,
-            d_ffn,
-            config.lif.clone(),
-            config.use_bitlinear_v_proj,
-            config.use_bitlinear_all,
-            config.use_dense_baseline,
-            device,
-        );
-        channel_mix.mixed_precision_bf16 = config.mixed_precision_bf16;
-        Self {
-            ln1: LayerNormConfig::new(d_model).init(device),
-            time_mix: Some(tm),
-            swa_time_mix: None,
-            ttt_time_mix: None,
-            ln2: LayerNormConfig::new(d_model).init(device),
-            channel_mix,
-        }
-    }
-
-    /// Returns the active [`TimeMixKind`] of this block.
-    #[inline]
-    pub fn time_mix_kind(&self) -> TimeMixKind {
-        match (&self.time_mix, &self.swa_time_mix, &self.ttt_time_mix) {
-            (Some(_), None, None) => TimeMixKind::Rwkv,
-            (None, Some(_), None) => TimeMixKind::Swa,
-            (None, None, Some(_)) => TimeMixKind::Ttt,
-            _ => panic!("SpikingRwkvBlock must have exactly one TimeMix variant active"),
-        }
-    }
-
-    /// Returns the number of ternary weights in this block's TimeMix (`0` for SWA/TTT).
+    /// Returns the number of ternary weights in this block's TimeMix.
     #[inline]
     pub fn time_mix_ternary_num_weights(&self) -> usize {
-        self.time_mix
-            .as_ref()
-            .map_or(0, SpikingTimeMix::ternary_num_weights)
+        self.time_mix.ternary_num_weights()
     }
 
-    /// Sets the runtime [`PrecisionMode`] on the active TimeMix and `channel_mix`.
+    /// Sets the runtime [`PrecisionMode`] on `time_mix` and `channel_mix`.
     pub fn set_precision(&mut self, mode: PrecisionMode) {
         let bf16 = mode.is_bf16();
-        if let Some(tm) = &mut self.time_mix {
-            tm.mixed_precision_bf16 = bf16;
-        }
-        if let Some(swa) = &mut self.swa_time_mix {
-            swa.mixed_precision_bf16 = bf16;
-        }
-        if let Some(ttt) = &mut self.ttt_time_mix {
-            ttt.mixed_precision_bf16 = bf16;
-        }
+        self.time_mix.mixed_precision_bf16 = bf16;
         self.channel_mix.mixed_precision_bf16 = bf16;
     }
 
@@ -2625,28 +2218,15 @@ impl SpikingRwkvBlock {
     /// drift while `TimeMix` and `ChannelMix` execute matmuls/activations in BF16 when enabled.
     pub fn forward(&self, x: Tensor<3>) -> BlockOutput {
         let h1 = self.ln1.forward(x.clone());
-        let (tm_delta, time_fire_rate, time_w_zero) = if let Some(tm) = &self.time_mix {
-            let tm_out = tm.forward(h1);
-            (
-                tm_out.out.cast(FloatDType::F32),
-                Some(tm_out.fire_rate_tensor),
-                tm_out.w_zero_tensor,
-            )
-        } else if let Some(swa) = &self.swa_time_mix {
-            (swa.forward(h1).cast(FloatDType::F32), None, None)
-        } else if let Some(ttt) = &self.ttt_time_mix {
-            (ttt.forward(h1).cast(FloatDType::F32), None, None)
-        } else {
-            unreachable!("SpikingRwkvBlock must hold one active TimeMix")
-        };
-        let x = x + tm_delta;
+        let tm_out = self.time_mix.forward(h1);
+        let x = x + tm_out.out.cast(FloatDType::F32);
         let cm_out = self.channel_mix.forward(self.ln2.forward(x.clone()));
         let out = x + cm_out.out.cast(FloatDType::F32);
         BlockOutput {
             out,
-            time_fire_rate,
+            time_fire_rate: tm_out.fire_rate_tensor,
             chan_fire_rate: cm_out.fire_rate_tensor,
-            time_w_zero,
+            time_w_zero: tm_out.w_zero_tensor,
             chan_w_zero: cm_out.w_zero_tensor,
         }
     }
@@ -2658,71 +2238,38 @@ impl SpikingRwkvBlock {
     /// `fused_ln_tokenshift_ste` CubeCL kernel, which exhibited intermittent NaNs at large
     /// `B*T >= 4096` sequences under CUDA/WSL2.
     pub fn forward_train_fast(&self, x: Tensor<3>, cache: &StepWeightCache) -> BlockOutput {
-        let (tm_delta, time_fire_rate, time_w_zero) = if let Some(tm) = &self.time_mix {
-            let h1 = self.ln1.forward(x.clone());
-            let tm_out = tm.forward_train_fast(h1, cache);
-            (
-                tm_out.out.cast(FloatDType::F32),
-                Some(tm_out.fire_rate_tensor),
-                tm_out.w_zero_tensor,
-            )
-        } else if let Some(swa) = &self.swa_time_mix {
-            let h1 = self.ln1.forward(x.clone());
-            (swa.forward(h1).cast(FloatDType::F32), None, None)
-        } else if let Some(ttt) = &self.ttt_time_mix {
-            let h1 = self.ln1.forward(x.clone());
-            (ttt.forward(h1).cast(FloatDType::F32), None, None)
-        } else {
-            unreachable!("SpikingRwkvBlock must hold one active TimeMix")
-        };
-        let x = x + tm_delta;
+        let h1 = self.ln1.forward(x.clone());
+        let tm_out = self.time_mix.forward_train_fast(h1, cache);
+        let x = x + tm_out.out.cast(FloatDType::F32);
         let cm_out = self
             .channel_mix
             .forward_train_fast(self.ln2.forward(x.clone()), cache);
         let out = x + cm_out.out.cast(FloatDType::F32);
         BlockOutput {
             out,
-            time_fire_rate,
+            time_fire_rate: tm_out.fire_rate_tensor,
             chan_fire_rate: cm_out.fire_rate_tensor,
-            time_w_zero,
+            time_w_zero: tm_out.w_zero_tensor,
             chan_w_zero: cm_out.w_zero_tensor,
         }
     }
 
-    /// Migrates this block's `SpikingTimeMix` (if present) to Fixed-Anchor Multiscale Decay.
-    /// Non-RWKV (`swa`/`ttt`) blocks are returned unchanged.
+    /// Migrates this block's `SpikingTimeMix` to Fixed-Anchor Multiscale Decay.
     pub fn convert_to_anchored_decay(mut self) -> Self {
-        self.time_mix = self
-            .time_mix
-            .map(SpikingTimeMix::convert_to_anchored_decay);
+        self.time_mix = self.time_mix.convert_to_anchored_decay();
         self
     }
-}
-
-/// Per-layer TimeMix `O(1)` state variant for [`SpikingRwkv::forward_step`].
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug)]
-pub enum TimeMixState {
-    /// Spiking-RWKV recurrent state + LIF membrane + token shift.
-    Rwkv {
-        /// Recurrent TimeMix state `[B, d_model]`.
-        time_state: Tensor<2>,
-        /// TimeMix LIF membrane potential `[B, d_model]`.
-        time_lif_v: Tensor<2>,
-        /// Previous normalized input for TimeMix token shift `[B, d_model]`.
-        time_prev_x: Tensor<2>,
-    },
-    /// Grafted GQA-SWA fixed ring-buffer KV cache.
-    Swa(SwaLayerState),
-    /// Grafted TTT-Linear per-head fast weights `W_t`.
-    Ttt(TttLayerState),
 }
 
 /// Per-layer `O(1)` recurrent state for [`SpikingRwkv::forward_step`].
 #[derive(Clone, Debug)]
 pub struct RwkvLayerState {
-    /// TimeMix-specific `O(1)` state (RWKV / SWA ring buffer / TTT fast weights).
-    pub time: TimeMixState,
+    /// Recurrent TimeMix state `[B, d_model]`.
+    pub time_state: Tensor<2>,
+    /// TimeMix LIF membrane potential `[B, d_model]`.
+    pub time_lif_v: Tensor<2>,
+    /// Previous normalized input for TimeMix token shift `[B, d_model]`.
+    pub time_prev_x: Tensor<2>,
     /// ChannelMix LIF membrane potential `[B, d_ffn]`.
     pub channel_lif_v: Tensor<2>,
     /// Previous normalized input for ChannelMix token shift `[B, d_model]`.
@@ -2806,21 +2353,6 @@ pub struct SpikingRwkv {
     /// Model configuration metadata.
     #[module(skip)]
     pub config: SpikingRwkvConfig,
-}
-
-struct RequireGradMapper {
-    require_grad: bool,
-}
-
-impl ModuleMapper for RequireGradMapper {
-    fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
-        param.set_require_grad(self.require_grad)
-    }
-}
-
-fn set_module_require_grad<M: Module>(module: M, require_grad: bool) -> M {
-    let mut mapper = RequireGradMapper { require_grad };
-    module.map(&mut mapper)
 }
 
 impl SpikingRwkv {
@@ -2954,138 +2486,7 @@ impl SpikingRwkv {
         burn::module::Module::num_params(self)
     }
 
-    /// Replaces the `TimeMix` sub-layers at `hybrid_cfg.ttt_layers` / `hybrid_cfg.swa_layers`
-    /// with freshly initialized [`TttLinearTimeMix`] / [`HybridSwaTimeMix`] modules while
-    /// preserving `embed`, `ln_out`, `lm_head`, all `ln1`/`ln2`/`channel_mix`, and all untouched
-    /// `SpikingTimeMix` blocks verbatim.
-    ///
-    /// When `zero_init_o_proj == true`, each grafted layer's `o_proj.weight` is initialized to
-    /// exact zeros (`require_grad = true`) for smooth residual grafting.
-    pub fn graft_hybrid_layers(
-        mut self,
-        hybrid_cfg: HybridLayerConfig,
-        zero_init_o_proj: bool,
-        device: &Device,
-    ) -> Self {
-        hybrid_cfg.validate(self.config.n_layers, self.config.d_model);
-        let d_model = self.config.d_model;
-        let bf16 = self.config.mixed_precision_bf16;
-
-        for (layer_idx, block) in self.blocks.iter_mut().enumerate() {
-            match hybrid_cfg.layer_kind(layer_idx) {
-                TimeMixKind::Swa => {
-                    let swa = HybridSwaTimeMix::new(
-                        d_model,
-                        hybrid_cfg.swa_q_heads,
-                        hybrid_cfg.swa_kv_heads,
-                        hybrid_cfg.swa_window,
-                        hybrid_cfg.rope_theta,
-                        zero_init_o_proj,
-                        bf16,
-                        device,
-                    );
-                    block.time_mix = None;
-                    block.ttt_time_mix = None;
-                    block.swa_time_mix = Some(swa);
-                }
-                TimeMixKind::Ttt => {
-                    let ttt = TttLinearTimeMix::new(
-                        d_model,
-                        hybrid_cfg.ttt_heads,
-                        hybrid_cfg.ttt_chunk_size,
-                        hybrid_cfg.ttt_ridge_lambda,
-                        zero_init_o_proj,
-                        bf16,
-                        device,
-                    );
-                    block.time_mix = None;
-                    block.swa_time_mix = None;
-                    block.ttt_time_mix = Some(ttt);
-                }
-                TimeMixKind::Rwkv => {
-                    if block.time_mix.is_none() {
-                        let mut tm = SpikingTimeMix::new_with_all_options(
-                            d_model,
-                            self.config.lif.clone(),
-                            self.config.use_bitlinear_o_proj,
-                            self.config.use_bitlinear_all,
-                            self.config.use_dynamic_decay,
-                            self.config.decay_lora_rank,
-                            self.config.use_dense_baseline,
-                            self.config.anchored_decay,
-                            device,
-                        );
-                        tm.mixed_precision_bf16 = bf16;
-                        block.time_mix = Some(tm);
-                        block.swa_time_mix = None;
-                        block.ttt_time_mix = None;
-                    }
-                }
-            }
-        }
-
-        self.config.hybrid = hybrid_cfg;
-        self
-    }
-
-    /// Freezes all non-grafted parameters (`embed`, `lm_head`, `ln_out`, all `ln2`/`channel_mix`,
-    /// and all untouched `SpikingTimeMix` layers + their `ln1`), keeping `require_grad = true`
-    /// ONLY on the grafted `swa_time_mix` / `ttt_time_mix` sub-layers and their corresponding `ln1`.
-    pub fn freeze_non_grafted_layers(mut self) -> Self {
-        self.embed = set_module_require_grad(self.embed, false);
-        self.ln_out = set_module_require_grad(self.ln_out, false);
-        self.lm_head = self.lm_head.map(|lm| set_module_require_grad(lm, false));
-        self.blocks = self
-            .blocks
-            .into_iter()
-            .map(|mut block| {
-                let is_grafted = block.swa_time_mix.is_some() || block.ttt_time_mix.is_some();
-                block.ln1 = set_module_require_grad(block.ln1, is_grafted);
-                block.time_mix = block.time_mix.map(|tm| set_module_require_grad(tm, false));
-                block.swa_time_mix = block
-                    .swa_time_mix
-                    .map(|swa| set_module_require_grad(swa, true));
-                block.ttt_time_mix = block
-                    .ttt_time_mix
-                    .map(|ttt| set_module_require_grad(ttt, true));
-                block.ln2 = set_module_require_grad(block.ln2, false);
-                block.channel_mix = set_module_require_grad(block.channel_mix, false);
-                block
-            })
-            .collect();
-        self
-    }
-
-    /// Restores `require_grad = true` on all trainable parameters in the model.
-    pub fn unfreeze_all_layers(self) -> Self {
-        set_module_require_grad(self, true)
-    }
-
-    /// Counts `(trainable_params, frozen_params)` across all floating-point parameters in `self`.
-    pub fn trainable_param_counts(&self) -> (usize, usize) {
-        struct CountVisitor {
-            trainable: usize,
-            frozen: usize,
-        }
-        impl ModuleVisitor for CountVisitor {
-            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
-                let n: usize = param.val().dims().iter().product();
-                if param.is_require_grad() {
-                    self.trainable += n;
-                } else {
-                    self.frozen += n;
-                }
-            }
-        }
-        let mut v = CountVisitor {
-            trainable: 0,
-            frozen: 0,
-        };
-        self.visit(&mut v);
-        (v.trainable, v.frozen)
-    }
-
-    /// Initializes `O(1)` recurrent/ring-buffer/fast-weight states for `batch_size` sequences on `device`.
+    /// Initializes `O(1)` recurrent states for `batch_size` sequences on `device`.
     pub fn init_state(&self, batch_size: usize, device: &Device) -> RwkvState {
         let d_model = self.config.d_model;
         let layers = self
@@ -3093,21 +2494,10 @@ impl SpikingRwkv {
             .iter()
             .map(|block| {
                 let d_ffn = block.channel_mix.d_ffn;
-                let time = if block.time_mix.is_some() {
-                    TimeMixState::Rwkv {
-                        time_state: Tensor::<2>::zeros([batch_size, d_model], device),
-                        time_lif_v: Tensor::<2>::zeros([batch_size, d_model], device),
-                        time_prev_x: Tensor::<2>::zeros([batch_size, d_model], device),
-                    }
-                } else if let Some(swa) = &block.swa_time_mix {
-                    TimeMixState::Swa(swa.init_state(batch_size, device))
-                } else if let Some(ttt) = &block.ttt_time_mix {
-                    TimeMixState::Ttt(ttt.init_state(batch_size))
-                } else {
-                    unreachable!("SpikingRwkvBlock must hold one active TimeMix")
-                };
                 RwkvLayerState {
-                    time,
+                    time_state: Tensor::<2>::zeros([batch_size, d_model], device),
+                    time_lif_v: Tensor::<2>::zeros([batch_size, d_model], device),
+                    time_prev_x: Tensor::<2>::zeros([batch_size, d_model], device),
                     channel_lif_v: Tensor::<2>::zeros([batch_size, d_ffn], device),
                     channel_prev_x: Tensor::<2>::zeros([batch_size, d_model], device),
                 }
@@ -3142,10 +2532,8 @@ impl SpikingRwkv {
             let d_ffn_f = block.channel_mix.d_ffn as f32;
             let blk = block.forward(x);
             x = blk.out;
-            if let Some(t_fr) = blk.time_fire_rate {
-                fire_weighted_sum = fire_weighted_sum + t_fr * d_model_f;
-                fire_weight_total += d_model_f;
-            }
+            fire_weighted_sum = fire_weighted_sum + blk.time_fire_rate * d_model_f;
+            fire_weight_total += d_model_f;
             fire_weighted_sum = fire_weighted_sum + blk.chan_fire_rate * d_ffn_f;
             fire_weight_total += d_ffn_f;
             if let Some(wz) = blk.time_w_zero {
@@ -3263,10 +2651,8 @@ impl SpikingRwkv {
             let blk = block.forward(x_inner);
             x_inner = blk.out;
             block_inputs.push(x_inner.clone());
-            if let Some(t_fr) = blk.time_fire_rate {
-                fire_weighted_sum = fire_weighted_sum + t_fr * d_model_f;
-                fire_weight_total += d_model_f;
-            }
+            fire_weighted_sum = fire_weighted_sum + blk.time_fire_rate * d_model_f;
+            fire_weight_total += d_model_f;
             fire_weighted_sum = fire_weighted_sum + blk.chan_fire_rate * d_ffn_f;
             fire_weight_total += d_ffn_f;
             if let Some(wz) = blk.time_w_zero {
@@ -3331,7 +2717,6 @@ impl SpikingRwkv {
         }
 
         // 4. Embedding backward (accumulates onto tied lm_head embed grad when tie_embeddings=true).
-        // Skip when `embed` is frozen (e.g. during `--freeze-backbone` hybrid grafting warmup).
         if self.embed.weight.is_require_grad() {
             let emb_out = self.embed.forward(tokens);
             let emb_vjp = (emb_out * to_ad(d_x)).sum();
@@ -3373,11 +2758,9 @@ impl SpikingRwkv {
             let d_ffn_f = block.channel_mix.d_ffn as f32;
             let blk = block.forward_train_fast(x, cache);
             x = blk.out;
-            if let Some(t_fr) = blk.time_fire_rate {
-                fire_weighted_sum =
-                    fire_weighted_sum + t_fr.without_autodiff().mul_scalar(d_model_f);
-                fire_weight_total += d_model_f;
-            }
+            fire_weighted_sum =
+                fire_weighted_sum + blk.time_fire_rate.without_autodiff().mul_scalar(d_model_f);
+            fire_weight_total += d_model_f;
             fire_weighted_sum =
                 fire_weighted_sum + blk.chan_fire_rate.without_autodiff().mul_scalar(d_ffn_f);
             fire_weight_total += d_ffn_f;
@@ -3541,10 +2924,8 @@ impl SpikingRwkv {
             block_inputs.push(x_inner.clone());
             let blk = block.forward_train_fast(x_inner, cache);
             x_inner = blk.out;
-            if let Some(t_fr) = blk.time_fire_rate {
-                fire_weighted_sum = fire_weighted_sum + t_fr.mul_scalar(d_model_f);
-                fire_weight_total += d_model_f;
-            }
+            fire_weighted_sum = fire_weighted_sum + blk.time_fire_rate.mul_scalar(d_model_f);
+            fire_weight_total += d_model_f;
             fire_weighted_sum = fire_weighted_sum + blk.chan_fire_rate.mul_scalar(d_ffn_f);
             fire_weight_total += d_ffn_f;
             if precomputed_wz.is_none() {
@@ -3651,22 +3032,20 @@ impl SpikingRwkv {
         }
     }
 
-    /// Computes per-layer and aggregate `time_decay_raw` half-life diagnostics across all RWKV layers
-    /// (cleanly skipping grafted SWA/TTT layers).
+    /// Computes per-layer and aggregate `time_decay_raw` half-life diagnostics across all layers.
     pub fn decay_diagnostics(&self) -> DecayDiagnosticsReport {
         let per_layer_decays: Vec<(usize, Vec<f32>)> = self
             .blocks
             .iter()
             .enumerate()
-            .filter_map(|(idx, b)| {
-                b.time_mix.as_ref().map(|tm| {
-                    let v = tm
-                        .time_decay()
-                        .into_data()
-                        .try_to_vec::<f32>()
-                        .expect("time_decay must convert to Vec<f32>");
-                    (idx, v)
-                })
+            .map(|(idx, b)| {
+                let v = b
+                    .time_mix
+                    .time_decay()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .expect("time_decay must convert to Vec<f32>");
+                (idx, v)
             })
             .collect();
         build_decay_diagnostics_report(&self.config, &per_layer_decays)
@@ -3694,45 +3073,18 @@ impl SpikingRwkv {
         for (block, layer_state) in self.blocks.iter().zip(state.layers.iter_mut()) {
             let d_ffn_f = block.channel_mix.d_ffn as f32;
             let tm_in = block.ln1.forward(x.clone());
-            match (
-                &block.time_mix,
-                &block.swa_time_mix,
-                &block.ttt_time_mix,
-                &mut layer_state.time,
-            ) {
-                (
-                    Some(tm),
-                    None,
-                    None,
-                    TimeMixState::Rwkv {
-                        time_state,
-                        time_lif_v,
-                        time_prev_x,
-                    },
-                ) => {
-                    let tm_step = tm.forward_step(
-                        tm_in,
-                        time_state.clone(),
-                        time_lif_v.clone(),
-                        time_prev_x.clone(),
-                    );
-                    *time_state = tm_step.next_state;
-                    *time_lif_v = tm_step.next_lif_v;
-                    *time_prev_x = tm_step.next_prev_x;
-                    x = x + tm_step.out;
-                    fire_weighted_sum = fire_weighted_sum + tm_step.fire_rate_tensor * d_model_f;
-                    fire_weight_total += d_model_f;
-                }
-                (None, Some(swa), None, TimeMixState::Swa(swa_state)) => {
-                    let out = swa.forward_step(tm_in, swa_state);
-                    x = x + out;
-                }
-                (None, None, Some(ttt), TimeMixState::Ttt(ttt_state)) => {
-                    let out = ttt.forward_step(tm_in, ttt_state);
-                    x = x + out;
-                }
-                _ => panic!("RwkvLayerState TimeMixState variant does not match block TimeMixKind"),
-            }
+            let tm_step = block.time_mix.forward_step(
+                tm_in,
+                layer_state.time_state.clone(),
+                layer_state.time_lif_v.clone(),
+                layer_state.time_prev_x.clone(),
+            );
+            layer_state.time_state = tm_step.next_state;
+            layer_state.time_lif_v = tm_step.next_lif_v;
+            layer_state.time_prev_x = tm_step.next_prev_x;
+            x = x + tm_step.out;
+            fire_weighted_sum = fire_weighted_sum + tm_step.fire_rate_tensor * d_model_f;
+            fire_weight_total += d_model_f;
 
             let cm_in = block.ln2.forward(x.clone());
             let cm_step = block.channel_mix.forward_step(
@@ -4092,55 +3444,22 @@ pub(crate) struct PackedChannelMix {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum PackedBlockTimeMix {
-    Rwkv(PackedTimeMix),
-    Swa(PackedSwaTimeMix),
-    Ttt(PackedTttTimeMix),
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct PackedRwkvBlock {
     pub(crate) ln1: CpuLayerNorm,
-    pub(crate) time_mix: PackedBlockTimeMix,
+    pub(crate) time_mix: PackedTimeMix,
     pub(crate) ln2: CpuLayerNorm,
     pub(crate) channel_mix: PackedChannelMix,
-}
-
-/// Pure-CPU per-layer TimeMix `O(1)` state variant for [`PackedSpikingRwkv`] and [`FastPackedSpikingRwkv`].
-#[derive(Clone, Debug)]
-pub enum PackedTimeMixState {
-    /// Spiking-RWKV recurrent state + LIF membrane + token shift (`3 * d_model` FP32).
-    Rwkv {
-        /// Recurrent TimeMix state (`d_model`).
-        time_state: Vec<f32>,
-        /// TimeMix LIF membrane potential (`d_model`).
-        time_lif_v: Vec<f32>,
-        /// Previous normalized input for TimeMix token shift (`d_model`).
-        time_prev_x: Vec<f32>,
-    },
-    /// Grafted GQA-SWA fixed ring-buffer KV cache stored as raw BF16 `u16` bits (`O(1)`).
-    Swa {
-        /// Ring buffer K cache `[window_size * n_kv_heads * head_dim]` as raw BF16 `u16` bits.
-        k_cache: Vec<u16>,
-        /// Ring buffer V cache `[window_size * n_kv_heads * head_dim]` as raw BF16 `u16` bits.
-        v_cache: Vec<u16>,
-        /// Cumulative absolute token position (for RoPE).
-        pos: usize,
-        /// Number of valid populated slots (`0..=window_size`).
-        len: usize,
-    },
-    /// Grafted TTT-Linear per-head fast weights `[n_heads * head_dim * head_dim]` in FP32 (`O(1)`).
-    Ttt {
-        /// Per-head fast weights `W_t` (`n_heads * head_dim * head_dim` FP32).
-        fast_w: Vec<f32>,
-    },
 }
 
 /// Pure-CPU per-layer recurrent state for [`PackedSpikingRwkv::forward_step_packed`].
 #[derive(Clone, Debug)]
 pub struct PackedRwkvLayerState {
-    /// TimeMix-specific `O(1)` state (RWKV / SWA ring buffer / TTT fast weights).
-    pub time: PackedTimeMixState,
+    /// Recurrent TimeMix state (`d_model`).
+    pub time_state: Vec<f32>,
+    /// TimeMix LIF membrane potential (`d_model`).
+    pub time_lif_v: Vec<f32>,
+    /// Previous normalized input for TimeMix token shift (`d_model`).
+    pub time_prev_x: Vec<f32>,
     /// ChannelMix LIF membrane potential (`d_ffn`).
     pub channel_lif_v: Vec<f32>,
     /// Previous normalized input for ChannelMix token shift (`d_model`).
@@ -4155,32 +3474,18 @@ pub struct PackedRwkvState {
 }
 
 impl PackedRwkvState {
-    /// Returns the exact `O(1)` recurrent/ring-buffer/fast-weight state payload size in bytes
-    /// across all layers (including RWKV states, BF16 SWA ring KV caches, and FP32 TTT fast
-    /// weights). Strictly independent of sequence/context length.
+    /// Returns the exact `O(1)` recurrent state payload size in bytes across all layers.
+    /// Strictly independent of sequence/context length.
     pub fn memory_bytes(&self) -> usize {
         self.layers
             .iter()
             .map(|l| {
-                let time_bytes = match &l.time {
-                    PackedTimeMixState::Rwkv {
-                        time_state,
-                        time_lif_v,
-                        time_prev_x,
-                    } => {
-                        (time_state.len() + time_lif_v.len() + time_prev_x.len())
-                            * std::mem::size_of::<f32>()
-                    }
-                    PackedTimeMixState::Swa {
-                        k_cache, v_cache, ..
-                    } => (k_cache.len() + v_cache.len()) * std::mem::size_of::<u16>(),
-                    PackedTimeMixState::Ttt { fast_w } => {
-                        fast_w.len() * std::mem::size_of::<f32>()
-                    }
-                };
-                let chan_bytes = (l.channel_lif_v.len() + l.channel_prev_x.len())
-                    * std::mem::size_of::<f32>();
-                time_bytes + chan_bytes
+                (l.time_state.len()
+                    + l.time_lif_v.len()
+                    + l.time_prev_x.len()
+                    + l.channel_lif_v.len()
+                    + l.channel_prev_x.len())
+                    * std::mem::size_of::<f32>()
             })
             .sum()
     }
@@ -4196,73 +3501,37 @@ impl PackedRwkvState {
         let layers = state
             .layers
             .iter()
-            .map(|l| {
-                let time = match &l.time {
-                    TimeMixState::Rwkv {
-                        time_state,
-                        time_lif_v,
-                        time_prev_x,
-                    } => PackedTimeMixState::Rwkv {
-                        time_state: time_state
-                            .clone()
-                            .into_data()
-                            .try_to_vec::<f32>()
-                            .expect("time_state must convert to Vec<f32>"),
-                        time_lif_v: time_lif_v
-                            .clone()
-                            .into_data()
-                            .try_to_vec::<f32>()
-                            .expect("time_lif_v must convert to Vec<f32>"),
-                        time_prev_x: time_prev_x
-                            .clone()
-                            .into_data()
-                            .try_to_vec::<f32>()
-                            .expect("time_prev_x must convert to Vec<f32>"),
-                    },
-                    TimeMixState::Swa(swa) => {
-                        let k_f32 = swa
-                            .k_cache
-                            .clone()
-                            .into_data()
-                            .try_to_vec::<f32>()
-                            .expect("swa k_cache must convert to Vec<f32>");
-                        let v_f32 = swa
-                            .v_cache
-                            .clone()
-                            .into_data()
-                            .try_to_vec::<f32>()
-                            .expect("swa v_cache must convert to Vec<f32>");
-                        PackedTimeMixState::Swa {
-                            k_cache: k_f32.into_iter().map(f32_to_bf16_bits).collect(),
-                            v_cache: v_f32.into_iter().map(f32_to_bf16_bits).collect(),
-                            pos: swa.pos,
-                            len: swa.len,
-                        }
-                    }
-                    TimeMixState::Ttt(ttt) => PackedTimeMixState::Ttt {
-                        fast_w: ttt
-                            .fast_w
-                            .clone()
-                            .into_data()
-                            .try_to_vec::<f32>()
-                            .expect("ttt fast_w must convert to Vec<f32>"),
-                    },
-                };
-                PackedRwkvLayerState {
-                    time,
-                    channel_lif_v: l
-                        .channel_lif_v
-                        .clone()
-                        .into_data()
-                        .try_to_vec::<f32>()
-                        .expect("channel_lif_v must convert to Vec<f32>"),
-                    channel_prev_x: l
-                        .channel_prev_x
-                        .clone()
-                        .into_data()
-                        .try_to_vec::<f32>()
-                        .expect("channel_prev_x must convert to Vec<f32>"),
-                }
+            .map(|l| PackedRwkvLayerState {
+                time_state: l
+                    .time_state
+                    .clone()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .expect("time_state must convert to Vec<f32>"),
+                time_lif_v: l
+                    .time_lif_v
+                    .clone()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .expect("time_lif_v must convert to Vec<f32>"),
+                time_prev_x: l
+                    .time_prev_x
+                    .clone()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .expect("time_prev_x must convert to Vec<f32>"),
+                channel_lif_v: l
+                    .channel_lif_v
+                    .clone()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .expect("channel_lif_v must convert to Vec<f32>"),
+                channel_prev_x: l
+                    .channel_prev_x
+                    .clone()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .expect("channel_prev_x must convert to Vec<f32>"),
             })
             .collect();
         Self { layers }
@@ -4275,56 +3544,18 @@ impl PackedRwkvState {
             let device = dst_l.channel_lif_v.device();
             let d_model = src_l.channel_prev_x.len();
             let d_ffn = src_l.channel_lif_v.len();
-            match (&src_l.time, &mut dst_l.time) {
-                (
-                    PackedTimeMixState::Rwkv {
-                        time_state: s_ts,
-                        time_lif_v: s_lv,
-                        time_prev_x: s_px,
-                    },
-                    TimeMixState::Rwkv {
-                        time_state: d_ts,
-                        time_lif_v: d_lv,
-                        time_prev_x: d_px,
-                    },
-                ) => {
-                    *d_ts = Tensor::<2>::from_data(
-                        TensorData::new(s_ts.clone(), [1, d_model]),
-                        &device,
-                    );
-                    *d_lv = Tensor::<2>::from_data(
-                        TensorData::new(s_lv.clone(), [1, d_model]),
-                        &device,
-                    );
-                    *d_px = Tensor::<2>::from_data(
-                        TensorData::new(s_px.clone(), [1, d_model]),
-                        &device,
-                    );
-                }
-                (
-                    PackedTimeMixState::Swa {
-                        k_cache,
-                        v_cache,
-                        pos,
-                        len,
-                    },
-                    TimeMixState::Swa(d_swa),
-                ) => {
-                    let shape = d_swa.k_cache.dims();
-                    let k_f32: Vec<f32> = k_cache.iter().copied().map(bf16_bits_to_f32).collect();
-                    let v_f32: Vec<f32> = v_cache.iter().copied().map(bf16_bits_to_f32).collect();
-                    d_swa.k_cache = Tensor::<4>::from_data(TensorData::new(k_f32, shape), &device);
-                    d_swa.v_cache = Tensor::<4>::from_data(TensorData::new(v_f32, shape), &device);
-                    d_swa.pos = *pos;
-                    d_swa.len = *len;
-                }
-                (PackedTimeMixState::Ttt { fast_w }, TimeMixState::Ttt(d_ttt)) => {
-                    let shape = d_ttt.fast_w.dims();
-                    d_ttt.fast_w =
-                        Tensor::<4>::from_data(TensorData::new(fast_w.clone(), shape), &device);
-                }
-                _ => panic!("PackedTimeMixState variant mismatch in write_into_rwkv_state"),
-            }
+            dst_l.time_state = Tensor::<2>::from_data(
+                TensorData::new(src_l.time_state.clone(), [1, d_model]),
+                &device,
+            );
+            dst_l.time_lif_v = Tensor::<2>::from_data(
+                TensorData::new(src_l.time_lif_v.clone(), [1, d_model]),
+                &device,
+            );
+            dst_l.time_prev_x = Tensor::<2>::from_data(
+                TensorData::new(src_l.time_prev_x.clone(), [1, d_model]),
+                &device,
+            );
             dst_l.channel_lif_v = Tensor::<2>::from_data(
                 TensorData::new(src_l.channel_lif_v.clone(), [1, d_ffn]),
                 &device,
@@ -4426,74 +3657,67 @@ impl PackedSpikingRwkv {
             .blocks
             .iter()
             .map(|b| {
-                let time_mix = if let Some(tm) = &b.time_mix {
-                    let time_decay_raw = tm
-                        .effective_time_decay_raw()
-                        .into_data()
-                        .try_to_vec::<f32>()
-                        .expect("effective_time_decay_raw must convert to Vec<f32>");
-                    let time_decay = tm
-                        .time_decay()
-                        .into_data()
-                        .try_to_vec::<f32>()
-                        .expect("time_decay must convert to Vec<f32>");
-                    let state_norm_scale: Vec<f32> = time_decay
-                        .iter()
-                        .map(|&d| (1.0f32 - d * d).max(1e-6).sqrt())
-                        .collect();
-                    let time_mix_r = tm
-                        .time_mix_r
+                let tm = &b.time_mix;
+                let time_decay_raw = tm
+                    .effective_time_decay_raw()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .expect("effective_time_decay_raw must convert to Vec<f32>");
+                let time_decay = tm
+                    .time_decay()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .expect("time_decay must convert to Vec<f32>");
+                let state_norm_scale: Vec<f32> = time_decay
+                    .iter()
+                    .map(|&d| (1.0f32 - d * d).max(1e-6).sqrt())
+                    .collect();
+                let time_mix_r = tm
+                    .time_mix_r
+                    .val()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .expect("time_mix_r must convert to Vec<f32>");
+                let time_mix_k = tm
+                    .time_mix_k
+                    .val()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .expect("time_mix_k must convert to Vec<f32>");
+                let time_mix_v = tm
+                    .time_mix_v
+                    .val()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .expect("time_mix_v must convert to Vec<f32>");
+                let dynamic_decay = if let (Some(time_mix_w), Some(decay_w1), Some(decay_w2)) =
+                    (&tm.time_mix_w, &tm.decay_w1, &tm.decay_w2)
+                {
+                    let time_mix_w = time_mix_w
                         .val()
                         .into_data()
                         .try_to_vec::<f32>()
-                        .expect("time_mix_r must convert to Vec<f32>");
-                    let time_mix_k = tm
-                        .time_mix_k
-                        .val()
-                        .into_data()
-                        .try_to_vec::<f32>()
-                        .expect("time_mix_k must convert to Vec<f32>");
-                    let time_mix_v = tm
-                        .time_mix_v
-                        .val()
-                        .into_data()
-                        .try_to_vec::<f32>()
-                        .expect("time_mix_v must convert to Vec<f32>");
-                    let dynamic_decay = if let (Some(time_mix_w), Some(decay_w1), Some(decay_w2)) =
-                        (&tm.time_mix_w, &tm.decay_w1, &tm.decay_w2)
-                    {
-                        let time_mix_w = time_mix_w
-                            .val()
-                            .into_data()
-                            .try_to_vec::<f32>()
-                            .expect("time_mix_w must convert to Vec<f32>");
-                        Some(PackedDynamicDecay {
-                            time_decay_raw,
-                            time_mix_w,
-                            decay_w1: CpuLinear::from_burn_linear(decay_w1),
-                            decay_w2: CpuLinear::from_burn_linear(decay_w2),
-                        })
-                    } else {
-                        None
-                    };
-                    PackedBlockTimeMix::Rwkv(PackedTimeMix {
-                        time_decay,
-                        state_norm_scale,
-                        time_mix_r,
-                        time_mix_k,
-                        time_mix_v,
-                        dynamic_decay,
-                        r_proj: pack_cont_proj(&tm.r_proj, &tm.r_proj_bit),
-                        k_proj: pack_cont_proj(&tm.k_proj, &tm.k_proj_bit),
-                        v_proj: pack_cont_proj(&tm.v_proj, &tm.v_proj_bit),
-                        o_proj: tm.o_proj.to_packed(),
+                        .expect("time_mix_w must convert to Vec<f32>");
+                    Some(PackedDynamicDecay {
+                        time_decay_raw,
+                        time_mix_w,
+                        decay_w1: CpuLinear::from_burn_linear(decay_w1),
+                        decay_w2: CpuLinear::from_burn_linear(decay_w2),
                     })
-                } else if let Some(swa) = &b.swa_time_mix {
-                    PackedBlockTimeMix::Swa(swa.to_packed())
-                } else if let Some(ttt) = &b.ttt_time_mix {
-                    PackedBlockTimeMix::Ttt(ttt.to_packed())
                 } else {
-                    unreachable!("SpikingRwkvBlock must hold one active TimeMix")
+                    None
+                };
+                let time_mix = PackedTimeMix {
+                    time_decay,
+                    state_norm_scale,
+                    time_mix_r,
+                    time_mix_k,
+                    time_mix_v,
+                    dynamic_decay,
+                    r_proj: pack_cont_proj(&tm.r_proj, &tm.r_proj_bit),
+                    k_proj: pack_cont_proj(&tm.k_proj, &tm.k_proj_bit),
+                    v_proj: pack_cont_proj(&tm.v_proj, &tm.v_proj_bit),
+                    o_proj: tm.o_proj.to_packed(),
                 };
 
                 let ch_mix_k = b
@@ -4543,17 +3767,14 @@ impl PackedSpikingRwkv {
         &self.config
     }
 
-    /// Computes per-layer and aggregate `time_decay` half-life diagnostics across all RWKV layers
-    /// (matching [`SpikingRwkv::decay_diagnostics`] identically and skipping grafted SWA/TTT layers).
+    /// Computes per-layer and aggregate `time_decay` half-life diagnostics across all layers
+    /// (matching [`SpikingRwkv::decay_diagnostics`] identically).
     pub fn decay_diagnostics(&self) -> DecayDiagnosticsReport {
         let per_layer_decays: Vec<(usize, Vec<f32>)> = self
             .blocks
             .iter()
             .enumerate()
-            .filter_map(|(idx, b)| match &b.time_mix {
-                PackedBlockTimeMix::Rwkv(tm) => Some((idx, tm.time_decay.clone())),
-                PackedBlockTimeMix::Swa(_) | PackedBlockTimeMix::Ttt(_) => None,
-            })
+            .map(|(idx, b)| (idx, b.time_mix.time_decay.clone()))
             .collect();
         build_decay_diagnostics_report(&self.config, &per_layer_decays)
     }
@@ -4561,33 +3782,13 @@ impl PackedSpikingRwkv {
     /// Initializes a pure-CPU [`PackedRwkvState`] for zero-tensor-overhead autoregressive rollout.
     pub fn init_packed_state(&self) -> PackedRwkvState {
         let d_model = self.config.d_model;
-        let layers = self
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(layer_idx, b)| {
+        let layers = (0..self.blocks.len())
+            .map(|layer_idx| {
                 let d_ffn = self.config.d_ffn_for_layer(layer_idx);
-                let time = match &b.time_mix {
-                    PackedBlockTimeMix::Rwkv(_) => PackedTimeMixState::Rwkv {
-                        time_state: vec![0.0f32; d_model],
-                        time_lif_v: vec![0.0f32; d_model],
-                        time_prev_x: vec![0.0f32; d_model],
-                    },
-                    PackedBlockTimeMix::Swa(swa) => {
-                        let kv_elems = swa.kv_cache_elems();
-                        PackedTimeMixState::Swa {
-                            k_cache: vec![0u16; kv_elems],
-                            v_cache: vec![0u16; kv_elems],
-                            pos: 0,
-                            len: 0,
-                        }
-                    }
-                    PackedBlockTimeMix::Ttt(ttt) => PackedTimeMixState::Ttt {
-                        fast_w: ttt.w_init.clone(),
-                    },
-                };
                 PackedRwkvLayerState {
-                    time,
+                    time_state: vec![0.0f32; d_model],
+                    time_lif_v: vec![0.0f32; d_model],
+                    time_prev_x: vec![0.0f32; d_model],
                     channel_lif_v: vec![0.0f32; d_ffn],
                     channel_prev_x: vec![0.0f32; d_model],
                 }
@@ -4601,12 +3802,10 @@ impl PackedSpikingRwkv {
     pub fn packed_weight_bytes(&self) -> usize {
         let mut total = 0usize;
         for b in &self.blocks {
-            if let PackedBlockTimeMix::Rwkv(tm) = &b.time_mix {
-                total += tm.r_proj.packed_bytes();
-                total += tm.k_proj.packed_bytes();
-                total += tm.v_proj.packed_bytes();
-                total += tm.o_proj.packed_bytes();
-            }
+            total += b.time_mix.r_proj.packed_bytes();
+            total += b.time_mix.k_proj.packed_bytes();
+            total += b.time_mix.v_proj.packed_bytes();
+            total += b.time_mix.o_proj.packed_bytes();
             total += b.channel_mix.k_proj.packed_bytes();
             total += b.channel_mix.r_proj.packed_bytes();
             total += b.channel_mix.v_proj.packed_bytes();
@@ -4628,33 +3827,24 @@ impl PackedSpikingRwkv {
                 + b.channel_mix.time_mix_k.len()
                 + b.channel_mix.time_mix_r.len();
 
-            match &b.time_mix {
-                PackedBlockTimeMix::Rwkv(tm) => {
-                    // Note: state_norm_scale is derived from time_decay, and
-                    // dynamic_decay.time_decay_raw aliases the same d_model param counted by time_decay.
-                    total_params += tm.time_decay.len()
-                        + tm.time_mix_r.len()
-                        + tm.time_mix_k.len()
-                        + tm.time_mix_v.len()
-                        + tm.dynamic_decay
-                            .as_ref()
-                            .map_or(0, PackedDynamicDecay::num_extra_params);
-                    for p in [&tm.r_proj, &tm.k_proj, &tm.v_proj] {
-                        total_params += p.num_params();
-                        ternary_params += p.ternary_params();
-                        packed_weight_bytes += p.packed_bytes();
-                    }
-                    total_params += tm.o_proj.num_params();
-                    ternary_params += tm.o_proj.ternary_params();
-                    packed_weight_bytes += tm.o_proj.packed_bytes();
-                }
-                PackedBlockTimeMix::Swa(swa) => {
-                    total_params += swa.num_params();
-                }
-                PackedBlockTimeMix::Ttt(ttt) => {
-                    total_params += ttt.num_params();
-                }
+            let tm = &b.time_mix;
+            // Note: state_norm_scale is derived from time_decay, and
+            // dynamic_decay.time_decay_raw aliases the same d_model param counted by time_decay.
+            total_params += tm.time_decay.len()
+                + tm.time_mix_r.len()
+                + tm.time_mix_k.len()
+                + tm.time_mix_v.len()
+                + tm.dynamic_decay
+                    .as_ref()
+                    .map_or(0, PackedDynamicDecay::num_extra_params);
+            for p in [&tm.r_proj, &tm.k_proj, &tm.v_proj] {
+                total_params += p.num_params();
+                ternary_params += p.ternary_params();
+                packed_weight_bytes += p.packed_bytes();
             }
+            total_params += tm.o_proj.num_params();
+            ternary_params += tm.o_proj.ternary_params();
+            packed_weight_bytes += tm.o_proj.packed_bytes();
 
             for p in [&b.channel_mix.k_proj, &b.channel_mix.r_proj] {
                 total_params += p.num_params();
@@ -4701,12 +3891,10 @@ impl PackedSpikingRwkv {
             }
         };
         for b in &self.blocks {
-            if let PackedBlockTimeMix::Rwkv(tm) = &b.time_mix {
-                add(tm.r_proj.weight_zero_info());
-                add(tm.k_proj.weight_zero_info());
-                add(tm.v_proj.weight_zero_info());
-                add(tm.o_proj.weight_zero_info());
-            }
+            add(b.time_mix.r_proj.weight_zero_info());
+            add(b.time_mix.k_proj.weight_zero_info());
+            add(b.time_mix.v_proj.weight_zero_info());
+            add(b.time_mix.o_proj.weight_zero_info());
             add(b.channel_mix.k_proj.weight_zero_info());
             add(b.channel_mix.r_proj.weight_zero_info());
             add(b.channel_mix.v_proj.weight_zero_info());
@@ -4718,11 +3906,7 @@ impl PackedSpikingRwkv {
         }
     }
 
-    /// Atomically serializes this [`PackedSpikingRwkv`] into a compact `.snnp` binary file:
-    /// - Pure-RWKV (`!config.hybrid.is_enabled()`): writes exact `SNNP0002` format (100% backward-compatible).
-    /// - Hybrid (`config.hybrid.is_enabled()`): writes `SNNP0003` format with per-block
-    ///   `TimeMixKind` tag (`0=Rwkv`, `1=Swa`, `2=Ttt`), storing SWA/TTT linear projections as
-    ///   BF16 raw `u16` bits and TTT `w_init` / `ttt_norm` in FP32.
+    /// Atomically serializes this [`PackedSpikingRwkv`] into a compact `SNNP0002` `.snnp` binary file.
     ///
     /// Writes to `<path>.tmp` and atomically renames into `path` so interrupted writes
     /// never corrupt an existing checkpoint.
@@ -4737,18 +3921,13 @@ impl PackedSpikingRwkv {
         let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
         let tmp_path = PathBuf::from(tmp_os);
-        let is_hybrid = self.config.hybrid.is_enabled();
 
         let write_result = (|| -> io::Result<()> {
             let file = File::create(&tmp_path)?;
             let mut w = BufWriter::new(file);
 
-            // 1. Magic header (SNNP0002 for pure RWKV, SNNP0003 for hybrid)
-            if is_hybrid {
-                w.write_all(SNNP_MAGIC_V3)?;
-            } else {
-                w.write_all(SNNP_MAGIC_V2)?;
-            }
+            // 1. Magic header (SNNP0002)
+            w.write_all(SNNP_MAGIC_V2)?;
 
             // 2. Config JSON
             let cfg_bytes = serde_json::to_vec(&self.config)
@@ -4766,51 +3945,26 @@ impl PackedSpikingRwkv {
             write_u64(&mut w, self.blocks.len() as u64)?;
             for b in &self.blocks {
                 write_layer_norm(&mut w, &b.ln1)?;
-                match &b.time_mix {
-                    PackedBlockTimeMix::Rwkv(tm) => {
-                        if is_hybrid {
-                            write_u8(&mut w, TIME_MIX_TAG_RWKV)?;
-                        }
-                        write_f32_vec(&mut w, &tm.time_decay)?;
-                        write_f32_vec(&mut w, &tm.state_norm_scale)?;
-                        write_f32_vec(&mut w, &tm.time_mix_r)?;
-                        write_f32_vec(&mut w, &tm.time_mix_k)?;
-                        write_f32_vec(&mut w, &tm.time_mix_v)?;
-                        match &tm.dynamic_decay {
-                            Some(dd) => {
-                                write_u8(&mut w, 1)?;
-                                write_f32_vec(&mut w, &dd.time_decay_raw)?;
-                                write_f32_vec(&mut w, &dd.time_mix_w)?;
-                                write_cpu_linear(&mut w, &dd.decay_w1)?;
-                                write_cpu_linear(&mut w, &dd.decay_w2)?;
-                            }
-                            None => write_u8(&mut w, 0)?,
-                        }
-                        write_cont_proj(&mut w, &tm.r_proj)?;
-                        write_cont_proj(&mut w, &tm.k_proj)?;
-                        write_cont_proj(&mut w, &tm.v_proj)?;
-                        write_spike_proj(&mut w, &tm.o_proj)?;
+                let tm = &b.time_mix;
+                write_f32_vec(&mut w, &tm.time_decay)?;
+                write_f32_vec(&mut w, &tm.state_norm_scale)?;
+                write_f32_vec(&mut w, &tm.time_mix_r)?;
+                write_f32_vec(&mut w, &tm.time_mix_k)?;
+                write_f32_vec(&mut w, &tm.time_mix_v)?;
+                match &tm.dynamic_decay {
+                    Some(dd) => {
+                        write_u8(&mut w, 1)?;
+                        write_f32_vec(&mut w, &dd.time_decay_raw)?;
+                        write_f32_vec(&mut w, &dd.time_mix_w)?;
+                        write_cpu_linear(&mut w, &dd.decay_w1)?;
+                        write_cpu_linear(&mut w, &dd.decay_w2)?;
                     }
-                    PackedBlockTimeMix::Swa(swa) => {
-                        debug_assert!(is_hybrid);
-                        write_u8(&mut w, TIME_MIX_TAG_SWA)?;
-                        write_bf16_linear(&mut w, &swa.q_proj)?;
-                        write_bf16_linear(&mut w, &swa.k_proj)?;
-                        write_bf16_linear(&mut w, &swa.v_proj)?;
-                        write_bf16_linear(&mut w, &swa.o_proj)?;
-                    }
-                    PackedBlockTimeMix::Ttt(ttt) => {
-                        debug_assert!(is_hybrid);
-                        write_u8(&mut w, TIME_MIX_TAG_TTT)?;
-                        write_bf16_linear(&mut w, &ttt.q_proj)?;
-                        write_bf16_linear(&mut w, &ttt.k_proj)?;
-                        write_bf16_linear(&mut w, &ttt.v_proj)?;
-                        write_bf16_linear(&mut w, &ttt.o_proj)?;
-                        write_bf16_linear(&mut w, &ttt.gate_proj)?;
-                        write_f32_vec(&mut w, &ttt.w_init)?;
-                        write_layer_norm(&mut w, &ttt.ttt_norm)?;
-                    }
+                    None => write_u8(&mut w, 0)?,
                 }
+                write_cont_proj(&mut w, &tm.r_proj)?;
+                write_cont_proj(&mut w, &tm.k_proj)?;
+                write_cont_proj(&mut w, &tm.v_proj)?;
+                write_spike_proj(&mut w, &tm.o_proj)?;
 
                 write_layer_norm(&mut w, &b.ln2)?;
                 write_f32_vec(&mut w, &b.channel_mix.time_mix_k)?;
@@ -4843,27 +3997,25 @@ impl PackedSpikingRwkv {
         Ok(())
     }
 
-    /// Loads a compact `.snnp` binary checkpoint (`SNNP0001`, `SNNP0002`, or `SNNP0003`) directly
+    /// Loads a compact `.snnp` binary checkpoint (`SNNP0001` or `SNNP0002`) directly
     /// into [`PackedSpikingRwkv`] with zero Burn FP32 weight allocation.
     pub fn load_packed(path: impl AsRef<Path>) -> io::Result<Self> {
         let file = File::open(path.as_ref())?;
         let mut r = BufReader::new(file);
 
-        // 1. Validate magic header (accept SNNP0001, SNNP0002, and SNNP0003)
+        // 1. Validate magic header (accept SNNP0001 and SNNP0002)
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
         let version: u8 = if &magic == SNNP_MAGIC_V1 {
             1
         } else if &magic == SNNP_MAGIC_V2 {
             2
-        } else if &magic == SNNP_MAGIC_V3 {
-            3
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "invalid .snnp magic header: expected {:?}, {:?}, or {:?}, got {:?}",
-                    SNNP_MAGIC_V1, SNNP_MAGIC_V2, SNNP_MAGIC_V3, magic
+                    "invalid .snnp magic header: expected {:?} or {:?}, got {:?}",
+                    SNNP_MAGIC_V1, SNNP_MAGIC_V2, magic
                 ),
             ));
         };
@@ -4901,20 +4053,10 @@ impl PackedSpikingRwkv {
         config
             .try_validate_d_ffn_per_layer(true)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        config
-            .hybrid
-            .try_validate(config.n_layers, config.d_model)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if version == 1 && (config.use_dynamic_decay || config.tie_embeddings) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "SNNP0001 checkpoint cannot enable v2 use_dynamic_decay or tie_embeddings",
-            ));
-        }
-        if version < 3 && config.hybrid.is_enabled() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("SNNP000{version} checkpoint cannot contain hybrid layers (requires SNNP0003)"),
             ));
         }
 
@@ -4938,152 +4080,66 @@ impl PackedSpikingRwkv {
         let mut blocks = Vec::with_capacity(n_blocks);
         for layer_idx in 0..n_blocks {
             let ln1 = read_layer_norm(&mut r, d_model)?;
-            let kind_tag = if version >= 3 {
-                read_u8(&mut r)?
-            } else {
-                TIME_MIX_TAG_RWKV
-            };
-            let expected_kind = config.hybrid.layer_kind(layer_idx);
-            let time_mix = match kind_tag {
-                TIME_MIX_TAG_RWKV => {
-                    if expected_kind != TimeMixKind::Rwkv {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "SNNP0003 layer {layer_idx} tag Rwkv disagrees with config {expected_kind:?}"
-                            ),
-                        ));
-                    }
-                    let time_decay = read_f32_vec_exact(&mut r, d_model)?;
-                    let state_norm_scale = read_f32_vec_exact(&mut r, d_model)?;
-                    let time_mix_r = read_f32_vec_exact(&mut r, d_model)?;
-                    let time_mix_k = read_f32_vec_exact(&mut r, d_model)?;
-                    let time_mix_v = read_f32_vec_exact(&mut r, d_model)?;
-                    let dynamic_decay = if version >= 2 {
-                        match read_u8(&mut r)? {
-                            0 => {
-                                if config.use_dynamic_decay {
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        "SNNP missing dynamic decay payload while config.use_dynamic_decay=true",
-                                    ));
-                                }
-                                None
-                            }
-                            1 => {
-                                if !config.use_dynamic_decay {
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        "SNNP contains dynamic decay payload while config.use_dynamic_decay=false",
-                                    ));
-                                }
-                                let rank = config.decay_lora_rank;
-                                let time_decay_raw = read_f32_vec_exact(&mut r, d_model)?;
-                                let time_mix_w = read_f32_vec_exact(&mut r, d_model)?;
-                                let decay_w1 = read_cpu_linear(&mut r, d_model, rank)?;
-                                let decay_w2 = read_cpu_linear(&mut r, rank, d_model)?;
-                                Some(PackedDynamicDecay {
-                                    time_decay_raw,
-                                    time_mix_w,
-                                    decay_w1,
-                                    decay_w2,
-                                })
-                            }
-                            other => {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("invalid SNNP dynamic_decay flag {other}"),
-                                ));
-                            }
+            let time_decay = read_f32_vec_exact(&mut r, d_model)?;
+            let state_norm_scale = read_f32_vec_exact(&mut r, d_model)?;
+            let time_mix_r = read_f32_vec_exact(&mut r, d_model)?;
+            let time_mix_k = read_f32_vec_exact(&mut r, d_model)?;
+            let time_mix_v = read_f32_vec_exact(&mut r, d_model)?;
+            let dynamic_decay = if version >= 2 {
+                match read_u8(&mut r)? {
+                    0 => {
+                        if config.use_dynamic_decay {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "SNNP missing dynamic decay payload while config.use_dynamic_decay=true",
+                            ));
                         }
-                    } else {
                         None
-                    };
-                    let r_proj = read_cont_proj(&mut r, d_model, d_model)?;
-                    let k_proj = read_cont_proj(&mut r, d_model, d_model)?;
-                    let v_proj = read_cont_proj(&mut r, d_model, d_model)?;
-                    let o_proj = read_spike_proj(&mut r, d_model, d_model)?;
-                    PackedBlockTimeMix::Rwkv(PackedTimeMix {
-                        time_decay,
-                        state_norm_scale,
-                        time_mix_r,
-                        time_mix_k,
-                        time_mix_v,
-                        dynamic_decay,
-                        r_proj,
-                        k_proj,
-                        v_proj,
-                        o_proj,
-                    })
-                }
-                TIME_MIX_TAG_SWA => {
-                    if expected_kind != TimeMixKind::Swa {
+                    }
+                    1 => {
+                        if !config.use_dynamic_decay {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "SNNP contains dynamic decay payload while config.use_dynamic_decay=false",
+                            ));
+                        }
+                        let rank = config.decay_lora_rank;
+                        let time_decay_raw = read_f32_vec_exact(&mut r, d_model)?;
+                        let time_mix_w = read_f32_vec_exact(&mut r, d_model)?;
+                        let decay_w1 = read_cpu_linear(&mut r, d_model, rank)?;
+                        let decay_w2 = read_cpu_linear(&mut r, rank, d_model)?;
+                        Some(PackedDynamicDecay {
+                            time_decay_raw,
+                            time_mix_w,
+                            decay_w1,
+                            decay_w2,
+                        })
+                    }
+                    other => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!(
-                                "SNNP0003 layer {layer_idx} tag Swa disagrees with config {expected_kind:?}"
-                            ),
+                            format!("invalid SNNP dynamic_decay flag {other}"),
                         ));
                     }
-                    let n_q = config.hybrid.swa_q_heads;
-                    let n_kv = config.hybrid.swa_kv_heads;
-                    let head_dim = d_model / n_q;
-                    let kv_dim = n_kv * head_dim;
-                    let q_proj = read_bf16_linear(&mut r, d_model, d_model)?;
-                    let k_proj = read_bf16_linear(&mut r, d_model, kv_dim)?;
-                    let v_proj = read_bf16_linear(&mut r, d_model, kv_dim)?;
-                    let o_proj = read_bf16_linear(&mut r, d_model, d_model)?;
-                    PackedBlockTimeMix::Swa(PackedSwaTimeMix {
-                        q_proj,
-                        k_proj,
-                        v_proj,
-                        o_proj,
-                        d_model,
-                        n_q_heads: n_q,
-                        n_kv_heads: n_kv,
-                        head_dim,
-                        window_size: config.hybrid.swa_window,
-                        rope_inv_freq: compute_rope_inv_freq(head_dim, config.hybrid.rope_theta),
-                    })
                 }
-                TIME_MIX_TAG_TTT => {
-                    if expected_kind != TimeMixKind::Ttt {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "SNNP0003 layer {layer_idx} tag Ttt disagrees with config {expected_kind:?}"
-                            ),
-                        ));
-                    }
-                    let n_heads = config.hybrid.ttt_heads;
-                    let head_dim = d_model / n_heads;
-                    let q_proj = read_bf16_linear(&mut r, d_model, d_model)?;
-                    let k_proj = read_bf16_linear(&mut r, d_model, d_model)?;
-                    let v_proj = read_bf16_linear(&mut r, d_model, d_model)?;
-                    let o_proj = read_bf16_linear(&mut r, d_model, d_model)?;
-                    let gate_proj = read_bf16_linear(&mut r, d_model, n_heads)?;
-                    let w_init = read_f32_vec_exact(&mut r, n_heads * head_dim * head_dim)?;
-                    let ttt_norm = read_layer_norm(&mut r, d_model)?;
-                    PackedBlockTimeMix::Ttt(PackedTttTimeMix {
-                        q_proj,
-                        k_proj,
-                        v_proj,
-                        o_proj,
-                        gate_proj,
-                        w_init,
-                        ttt_norm,
-                        d_model,
-                        n_heads,
-                        head_dim,
-                        ridge_lambda: config.hybrid.ttt_ridge_lambda,
-                    })
-                }
-                other => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid SNNP0003 TimeMix tag {other} at layer {layer_idx}"),
-                    ));
-                }
+            } else {
+                None
+            };
+            let r_proj = read_cont_proj(&mut r, d_model, d_model)?;
+            let k_proj = read_cont_proj(&mut r, d_model, d_model)?;
+            let v_proj = read_cont_proj(&mut r, d_model, d_model)?;
+            let o_proj = read_spike_proj(&mut r, d_model, d_model)?;
+            let time_mix = PackedTimeMix {
+                time_decay,
+                state_norm_scale,
+                time_mix_r,
+                time_mix_k,
+                time_mix_v,
+                dynamic_decay,
+                r_proj,
+                k_proj,
+                v_proj,
+                o_proj,
             };
 
             let ln2 = read_layer_norm(&mut r, d_model)?;
@@ -5108,7 +4164,7 @@ impl PackedSpikingRwkv {
             });
         }
 
-        // 5. Final LayerNorm & LM head (always present in SNNP0001; optional in SNNP0002/SNNP0003)
+        // 5. Final LayerNorm & LM head (always present in SNNP0001; optional in SNNP0002)
         let ln_out = read_layer_norm(&mut r, d_model)?;
         let lm_head = if version >= 2 {
             match read_u8(&mut r)? {
@@ -5218,138 +4274,98 @@ impl PackedSpikingRwkv {
         let mut chan_spikes = vec![0.0f32; max_d_ffn];
 
         for (block, layer_state) in self.blocks.iter().zip(state.layers.iter_mut()) {
-            // 1. TimeMix (Spiking-RWKV / GQA-SWA / TTT-Linear)
+            // 1. SpikingTimeMix
             let h1 = block.ln1.forward_vec(&x);
+            let tm = &block.time_mix;
+            let t_rwkv_shift = PROFILED.then(Instant::now);
+            let xr = mix_vec_cpu(&h1, &layer_state.time_prev_x, &tm.time_mix_r);
+            let xk = mix_vec_cpu(&h1, &layer_state.time_prev_x, &tm.time_mix_k);
+            let xv = mix_vec_cpu(&h1, &layer_state.time_prev_x, &tm.time_mix_v);
+            let dyn_step = tm
+                .dynamic_decay
+                .as_ref()
+                .map(|dd| dd.step_decay_and_scale(&h1, &layer_state.time_prev_x));
+            layer_state.time_prev_x.copy_from_slice(&h1);
+            if let Some(t0) = t_rwkv_shift {
+                prof.rwkv_state_us += t0.elapsed().as_secs_f64() * 1e6;
+            }
 
-            match (&block.time_mix, &mut layer_state.time) {
-                (
-                    PackedBlockTimeMix::Rwkv(tm),
-                    PackedTimeMixState::Rwkv {
-                        time_state,
-                        time_lif_v,
-                        time_prev_x,
-                    },
-                ) => {
-                    let t_rwkv_shift = PROFILED.then(Instant::now);
-                    let xr = mix_vec_cpu(&h1, time_prev_x, &tm.time_mix_r);
-                    let xk = mix_vec_cpu(&h1, time_prev_x, &tm.time_mix_k);
-                    let xv = mix_vec_cpu(&h1, time_prev_x, &tm.time_mix_v);
-                    let dyn_step = tm
-                        .dynamic_decay
-                        .as_ref()
-                        .map(|dd| dd.step_decay_and_scale(&h1, time_prev_x));
-                    time_prev_x.copy_from_slice(&h1);
-                    if let Some(t0) = t_rwkv_shift {
-                        prof.rwkv_state_us += t0.elapsed().as_secs_f64() * 1e6;
-                    }
+            let t_int8_tm = PROFILED.then(Instant::now);
+            let r_raw = tm.r_proj.forward_vec(&xr);
+            let k_raw = tm.k_proj.forward_vec(&xk);
+            let v = tm.v_proj.forward_vec(&xv);
+            if let Some(t0) = t_int8_tm {
+                prof.int8_bit_linear_us += t0.elapsed().as_secs_f64() * 1e6;
+            }
 
-                    let t_int8_tm = PROFILED.then(Instant::now);
-                    let r_raw = tm.r_proj.forward_vec(&xr);
-                    let k_raw = tm.k_proj.forward_vec(&xk);
-                    let v = tm.v_proj.forward_vec(&xv);
-                    if let Some(t0) = t_int8_tm {
-                        prof.int8_bit_linear_us += t0.elapsed().as_secs_f64() * 1e6;
-                    }
+            let (decay_slice, scale_slice): (&[f32], &[f32]) = match &dyn_step {
+                Some((d, s)) => (d.as_slice(), s.as_slice()),
+                None => (tm.time_decay.as_slice(), tm.state_norm_scale.as_slice()),
+            };
 
-                    let (decay_slice, scale_slice): (&[f32], &[f32]) = match &dyn_step {
-                        Some((d, s)) => (d.as_slice(), s.as_slice()),
-                        None => (tm.time_decay.as_slice(), tm.state_norm_scale.as_slice()),
-                    };
+            if PROFILED {
+                let t_state = Instant::now();
+                for c in 0..d_model {
+                    let next_s =
+                        layer_state.time_state[c] * decay_slice[c] + sigmoid_f32(k_raw[c]) * v[c];
+                    layer_state.time_state[c] = next_s;
+                    lif_in_buf[c] = next_s * scale_slice[c];
+                }
+                prof.rwkv_state_us += t_state.elapsed().as_secs_f64() * 1e6;
 
-                    if PROFILED {
-                        let t_state = Instant::now();
-                        for c in 0..d_model {
-                            let next_s =
-                                time_state[c] * decay_slice[c] + sigmoid_f32(k_raw[c]) * v[c];
-                            time_state[c] = next_s;
-                            lif_in_buf[c] = next_s * scale_slice[c];
-                        }
-                        prof.rwkv_state_us += t_state.elapsed().as_secs_f64() * 1e6;
-
-                        let t_lif = Instant::now();
-                        for c in 0..d_model {
-                            let lif_in = lif_in_buf[c];
-                            if self.config.use_dense_baseline {
-                                time_spikes[c] = lif_in * sigmoid_f32(lif_in);
-                                active_spikes += 1;
-                            } else {
-                                let (s, next_v) = lif_step_scalar(lif_in, time_lif_v[c], lif);
-                                time_lif_v[c] = next_v;
-                                time_spikes[c] = s;
-                                if s.abs() > 0.0 {
-                                    active_spikes += 1;
-                                }
-                            }
-                        }
-                        prof.lif_us += t_lif.elapsed().as_secs_f64() * 1e6;
+                let t_lif = Instant::now();
+                for c in 0..d_model {
+                    let lif_in = lif_in_buf[c];
+                    if self.config.use_dense_baseline {
+                        time_spikes[c] = lif_in * sigmoid_f32(lif_in);
+                        active_spikes += 1;
                     } else {
-                        for c in 0..d_model {
-                            let next_s =
-                                time_state[c] * decay_slice[c] + sigmoid_f32(k_raw[c]) * v[c];
-                            time_state[c] = next_s;
-                            let lif_in = next_s * scale_slice[c];
-                            if self.config.use_dense_baseline {
-                                time_spikes[c] = lif_in * sigmoid_f32(lif_in);
-                                active_spikes += 1;
-                            } else {
-                                let (s, next_v) = lif_step_scalar(lif_in, time_lif_v[c], lif);
-                                time_lif_v[c] = next_v;
-                                time_spikes[c] = s;
-                                if s.abs() > 0.0 {
-                                    active_spikes += 1;
-                                }
-                            }
+                        let (s, next_v) = lif_step_scalar(lif_in, layer_state.time_lif_v[c], lif);
+                        layer_state.time_lif_v[c] = next_v;
+                        time_spikes[c] = s;
+                        if s.abs() > 0.0 {
+                            active_spikes += 1;
                         }
                     }
-                    total_neurons += d_model;
+                }
+                prof.lif_us += t_lif.elapsed().as_secs_f64() * 1e6;
+            } else {
+                for c in 0..d_model {
+                    let next_s =
+                        layer_state.time_state[c] * decay_slice[c] + sigmoid_f32(k_raw[c]) * v[c];
+                    layer_state.time_state[c] = next_s;
+                    let lif_in = next_s * scale_slice[c];
+                    if self.config.use_dense_baseline {
+                        time_spikes[c] = lif_in * sigmoid_f32(lif_in);
+                        active_spikes += 1;
+                    } else {
+                        let (s, next_v) = lif_step_scalar(lif_in, layer_state.time_lif_v[c], lif);
+                        layer_state.time_lif_v[c] = next_v;
+                        time_spikes[c] = s;
+                        if s.abs() > 0.0 {
+                            active_spikes += 1;
+                        }
+                    }
+                }
+            }
+            total_neurons += d_model;
 
-                    let t_bit_o = PROFILED.then(Instant::now);
-                    let o_out = tm.o_proj.forward_spikes(
-                        &time_spikes,
-                        lif.max_spike_level,
-                        lif.bipolar,
-                    );
-                    if let Some(t0) = t_bit_o {
-                        prof.bit_linear_us += t0.elapsed().as_secs_f64() * 1e6;
-                    }
+            let t_bit_o = PROFILED.then(Instant::now);
+            let o_out = tm.o_proj.forward_spikes(
+                &time_spikes,
+                lif.max_spike_level,
+                lif.bipolar,
+            );
+            if let Some(t0) = t_bit_o {
+                prof.bit_linear_us += t0.elapsed().as_secs_f64() * 1e6;
+            }
 
-                    let t_gate_tm = PROFILED.then(Instant::now);
-                    for c in 0..d_model {
-                        x[c] += sigmoid_f32(r_raw[c]) * o_out[c];
-                    }
-                    if let Some(t0) = t_gate_tm {
-                        prof.rwkv_state_us += t0.elapsed().as_secs_f64() * 1e6;
-                    }
-                }
-                (
-                    PackedBlockTimeMix::Swa(swa),
-                    PackedTimeMixState::Swa {
-                        k_cache,
-                        v_cache,
-                        pos,
-                        len,
-                    },
-                ) => {
-                    let t_swa = PROFILED.then(Instant::now);
-                    let o_out = swa.forward_step_vec(&h1, k_cache, v_cache, pos, len);
-                    for c in 0..d_model {
-                        x[c] += o_out[c];
-                    }
-                    if let Some(t0) = t_swa {
-                        prof.swa_us += t0.elapsed().as_secs_f64() * 1e6;
-                    }
-                }
-                (PackedBlockTimeMix::Ttt(ttt), PackedTimeMixState::Ttt { fast_w }) => {
-                    let t_ttt = PROFILED.then(Instant::now);
-                    let o_out = ttt.forward_step_vec(&h1, fast_w);
-                    for c in 0..d_model {
-                        x[c] += o_out[c];
-                    }
-                    if let Some(t0) = t_ttt {
-                        prof.ttt_us += t0.elapsed().as_secs_f64() * 1e6;
-                    }
-                }
-                _ => panic!("PackedRwkvLayerState variant does not match PackedBlockTimeMix"),
+            let t_gate_tm = PROFILED.then(Instant::now);
+            for c in 0..d_model {
+                x[c] += sigmoid_f32(r_raw[c]) * o_out[c];
+            }
+            if let Some(t0) = t_gate_tm {
+                prof.rwkv_state_us += t0.elapsed().as_secs_f64() * 1e6;
             }
 
             // 2. SpikingChannelMix
@@ -5437,8 +4453,6 @@ impl PackedSpikingRwkv {
                 + prof.int8_bit_linear_us
                 + prof.lif_us
                 + prof.rwkv_state_us
-                + prof.swa_us
-                + prof.ttt_us
                 + prof.lm_head_us;
             prof.other_us = (step_total_us - accounted_us).max(0.0);
             acc.record_step(prof);
@@ -5510,21 +4524,18 @@ impl PackedSpikingRwkv {
             .blocks
             .iter()
             .map(|b| {
-                let time_mix = match &b.time_mix {
-                    PackedBlockTimeMix::Rwkv(tm) => GpuPackedBlockTimeMix::Rwkv(GpuPackedTimeMix {
-                        time_decay: tm.time_decay.clone(),
-                        state_norm_scale: tm.state_norm_scale.clone(),
-                        time_mix_r: tm.time_mix_r.clone(),
-                        time_mix_k: tm.time_mix_k.clone(),
-                        time_mix_v: tm.time_mix_v.clone(),
-                        dynamic_decay: tm.dynamic_decay.clone(),
-                        r_proj: upload_cont_proj(&tm.r_proj),
-                        k_proj: upload_cont_proj(&tm.k_proj),
-                        v_proj: upload_cont_proj(&tm.v_proj),
-                        o_proj: upload_spike_proj(&tm.o_proj),
-                    }),
-                    PackedBlockTimeMix::Swa(swa) => GpuPackedBlockTimeMix::Swa(swa.clone()),
-                    PackedBlockTimeMix::Ttt(ttt) => GpuPackedBlockTimeMix::Ttt(ttt.clone()),
+                let tm = &b.time_mix;
+                let time_mix = GpuPackedTimeMix {
+                    time_decay: tm.time_decay.clone(),
+                    state_norm_scale: tm.state_norm_scale.clone(),
+                    time_mix_r: tm.time_mix_r.clone(),
+                    time_mix_k: tm.time_mix_k.clone(),
+                    time_mix_v: tm.time_mix_v.clone(),
+                    dynamic_decay: tm.dynamic_decay.clone(),
+                    r_proj: upload_cont_proj(&tm.r_proj),
+                    k_proj: upload_cont_proj(&tm.k_proj),
+                    v_proj: upload_cont_proj(&tm.v_proj),
+                    o_proj: upload_spike_proj(&tm.o_proj),
                 };
                 GpuPackedRwkvBlock {
                     ln1: b.ln1.clone(),
@@ -5642,16 +4653,9 @@ struct GpuPackedChannelMix {
 }
 
 #[derive(Clone, Debug)]
-enum GpuPackedBlockTimeMix {
-    Rwkv(GpuPackedTimeMix),
-    Swa(PackedSwaTimeMix),
-    Ttt(PackedTttTimeMix),
-}
-
-#[derive(Clone, Debug)]
 struct GpuPackedRwkvBlock {
     ln1: CpuLayerNorm,
-    time_mix: GpuPackedBlockTimeMix,
+    time_mix: GpuPackedTimeMix,
     ln2: CpuLayerNorm,
     channel_mix: GpuPackedChannelMix,
 }
@@ -5684,17 +4688,14 @@ impl GpuPackedSpikingRwkv {
         &self.config
     }
 
-    /// Computes per-layer and aggregate `time_decay` half-life diagnostics across all RWKV layers
-    /// (matching [`SpikingRwkv::decay_diagnostics`] identically and skipping grafted SWA/TTT layers).
+    /// Computes per-layer and aggregate `time_decay` half-life diagnostics across all layers
+    /// (matching [`SpikingRwkv::decay_diagnostics`] identically).
     pub fn decay_diagnostics(&self) -> DecayDiagnosticsReport {
         let per_layer_decays: Vec<(usize, Vec<f32>)> = self
             .blocks
             .iter()
             .enumerate()
-            .filter_map(|(idx, b)| match &b.time_mix {
-                GpuPackedBlockTimeMix::Rwkv(tm) => Some((idx, tm.time_decay.clone())),
-                GpuPackedBlockTimeMix::Swa(_) | GpuPackedBlockTimeMix::Ttt(_) => None,
-            })
+            .map(|(idx, b)| (idx, b.time_mix.time_decay.clone()))
             .collect();
         build_decay_diagnostics_report(&self.config, &per_layer_decays)
     }
@@ -5715,12 +4716,10 @@ impl GpuPackedSpikingRwkv {
     pub fn packed_weight_bytes(&self) -> usize {
         let mut total = 0usize;
         for b in &self.blocks {
-            if let GpuPackedBlockTimeMix::Rwkv(tm) = &b.time_mix {
-                total += tm.r_proj.packed_bytes();
-                total += tm.k_proj.packed_bytes();
-                total += tm.v_proj.packed_bytes();
-                total += tm.o_proj.packed_bytes();
-            }
+            total += b.time_mix.r_proj.packed_bytes();
+            total += b.time_mix.k_proj.packed_bytes();
+            total += b.time_mix.v_proj.packed_bytes();
+            total += b.time_mix.o_proj.packed_bytes();
             total += b.channel_mix.k_proj.packed_bytes();
             total += b.channel_mix.r_proj.packed_bytes();
             total += b.channel_mix.v_proj.packed_bytes();
@@ -5737,33 +4736,13 @@ impl GpuPackedSpikingRwkv {
     /// Initializes an `O(1)` [`PackedRwkvState`] for autoregressive GPU-packed inference.
     pub fn init_packed_state(&self) -> PackedRwkvState {
         let d_model = self.config.d_model;
-        let layers = self
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(layer_idx, b)| {
+        let layers = (0..self.blocks.len())
+            .map(|layer_idx| {
                 let d_ffn = self.config.d_ffn_for_layer(layer_idx);
-                let time = match &b.time_mix {
-                    GpuPackedBlockTimeMix::Rwkv(_) => PackedTimeMixState::Rwkv {
-                        time_state: vec![0.0f32; d_model],
-                        time_lif_v: vec![0.0f32; d_model],
-                        time_prev_x: vec![0.0f32; d_model],
-                    },
-                    GpuPackedBlockTimeMix::Swa(swa) => {
-                        let kv_elems = swa.kv_cache_elems();
-                        PackedTimeMixState::Swa {
-                            k_cache: vec![0u16; kv_elems],
-                            v_cache: vec![0u16; kv_elems],
-                            pos: 0,
-                            len: 0,
-                        }
-                    }
-                    GpuPackedBlockTimeMix::Ttt(ttt) => PackedTimeMixState::Ttt {
-                        fast_w: ttt.w_init.clone(),
-                    },
-                };
                 PackedRwkvLayerState {
-                    time,
+                    time_state: vec![0.0f32; d_model],
+                    time_lif_v: vec![0.0f32; d_model],
+                    time_prev_x: vec![0.0f32; d_model],
                     channel_lif_v: vec![0.0f32; d_ffn],
                     channel_prev_x: vec![0.0f32; d_model],
                 }
@@ -5799,84 +4778,53 @@ impl GpuPackedSpikingRwkv {
         let mut chan_spikes = vec![0.0f32; max_d_ffn];
 
         for (block, layer_state) in self.blocks.iter().zip(state.layers.iter_mut()) {
-            // 1. TimeMix (Spiking-RWKV / GQA-SWA / TTT-Linear)
+            // 1. SpikingTimeMix
             let h1 = block.ln1.forward_vec(&x);
-            match (&block.time_mix, &mut layer_state.time) {
-                (
-                    GpuPackedBlockTimeMix::Rwkv(tm),
-                    PackedTimeMixState::Rwkv {
-                        time_state,
-                        time_lif_v,
-                        time_prev_x,
-                    },
-                ) => {
-                    let xr = mix_vec_cpu(&h1, time_prev_x, &tm.time_mix_r);
-                    let xk = mix_vec_cpu(&h1, time_prev_x, &tm.time_mix_k);
-                    let xv = mix_vec_cpu(&h1, time_prev_x, &tm.time_mix_v);
-                    let dyn_step = tm
-                        .dynamic_decay
-                        .as_ref()
-                        .map(|dd| dd.step_decay_and_scale(&h1, time_prev_x));
-                    time_prev_x.copy_from_slice(&h1);
+            let tm = &block.time_mix;
+            let xr = mix_vec_cpu(&h1, &layer_state.time_prev_x, &tm.time_mix_r);
+            let xk = mix_vec_cpu(&h1, &layer_state.time_prev_x, &tm.time_mix_k);
+            let xv = mix_vec_cpu(&h1, &layer_state.time_prev_x, &tm.time_mix_v);
+            let dyn_step = tm
+                .dynamic_decay
+                .as_ref()
+                .map(|dd| dd.step_decay_and_scale(&h1, &layer_state.time_prev_x));
+            layer_state.time_prev_x.copy_from_slice(&h1);
 
-                    let r_raw = tm.r_proj.forward_vec(&xr);
-                    let k_raw = tm.k_proj.forward_vec(&xk);
-                    let v = tm.v_proj.forward_vec(&xv);
+            let r_raw = tm.r_proj.forward_vec(&xr);
+            let k_raw = tm.k_proj.forward_vec(&xk);
+            let v = tm.v_proj.forward_vec(&xv);
 
-                    let (decay_slice, scale_slice): (&[f32], &[f32]) = match &dyn_step {
-                        Some((d, s)) => (d.as_slice(), s.as_slice()),
-                        None => (tm.time_decay.as_slice(), tm.state_norm_scale.as_slice()),
-                    };
+            let (decay_slice, scale_slice): (&[f32], &[f32]) = match &dyn_step {
+                Some((d, s)) => (d.as_slice(), s.as_slice()),
+                None => (tm.time_decay.as_slice(), tm.state_norm_scale.as_slice()),
+            };
 
-                    for c in 0..d_model {
-                        let next_s =
-                            time_state[c] * decay_slice[c] + sigmoid_f32(k_raw[c]) * v[c];
-                        time_state[c] = next_s;
-                        let lif_in = next_s * scale_slice[c];
-                        if self.config.use_dense_baseline {
-                            time_spikes[c] = lif_in * sigmoid_f32(lif_in);
-                            active_spikes += 1;
-                        } else {
-                            let (s, next_v) = lif_step_scalar(lif_in, time_lif_v[c], lif);
-                            time_lif_v[c] = next_v;
-                            time_spikes[c] = s;
-                            if s.abs() > 0.0 {
-                                active_spikes += 1;
-                            }
-                        }
-                    }
-                    total_neurons += d_model;
-
-                    let o_out = tm.o_proj.forward_spikes(
-                        &time_spikes,
-                        lif.max_spike_level,
-                        lif.bipolar,
-                    );
-                    for c in 0..d_model {
-                        x[c] += sigmoid_f32(r_raw[c]) * o_out[c];
+            for c in 0..d_model {
+                let next_s =
+                    layer_state.time_state[c] * decay_slice[c] + sigmoid_f32(k_raw[c]) * v[c];
+                layer_state.time_state[c] = next_s;
+                let lif_in = next_s * scale_slice[c];
+                if self.config.use_dense_baseline {
+                    time_spikes[c] = lif_in * sigmoid_f32(lif_in);
+                    active_spikes += 1;
+                } else {
+                    let (s, next_v) = lif_step_scalar(lif_in, layer_state.time_lif_v[c], lif);
+                    layer_state.time_lif_v[c] = next_v;
+                    time_spikes[c] = s;
+                    if s.abs() > 0.0 {
+                        active_spikes += 1;
                     }
                 }
-                (
-                    GpuPackedBlockTimeMix::Swa(swa),
-                    PackedTimeMixState::Swa {
-                        k_cache,
-                        v_cache,
-                        pos,
-                        len,
-                    },
-                ) => {
-                    let o_out = swa.forward_step_vec(&h1, k_cache, v_cache, pos, len);
-                    for c in 0..d_model {
-                        x[c] += o_out[c];
-                    }
-                }
-                (GpuPackedBlockTimeMix::Ttt(ttt), PackedTimeMixState::Ttt { fast_w }) => {
-                    let o_out = ttt.forward_step_vec(&h1, fast_w);
-                    for c in 0..d_model {
-                        x[c] += o_out[c];
-                    }
-                }
-                _ => panic!("PackedRwkvLayerState variant does not match GpuPackedBlockTimeMix"),
+            }
+            total_neurons += d_model;
+
+            let o_out = tm.o_proj.forward_spikes(
+                &time_spikes,
+                lif.max_spike_level,
+                lif.bipolar,
+            );
+            for c in 0..d_model {
+                x[c] += sigmoid_f32(r_raw[c]) * o_out[c];
             }
 
             // 2. SpikingChannelMix
@@ -5954,10 +4902,6 @@ impl GpuPackedSpikingRwkv {
 
 const PROJ_TAG_DENSE: u8 = 0;
 const PROJ_TAG_TERNARY: u8 = 1;
-
-const TIME_MIX_TAG_RWKV: u8 = 0;
-const TIME_MIX_TAG_SWA: u8 = 1;
-const TIME_MIX_TAG_TTT: u8 = 2;
 
 fn write_u8(w: &mut impl Write, v: u8) -> io::Result<()> {
     w.write_all(&[v])
@@ -6140,82 +5084,6 @@ fn read_cpu_linear(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid CpuLinear bias flag {other}"),
-            ));
-        }
-    };
-    Ok(CpuLinear {
-        d_in,
-        d_out,
-        weight,
-        bias,
-    })
-}
-
-fn write_bf16_linear(w: &mut impl Write, lin: &CpuLinear) -> io::Result<()> {
-    write_u64(w, lin.d_in as u64)?;
-    write_u64(w, lin.d_out as u64)?;
-    write_u64(w, lin.weight.len() as u64)?;
-    let mut buf = Vec::with_capacity(lin.weight.len().min(4096) * 2);
-    for chunk in lin.weight.chunks(4096) {
-        buf.clear();
-        for &v in chunk {
-            buf.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-        }
-        w.write_all(&buf)?;
-    }
-    match &lin.bias {
-        Some(bias) => {
-            write_u8(w, 1)?;
-            write_f32_vec(w, bias)?;
-        }
-        None => write_u8(w, 0)?,
-    }
-    Ok(())
-}
-
-fn read_bf16_linear(
-    r: &mut impl Read,
-    expected_d_in: usize,
-    expected_d_out: usize,
-) -> io::Result<CpuLinear> {
-    let d_in = read_u64_usize(r)?;
-    let d_out = read_u64_usize(r)?;
-    if d_in != expected_d_in || d_out != expected_d_out {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                ".snnp BF16 linear dims ({d_in}, {d_out}) != expected ({expected_d_in}, {expected_d_out})"
-            ),
-        ));
-    }
-    let expected_len = d_in * d_out;
-    let len = read_u64_usize(r)?;
-    if len != expected_len {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(".snnp BF16 linear weight len {len} != expected {expected_len}"),
-        ));
-    }
-    let mut weight = Vec::with_capacity(len);
-    let mut buf = vec![0u8; len.min(4096) * 2];
-    let mut remaining = len;
-    while remaining > 0 {
-        let take = remaining.min(4096);
-        let slice = &mut buf[..take * 2];
-        r.read_exact(slice)?;
-        for &bytes in slice.as_chunks::<2>().0 {
-            weight.push(bf16_bits_to_f32(u16::from_le_bytes(bytes)));
-        }
-        remaining -= take;
-    }
-    let has_bias = read_u8(r)?;
-    let bias = match has_bias {
-        0 => None,
-        1 => Some(read_f32_vec_exact(r, d_out)?),
-        other => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid BF16 linear bias flag {other}"),
             ));
         }
     };
@@ -6537,24 +5405,7 @@ mod tests {
         model.embed.weight =
             deterministic_param_2d(&mut rng, cfg.vocab_size, cfg.d_model, 0.5, device);
         for block in &mut model.blocks {
-            if let Some(tm) = &mut block.time_mix {
-                populate_deterministic_time_mix(tm, &mut rng, device);
-            }
-            if let Some(swa) = &mut block.swa_time_mix {
-                let s = 1.0f32 / (swa.d_model as f32).sqrt();
-                set_deterministic_linear(&mut swa.q_proj, &mut rng, s, device);
-                set_deterministic_linear(&mut swa.k_proj, &mut rng, s, device);
-                set_deterministic_linear(&mut swa.v_proj, &mut rng, s, device);
-                set_deterministic_linear(&mut swa.o_proj, &mut rng, s, device);
-            }
-            if let Some(ttt) = &mut block.ttt_time_mix {
-                let s = 1.0f32 / (ttt.d_model as f32).sqrt();
-                set_deterministic_linear(&mut ttt.q_proj, &mut rng, s, device);
-                set_deterministic_linear(&mut ttt.k_proj, &mut rng, s, device);
-                set_deterministic_linear(&mut ttt.v_proj, &mut rng, s, device);
-                set_deterministic_linear(&mut ttt.o_proj, &mut rng, s, device);
-                set_deterministic_linear(&mut ttt.gate_proj, &mut rng, s, device);
-            }
+            populate_deterministic_time_mix(&mut block.time_mix, &mut rng, device);
             populate_deterministic_channel_mix(&mut block.channel_mix, &mut rng, device);
         }
         if let Some(lm_head) = &mut model.lm_head {
@@ -6596,79 +5447,48 @@ mod tests {
             let mut x = packed.embed_weight[token_id * d_model..(token_id + 1) * d_model].to_vec();
             for (block, layer_state) in packed.blocks.iter().zip(state.layers.iter_mut()) {
                 let h1 = block.ln1.forward_vec(&x);
-                match (&block.time_mix, &mut layer_state.time) {
-                    (
-                        PackedBlockTimeMix::Rwkv(tm),
-                        PackedTimeMixState::Rwkv {
-                            time_state,
-                            time_lif_v,
-                            time_prev_x,
-                        },
-                    ) => {
-                        let xr = mix_vec_cpu(&h1, time_prev_x, &tm.time_mix_r);
-                        let xk = mix_vec_cpu(&h1, time_prev_x, &tm.time_mix_k);
-                        let xv = mix_vec_cpu(&h1, time_prev_x, &tm.time_mix_v);
-                        let dyn_step = tm
-                            .dynamic_decay
-                            .as_ref()
-                            .map(|dd| dd.step_decay_and_scale(&h1, time_prev_x));
-                        time_prev_x.copy_from_slice(&h1);
+                let tm = &block.time_mix;
+                let xr = mix_vec_cpu(&h1, &layer_state.time_prev_x, &tm.time_mix_r);
+                let xk = mix_vec_cpu(&h1, &layer_state.time_prev_x, &tm.time_mix_k);
+                let xv = mix_vec_cpu(&h1, &layer_state.time_prev_x, &tm.time_mix_v);
+                let dyn_step = tm
+                    .dynamic_decay
+                    .as_ref()
+                    .map(|dd| dd.step_decay_and_scale(&h1, &layer_state.time_prev_x));
+                layer_state.time_prev_x.copy_from_slice(&h1);
 
-                        let r_raw = tm.r_proj.forward_vec(&xr);
-                        let k_raw = tm.k_proj.forward_vec(&xk);
-                        let v = tm.v_proj.forward_vec(&xv);
+                let r_raw = tm.r_proj.forward_vec(&xr);
+                let k_raw = tm.k_proj.forward_vec(&xk);
+                let v = tm.v_proj.forward_vec(&xv);
 
-                        let (decay_slice, scale_slice): (&[f32], &[f32]) = match &dyn_step {
-                            Some((d, s)) => (d.as_slice(), s.as_slice()),
-                            None => (tm.time_decay.as_slice(), tm.state_norm_scale.as_slice()),
-                        };
+                let (decay_slice, scale_slice): (&[f32], &[f32]) = match &dyn_step {
+                    Some((d, s)) => (d.as_slice(), s.as_slice()),
+                    None => (tm.time_decay.as_slice(), tm.state_norm_scale.as_slice()),
+                };
 
-                        for c in 0..d_model {
-                            let next_s =
-                                time_state[c] * decay_slice[c] + sigmoid_f32(k_raw[c]) * v[c];
-                            time_state[c] = next_s;
-                            let lif_in = next_s * scale_slice[c];
-                            let v_pre = time_lif_v[c] * lif.beta + lif_in;
-                            check_v(v_pre);
-                            let (s, next_v) = lif_step_scalar(lif_in, time_lif_v[c], lif);
-                            time_lif_v[c] = next_v;
-                            time_spikes[c] = s;
-                            if s > 0.0 {
-                                active_spikes += 1;
-                            }
-                        }
-                        total_neurons += d_model;
-
-                        let o_out = tm.o_proj.forward_spikes(
-                            &time_spikes,
-                            lif.max_spike_level,
-                            lif.bipolar,
-                        );
-                        for c in 0..d_model {
-                            x[c] += sigmoid_f32(r_raw[c]) * o_out[c];
-                        }
+                for c in 0..d_model {
+                    let next_s =
+                        layer_state.time_state[c] * decay_slice[c] + sigmoid_f32(k_raw[c]) * v[c];
+                    layer_state.time_state[c] = next_s;
+                    let lif_in = next_s * scale_slice[c];
+                    let v_pre = layer_state.time_lif_v[c] * lif.beta + lif_in;
+                    check_v(v_pre);
+                    let (s, next_v) = lif_step_scalar(lif_in, layer_state.time_lif_v[c], lif);
+                    layer_state.time_lif_v[c] = next_v;
+                    time_spikes[c] = s;
+                    if s > 0.0 {
+                        active_spikes += 1;
                     }
-                    (
-                        PackedBlockTimeMix::Swa(swa),
-                        PackedTimeMixState::Swa {
-                            k_cache,
-                            v_cache,
-                            pos,
-                            len,
-                        },
-                    ) => {
-                        let o_out = swa.forward_step_vec(&h1, k_cache, v_cache, pos, len);
-                        for c in 0..d_model {
-                            x[c] += o_out[c];
-                        }
-                    }
-                    (PackedBlockTimeMix::Ttt(ttt), PackedTimeMixState::Ttt { fast_w }) => {
-                        let o_out = ttt.forward_step_vec(&h1, fast_w);
-                        for c in 0..d_model {
-                            x[c] += o_out[c];
-                        }
-                    }
-                    _ => unreachable!(),
+                }
+                total_neurons += d_model;
+
+                let o_out = tm.o_proj.forward_spikes(
+                    &time_spikes,
+                    lif.max_spike_level,
+                    lif.bipolar,
+                );
+                for c in 0..d_model {
+                    x[c] += sigmoid_f32(r_raw[c]) * o_out[c];
                 }
 
                 let h2 = block.ln2.forward_vec(&x);
@@ -7116,8 +5936,6 @@ mod tests {
         // Verify gradients flow into time_decay_raw, BitLinear v_proj, and BitLinear o_proj
         let decay_grad = model.blocks[0]
             .time_mix
-            .as_ref()
-            .unwrap()
             .time_decay_raw
             .grad(&grads)
             .expect("time_decay_raw must receive gradient");
@@ -7139,8 +5957,6 @@ mod tests {
         assert!(v_vals.iter().all(|g| g.is_finite()));
         let o_bit = model.blocks[0]
             .time_mix
-            .as_ref()
-            .unwrap()
             .o_proj
             .bit
             .as_ref()
@@ -7156,8 +5972,6 @@ mod tests {
         // Verify GradientsParams + AdamW step updates model cleanly
         let decay_before = model.blocks[0]
             .time_mix
-            .as_ref()
-            .unwrap()
             .time_decay_raw
             .val()
             .into_data()
@@ -7168,8 +5982,6 @@ mod tests {
         let updated_model = optim.step(1e-2, model, grads_params);
         let decay_after = updated_model.blocks[0]
             .time_mix
-            .as_ref()
-            .unwrap()
             .time_decay_raw
             .val()
             .into_data()
@@ -7555,8 +6367,8 @@ mod tests {
         );
 
         // Ensure embed and lm_head remain high-precision while all block projections are ternary
-        assert!(model.blocks[0].time_mix.as_ref().unwrap().r_proj.is_none());
-        assert!(model.blocks[0].time_mix.as_ref().unwrap().r_proj_bit.is_some());
+        assert!(model.blocks[0].time_mix.r_proj.is_none());
+        assert!(model.blocks[0].time_mix.r_proj_bit.is_some());
         assert!(model.blocks[0].channel_mix.k_proj.is_none());
         assert!(model.blocks[0].channel_mix.k_proj_bit.is_some());
 
@@ -7635,8 +6447,6 @@ mod tests {
 
         let r_bit = ad_model.blocks[0]
             .time_mix
-            .as_ref()
-            .unwrap()
             .r_proj_bit
             .as_ref()
             .expect("r_proj_bit must exist");
@@ -7926,9 +6736,9 @@ mod tests {
             &device,
         );
         assert!(model.lm_head.is_none());
-        assert!(model.blocks[0].time_mix.as_ref().unwrap().time_mix_w.is_some());
-        assert!(model.blocks[0].time_mix.as_ref().unwrap().decay_w1.is_some());
-        assert!(model.blocks[0].time_mix.as_ref().unwrap().decay_w2.is_some());
+        assert!(model.blocks[0].time_mix.time_mix_w.is_some());
+        assert!(model.blocks[0].time_mix.decay_w1.is_some());
+        assert!(model.blocks[0].time_mix.decay_w2.is_some());
 
         // Parameter accounting: compare against v1 baseline with identical dims
         let cfg_v1 = SpikingRwkvConfig::new(64, 37, 2)
@@ -8137,7 +6947,7 @@ mod tests {
             );
         };
 
-        let tm0 = model.blocks[0].time_mix.as_ref().unwrap();
+        let tm0 = &model.blocks[0].time_mix;
         let w1_grad = tm0
             .decay_w1
             .as_ref()
@@ -8214,8 +7024,6 @@ mod tests {
         let updated = optim.step(1e-2, model, grads_params);
         let w2_after = updated.blocks[0]
             .time_mix
-            .as_ref()
-            .unwrap()
             .decay_w2
             .as_ref()
             .unwrap()
@@ -8329,9 +7137,7 @@ mod tests {
             write_f32_vec(&mut w, &packed_v1.embed_weight).unwrap();
             write_u64(&mut w, packed_v1.blocks.len() as u64).unwrap();
             for b in &packed_v1.blocks {
-                let PackedBlockTimeMix::Rwkv(tm) = &b.time_mix else {
-                    unreachable!("v1 test must be pure RWKV");
-                };
+                let tm = &b.time_mix;
                 write_layer_norm(&mut w, &b.ln1).unwrap();
                 write_f32_vec(&mut w, &tm.time_decay).unwrap();
                 write_f32_vec(&mut w, &tm.state_norm_scale).unwrap();
@@ -8793,7 +7599,7 @@ mod tests {
         assert!(fresh_model.config().anchored_decay);
         let expected_anchor = multiscale_decay_raw_vec(32);
         for block in &fresh_model.blocks {
-            let tm = block.time_mix.as_ref().unwrap();
+            let tm = &block.time_mix;
             assert!(tm.anchored_decay);
             let raw_delta = tm
                 .time_decay_raw
@@ -8837,7 +7643,7 @@ mod tests {
                 let drifted: Vec<f32> = (0..32)
                     .map(|c| -0.5 - 3.2 * (c as f32 / 31.0) - 0.1 * l_idx as f32)
                     .collect();
-                let tm = block.time_mix.as_mut().unwrap();
+                let tm = &mut block.time_mix;
                 let old_id = tm.time_decay_raw.id;
                 tm.time_decay_raw = Param::initialized(
                     old_id,
@@ -8859,12 +7665,7 @@ mod tests {
 
             let migrated = legacy.convert_to_anchored_decay();
             assert!(migrated.config().anchored_decay);
-            assert!(
-                migrated
-                    .blocks
-                    .iter()
-                    .all(|b| b.time_mix.as_ref().unwrap().anchored_decay)
-            );
+            assert!(migrated.blocks.iter().all(|b| b.time_mix.anchored_decay));
 
             // Idempotency: calling convert_to_anchored_decay() again must be a no-op
             let migrated = migrated.convert_to_anchored_decay();
@@ -8928,8 +7729,6 @@ mod tests {
                 .iter()
                 .map(|b| {
                     b.time_mix
-                        .as_ref()
-                        .unwrap()
                         .time_decay_raw
                         .val()
                         .into_data()
@@ -8944,7 +7743,7 @@ mod tests {
             for (l_idx, block) in migrated.blocks.iter().enumerate() {
                 let g = bw
                     .grads
-                    .get::<1>(block.time_mix.as_ref().unwrap().time_decay_raw.id)
+                    .get::<1>(block.time_mix.time_decay_raw.id)
                     .unwrap_or_else(|| {
                         panic!("layer {l_idx} time_decay_raw must receive gradient after migration (gc={use_gc})")
                     });
@@ -8965,8 +7764,6 @@ mod tests {
             for (l_idx, block) in updated.blocks.iter().enumerate() {
                 let after = block
                     .time_mix
-                    .as_ref()
-                    .unwrap()
                     .time_decay_raw
                     .val()
                     .into_data()
@@ -8995,7 +7792,7 @@ mod tests {
             let make_shrunk_model = |anchored: bool| {
                 let mut m = deterministic_spiking_rwkv(&cfg, 0xA11C_2000, &ad_device);
                 for block in &mut m.blocks {
-                    let tm = block.time_mix.as_mut().unwrap();
+                    let tm = &mut block.time_mix;
                     let old_id = tm.time_decay_raw.id;
                     let shrunk = vec![-4.0f32; 32];
                     tm.time_decay_raw = Param::initialized(
@@ -9073,7 +7870,7 @@ mod tests {
                 let deltas: Vec<f32> = (0..32)
                     .map(|c| 0.25 * ((c as f32 / 31.0) - 0.5) + 0.05 * l_idx as f32)
                     .collect();
-                let tm = block.time_mix.as_mut().unwrap();
+                let tm = &mut block.time_mix;
                 let old_id = tm.time_decay_raw.id;
                 tm.time_decay_raw = Param::initialized(
                     old_id,
@@ -9256,7 +8053,7 @@ mod tests {
             assert_eq!(m_bf16.embed.weight.val().dtype(), DType::F32);
             assert_eq!(m_bf16.ln_out.gamma.val().dtype(), DType::F32);
             for blk in &m_bf16.blocks {
-                let tm = blk.time_mix.as_ref().unwrap();
+                let tm = &blk.time_mix;
                 assert_eq!(blk.ln1.gamma.val().dtype(), DType::F32);
                 assert_eq!(tm.time_decay_raw.val().dtype(), DType::F32);
                 assert_eq!(
@@ -9350,8 +8147,6 @@ mod tests {
                 assert_eq!(
                     m_bf16.blocks[0]
                         .time_mix
-                        .as_ref()
-                        .unwrap()
                         .time_decay_raw
                         .val()
                         .dtype(),
@@ -9538,686 +8333,6 @@ mod tests {
             out_bf16.avg_w_zero
         );
 
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-
-    // ========================================================================
-    // Hybrid TTT-Linear + GQA SWA Grafting Unit Tests
-    // ========================================================================
-
-    #[test]
-    fn hybrid_swa_seq_vs_ring_buffer_step_wraparound_and_zero_init() {
-        let device = test_device();
-        let d_model = 32;
-        let n_q_heads = 4;
-        let n_kv_heads = 2;
-        let window_size = 8;
-        let seq_len = 24; // 3x window_size -> explicitly exercises ring-buffer wraparound!
-        let batch = 2;
-
-        // 1. Zero-init o_proj produces exact 0.0 output at step 0
-        let swa_zero = HybridSwaTimeMix::new(
-            d_model,
-            n_q_heads,
-            n_kv_heads,
-            window_size,
-            10_000.0,
-            true,
-            false,
-            &device,
-        );
-        let mut rng = SplitMix64::new(0x5AA0_0001);
-        let x_data: Vec<f32> = (0..batch * seq_len * d_model)
-            .map(|_| rng.next_f32_signed() * 0.7)
-            .collect();
-        let x = Tensor::<3>::from_data(TensorData::new(x_data, [batch, seq_len, d_model]), &device);
-        let y_zero = swa_zero
-            .forward(x.clone())
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-        assert!(
-            y_zero.iter().all(|&v| v == 0.0),
-            "zero_init_o_proj == true must produce exact 0.0 output"
-        );
-
-        // 2. Non-zero weights: seq forward vs 1-token ring-buffer forward_step across T=24, W=8
-        let mut swa = HybridSwaTimeMix::new(
-            d_model,
-            n_q_heads,
-            n_kv_heads,
-            window_size,
-            10_000.0,
-            false,
-            false,
-            &device,
-        );
-        let scale = 1.0f32 / (d_model as f32).sqrt();
-        set_deterministic_linear(&mut swa.q_proj, &mut rng, scale, &device);
-        set_deterministic_linear(&mut swa.k_proj, &mut rng, scale, &device);
-        set_deterministic_linear(&mut swa.v_proj, &mut rng, scale, &device);
-        set_deterministic_linear(&mut swa.o_proj, &mut rng, scale, &device);
-
-        let seq_out = swa
-            .forward(x.clone())
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-
-        let mut state = swa.init_state(batch, &device);
-        let mut step_outs = Vec::with_capacity(seq_len);
-        for t in 0..seq_len {
-            let x_t = x
-                .clone()
-                .slice([0..batch, t..t + 1, 0..d_model])
-                .squeeze_dim::<2>(1);
-            let y_t = swa.forward_step(x_t, &mut state);
-            assert_eq!(state.pos, t + 1);
-            assert_eq!(state.len, (t + 1).min(window_size));
-            step_outs.push(y_t);
-        }
-        let stepped = Tensor::stack::<3>(step_outs, 1)
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-
-        let max_diff = seq_out
-            .iter()
-            .zip(stepped.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            max_diff < 1e-4,
-            "HybridSwaTimeMix seq vs ring-buffer step (T={seq_len}, W={window_size}) max_abs_diff = {max_diff:.6e} >= 1e-4"
-        );
-
-        // 3. Verify pure-Rust BF16 roundtrip helper accuracy
-        for &val in &[0.0f32, -0.0, 1.0, -3.5, 0.015625, 1234.5, -0.000123] {
-            let rt = bf16_bits_to_f32(f32_to_bf16_bits(val));
-            if val == 0.0 {
-                assert_eq!(rt, 0.0);
-            } else {
-                assert!(((rt - val) / val).abs() < 0.01);
-            }
-        }
-    }
-
-    #[test]
-    fn hybrid_ttt_sherman_morrison_parity_woodbury_autodiff_and_zero_init() {
-        let device = test_device();
-        let d_model = 24;
-        let n_heads = 3;
-        let head_dim = d_model / n_heads;
-        let batch = 2;
-        let seq_len = 10;
-
-        let mut rng = SplitMix64::new(0x7770_0001);
-        let x_data: Vec<f32> = (0..batch * seq_len * d_model)
-            .map(|_| rng.next_f32_signed() * 0.8)
-            .collect();
-        let x = Tensor::<3>::from_data(TensorData::new(x_data.clone(), [batch, seq_len, d_model]), &device);
-
-        // 1. Zero-init o_proj produces exact 0.0 output
-        let ttt_zero = TttLinearTimeMix::new(d_model, n_heads, 4, 1.0, true, false, &device);
-        let y_zero = ttt_zero
-            .forward(x.clone())
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-        assert!(
-            y_zero.iter().all(|&v| v == 0.0),
-            "TttLinearTimeMix zero_init_o_proj == true must produce exact 0.0"
-        );
-
-        // 2. C = 1 chunk forward vs O(1) Sherman-Morrison forward_step (< 1e-5)
-        let mut ttt_c1 = TttLinearTimeMix::new(d_model, n_heads, 1, 1.0, false, false, &device);
-        let scale = 1.0f32 / (d_model as f32).sqrt();
-        set_deterministic_linear(&mut ttt_c1.q_proj, &mut rng, scale, &device);
-        set_deterministic_linear(&mut ttt_c1.k_proj, &mut rng, scale, &device);
-        set_deterministic_linear(&mut ttt_c1.v_proj, &mut rng, scale, &device);
-        set_deterministic_linear(&mut ttt_c1.o_proj, &mut rng, scale, &device);
-        set_deterministic_linear(&mut ttt_c1.gate_proj, &mut rng, scale, &device);
-        let w_init_data: Vec<f32> = (0..n_heads * head_dim * head_dim)
-            .map(|_| rng.next_f32_signed() * 0.05)
-            .collect();
-        ttt_c1.w_init = Param::initialized(
-            ttt_c1.w_init.id,
-            Tensor::<3>::from_data(TensorData::new(w_init_data, [n_heads, head_dim, head_dim]), &device),
-        )
-        .set_require_grad(true);
-
-        let seq_out_c1 = ttt_c1
-            .forward(x.clone())
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-
-        let mut state = ttt_c1.init_state(batch);
-        let mut step_outs = Vec::with_capacity(seq_len);
-        for t in 0..seq_len {
-            let x_t = x
-                .clone()
-                .slice([0..batch, t..t + 1, 0..d_model])
-                .squeeze_dim::<2>(1);
-            step_outs.push(ttt_c1.forward_step(x_t, &mut state));
-        }
-        let stepped = Tensor::stack::<3>(step_outs, 1)
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-
-        let max_diff = seq_out_c1
-            .iter()
-            .zip(stepped.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        #[cfg(feature = "cuda")]
-        const TTT_PARITY_TOL: f32 = 2e-3;
-        #[cfg(not(feature = "cuda"))]
-        const TTT_PARITY_TOL: f32 = 1e-5;
-        assert!(
-            max_diff < TTT_PARITY_TOL,
-            "TttLinearTimeMix C=1 forward vs forward_step Sherman-Morrison max_abs_diff = {max_diff:.6e} >= {TTT_PARITY_TOL:.0e}"
-        );
-
-        // 3. C = 4 Woodbury chunk-parallel forward (T=10 -> 2 full chunks + 1 partial chunk of 2)
-        //    + Autodiff backward gradient check across ALL parameters (finite & non-zero, zero NaNs)
-        let ad_dev = test_device().autodiff();
-        let ttt_c4 = TttLinearTimeMix::new(d_model, n_heads, 4, 1.0, false, false, &ad_dev);
-        let x_ad = Tensor::<3>::from_data(TensorData::new(x_data, [batch, seq_len, d_model]), &ad_dev)
-            .require_grad();
-        let out_c4 = ttt_c4.forward(x_ad.clone());
-        assert_eq!(out_c4.dims(), [batch, seq_len, d_model]);
-        let loss = out_c4.powi_scalar(2).mean();
-        let grads = loss.backward();
-
-        let check_grad = |name: &str, vals: Vec<f32>| {
-            assert!(!vals.is_empty(), "{name} grad empty");
-            assert!(
-                vals.iter().all(|g| g.is_finite()),
-                "{name} grad has NaN/Inf"
-            );
-            assert!(
-                vals.iter().any(|g| g.abs() > 1e-9),
-                "{name} grad is all zeros"
-            );
-        };
-
-        check_grad(
-            "q_proj",
-            ttt_c4.q_proj.weight.grad(&grads).unwrap().into_data().try_to_vec::<f32>().unwrap(),
-        );
-        check_grad(
-            "k_proj",
-            ttt_c4.k_proj.weight.grad(&grads).unwrap().into_data().try_to_vec::<f32>().unwrap(),
-        );
-        check_grad(
-            "v_proj",
-            ttt_c4.v_proj.weight.grad(&grads).unwrap().into_data().try_to_vec::<f32>().unwrap(),
-        );
-        check_grad(
-            "o_proj",
-            ttt_c4.o_proj.weight.grad(&grads).unwrap().into_data().try_to_vec::<f32>().unwrap(),
-        );
-        check_grad(
-            "gate_proj",
-            ttt_c4.gate_proj.weight.grad(&grads).unwrap().into_data().try_to_vec::<f32>().unwrap(),
-        );
-        check_grad(
-            "w_init",
-            ttt_c4.w_init.grad(&grads).unwrap().into_data().try_to_vec::<f32>().unwrap(),
-        );
-        check_grad(
-            "ttt_norm.gamma",
-            ttt_c4.ttt_norm.gamma.grad(&grads).unwrap().into_data().try_to_vec::<f32>().unwrap(),
-        );
-        check_grad(
-            "x_input",
-            x_ad.grad(&grads).unwrap().into_data().try_to_vec::<f32>().unwrap(),
-        );
-    }
-
-    #[test]
-    fn hybrid_grafting_and_freeze_backbone_updates_only_grafted_layers() {
-        use burn::optim::AdamWConfig;
-
-        for &use_gc in &[false, true] {
-            let ad_dev = if use_gc {
-                test_device().autodiff().gradient_checkpointing()
-            } else {
-                test_device().autodiff()
-            };
-
-            let base_cfg = SpikingRwkvConfig::new(32, 32, 6)
-                .with_ffn_mult(2)
-                .with_bitlinear_all(true)
-                .with_dynamic_decay(true)
-                .with_decay_lora_rank(8)
-                .with_anchored_decay(true)
-                .with_grad_checkpoint(use_gc);
-            let pure_model = deterministic_spiking_rwkv(&base_cfg, 0x67AF_7001, &ad_dev);
-
-            // Snapshot untouched layer weights before grafting
-            let embed_before = pure_model
-                .embed
-                .weight
-                .val()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            let blk0_r_before = pure_model.blocks[0]
-                .time_mix
-                .as_ref()
-                .unwrap()
-                .r_proj_bit
-                .as_ref()
-                .unwrap()
-                .weight
-                .val()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            let blk1_ch_before = pure_model.blocks[1]
-                .channel_mix
-                .v_proj
-                .bit
-                .as_ref()
-                .unwrap()
-                .weight
-                .val()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            let blk2_ln1_before = pure_model.blocks[2]
-                .ln1
-                .gamma
-                .val()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-
-            // Graft TTT at layer 1 and SWA at layers 3 & 5 with zero_init_o_proj = true
-            let hybrid_cfg = HybridLayerConfig {
-                ttt_layers: vec![1],
-                swa_layers: vec![3, 5],
-                swa_window: 8,
-                swa_q_heads: 4,
-                swa_kv_heads: 2,
-                rope_theta: 10_000.0,
-                ttt_heads: 4,
-                ttt_chunk_size: 4,
-                ttt_ridge_lambda: 1.0,
-            };
-            let grafted = pure_model.graft_hybrid_layers(hybrid_cfg.clone(), true, &ad_dev);
-            assert_eq!(grafted.config().hybrid, hybrid_cfg);
-            assert_eq!(grafted.blocks[0].time_mix_kind(), TimeMixKind::Rwkv);
-            assert_eq!(grafted.blocks[1].time_mix_kind(), TimeMixKind::Ttt);
-            assert_eq!(grafted.blocks[2].time_mix_kind(), TimeMixKind::Rwkv);
-            assert_eq!(grafted.blocks[3].time_mix_kind(), TimeMixKind::Swa);
-            assert_eq!(grafted.blocks[4].time_mix_kind(), TimeMixKind::Rwkv);
-            assert_eq!(grafted.blocks[5].time_mix_kind(), TimeMixKind::Swa);
-
-            // Freeze non-grafted backbone
-            let mut model = grafted.freeze_non_grafted_layers();
-            let (trainable_n, frozen_n) = model.trainable_param_counts();
-            assert!(trainable_n > 0 && frozen_n > 0);
-            assert_eq!(trainable_n + frozen_n, model.num_params());
-
-            // Snapshot grafted o_proj & ln1 weights before training
-            let ttt1_o_before = model.blocks[1]
-                .ttt_time_mix
-                .as_ref()
-                .unwrap()
-                .o_proj
-                .weight
-                .val()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            assert!(ttt1_o_before.iter().all(|&v| v == 0.0));
-            let swa3_o_before = model.blocks[3]
-                .swa_time_mix
-                .as_ref()
-                .unwrap()
-                .o_proj
-                .weight
-                .val()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            assert!(swa3_o_before.iter().all(|&v| v == 0.0));
-            let swa5_ln1_before = model.blocks[5]
-                .ln1
-                .gamma
-                .val()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-
-            let tokens = Tensor::<2, Int>::from_data(
-                TensorData::new(
-                    vec![
-                        1i64, 7, 13, 4, 21, 9, 2, 18, 5, 11, 25, 6, 15, 29, 3, 19,
-                    ],
-                    [2, 8],
-                ),
-                &ad_dev,
-            );
-            let targets = Tensor::<2, Int>::from_data(
-                TensorData::new(
-                    vec![
-                        7i64, 13, 4, 21, 9, 2, 18, 1, 11, 25, 6, 15, 29, 3, 19, 5,
-                    ],
-                    [2, 8],
-                ),
-                &ad_dev,
-            );
-            let loss_fn = burn::nn::loss::CrossEntropyLossConfig::new().init(&ad_dev);
-            let mut optim = AdamWConfig::new().with_weight_decay(0.05).init();
-
-            // Run 2 AdamW steps (Step 1 moves zero-init o_proj away from 0, Step 2 flows grads into q/k/v/ln1)
-            for _step in 0..2 {
-                let bw = model.forward_backward_checkpointed(tokens.clone(), 1.0, |logits| {
-                    loss_fn.forward(logits.reshape([16, 32]), targets.clone().reshape([16]))
-                });
-                assert!(bw.loss.is_finite());
-                model = optim.step(1e-2, model, bw.grads);
-            }
-
-            let max_diff = |a: &[f32], b: &[f32]| -> f32 {
-                a.iter()
-                    .zip(b.iter())
-                    .map(|(x, y)| (x - y).abs())
-                    .fold(0.0f32, f32::max)
-            };
-
-            // Assert ALL frozen layers have EXACT 0.0 weight diff (not even AdamW weight decay!)
-            let embed_after = model
-                .embed
-                .weight
-                .val()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            assert_eq!(
-                max_diff(&embed_before, &embed_after),
-                0.0,
-                "frozen embed must have exact 0.0 diff (gc={use_gc})"
-            );
-            let blk0_r_after = model.blocks[0]
-                .time_mix
-                .as_ref()
-                .unwrap()
-                .r_proj_bit
-                .as_ref()
-                .unwrap()
-                .weight
-                .val()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            assert_eq!(
-                max_diff(&blk0_r_before, &blk0_r_after),
-                0.0,
-                "frozen RWKV block 0 must have exact 0.0 diff (gc={use_gc})"
-            );
-            let blk1_ch_after = model.blocks[1]
-                .channel_mix
-                .v_proj
-                .bit
-                .as_ref()
-                .unwrap()
-                .weight
-                .val()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            assert_eq!(
-                max_diff(&blk1_ch_before, &blk1_ch_after),
-                0.0,
-                "frozen channel_mix in grafted block 1 must have exact 0.0 diff (gc={use_gc})"
-            );
-            let blk2_ln1_after = model.blocks[2]
-                .ln1
-                .gamma
-                .val()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            assert_eq!(
-                max_diff(&blk2_ln1_before, &blk2_ln1_after),
-                0.0,
-                "frozen RWKV block 2 ln1 must have exact 0.0 diff (gc={use_gc})"
-            );
-
-            // Assert grafted TTT & SWA + their ln1 STRICTLY updated (> 0)
-            let ttt1_o_after = model.blocks[1]
-                .ttt_time_mix
-                .as_ref()
-                .unwrap()
-                .o_proj
-                .weight
-                .val()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            assert!(
-                max_diff(&ttt1_o_before, &ttt1_o_after) > 0.0,
-                "grafted TTT layer 1 o_proj must strictly update (gc={use_gc})"
-            );
-            let swa3_o_after = model.blocks[3]
-                .swa_time_mix
-                .as_ref()
-                .unwrap()
-                .o_proj
-                .weight
-                .val()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            assert!(
-                max_diff(&swa3_o_before, &swa3_o_after) > 0.0,
-                "grafted SWA layer 3 o_proj must strictly update (gc={use_gc})"
-            );
-            let swa5_ln1_after = model.blocks[5]
-                .ln1
-                .gamma
-                .val()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            assert!(
-                max_diff(&swa5_ln1_before, &swa5_ln1_after) > 0.0,
-                "grafted SWA layer 5 ln1 must strictly update (gc={use_gc})"
-            );
-
-            // Unfreeze all layers and confirm zero frozen params remain
-            let unfrozen = model.unfreeze_all_layers();
-            let (t_all, f_all) = unfrozen.trainable_param_counts();
-            assert_eq!(f_all, 0);
-            assert_eq!(t_all, unfrozen.num_params());
-        }
-    }
-
-    #[test]
-    fn hybrid_snnp_v3_roundtrip_fast_packed_parity_state_bytes_and_cpu_profiler() {
-        let device = test_device();
-        let hybrid_cfg = HybridLayerConfig {
-            ttt_layers: vec![1],
-            swa_layers: vec![3],
-            swa_window: 8,
-            swa_q_heads: 4,
-            swa_kv_heads: 2,
-            rope_theta: 10_000.0,
-            ttt_heads: 4,
-            ttt_chunk_size: 1, // C=1 so full sequence forward also matches 1-step Sherman-Morrison!
-            ttt_ridge_lambda: 1.0,
-        };
-        let cfg = SpikingRwkvConfig::new(64, 32, 4)
-            .with_ffn_mult(2)
-            .with_lif(LifConfig::default().with_max_spike_level(2))
-            .with_bitlinear_all(true)
-            .with_dynamic_decay(true)
-            .with_decay_lora_rank(8)
-            .with_tie_embeddings(true)
-            .with_anchored_decay(true)
-            .with_hybrid(hybrid_cfg);
-
-        // 16 tokens > swa_window=8 to exercise SWA ring-buffer wraparound across all engines!
-        let tokens: Vec<usize> = vec![3, 19, 7, 42, 11, 55, 2, 28, 61, 14, 9, 33, 47, 5, 22, 38];
-        let model = deterministic_spiking_rwkv_away_from_threshold(
-            &cfg,
-            &tokens,
-            0x544E_5003,
-            1e-2,
-            &device,
-        );
-
-        // Decay diagnostics must cleanly skip SWA/TTT layers and report only RWKV layers [0, 2]
-        let diag_burn = model.decay_diagnostics();
-        assert_eq!(diag_burn.layers.len(), 2);
-        assert_eq!(diag_burn.layers[0].layer, 0);
-        assert_eq!(diag_burn.layers[1].layer, 2);
-        assert_eq!(diag_burn.total_channels, 2 * cfg.d_model);
-
-        // Pack & save as SNNP0003
-        let packed = model.into_packed_inference();
-        assert_eq!(packed.decay_diagnostics(), diag_burn);
-
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "snn_model_snnp_v3_test_{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let snnp_path = tmp_dir.join("hybrid_v3.snnp");
-        packed.save_packed(&snnp_path).expect("save SNNP0003");
-
-        let raw_bytes = std::fs::read(&snnp_path).unwrap();
-        assert_eq!(&raw_bytes[..8], SNNP_MAGIC_V3);
-
-        let reloaded = PackedSpikingRwkv::load_packed(&snnp_path).expect("load SNNP0003");
-        assert_eq!(reloaded.config(), packed.config());
-        assert_eq!(reloaded.decay_diagnostics(), diag_burn);
-        assert_eq!(reloaded.memory_report(), packed.memory_report());
-
-        let fast = reloaded.into_cpu_fast(2, false);
-        assert_eq!(fast.decay_diagnostics(), diag_burn);
-
-        // Verify exact O(1) PackedRwkvState::memory_bytes()
-        // 2 RWKV layers: 2 * 3 * 32 * 4 = 768 B
-        // 4 ChannelMix layers: 4 * (32 + 64) * 4 = 1536 B
-        // 1 SWA layer (W=8, 2KV, hd=8, BF16): 2 * 8 * 2 * 8 * 2 = 512 B
-        // 1 TTT layer (4H, hd=8, FP32): 4 * 8 * 8 * 4 = 1024 B
-        let expected_state_bytes = 768 + 1536 + 512 + 1024;
-        let mut st_burn = model.init_state(1, &device);
-        let mut st_packed = packed.init_packed_state();
-        let mut st_reloaded = reloaded.init_packed_state();
-        let mut st_fast = fast.init_packed_state();
-        assert_eq!(st_packed.memory_bytes(), expected_state_bytes);
-        assert_eq!(st_reloaded.memory_bytes(), expected_state_bytes);
-        assert_eq!(st_fast.memory_bytes(), expected_state_bytes);
-        assert_eq!(packed.memory_report().state_bytes_o1, expected_state_bytes);
-
-        let mut prof_packed = CpuProfileAccumulator::new();
-        let mut prof_fast = CpuProfileAccumulator::new();
-        let mut max_burn_vs_packed = 0.0f32;
-        let mut max_packed_vs_reloaded = 0.0f32;
-        let mut max_reloaded_vs_fast = 0.0f32;
-
-        for &tok in &tokens {
-            let t_in =
-                Tensor::<1, Int>::from_data(TensorData::new(vec![tok as i64], [1]), &device);
-            let burn_logits = model
-                .forward_step(t_in, &mut st_burn)
-                .logits
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            let (packed_logits, _) =
-                packed.forward_step_packed_profiled(tok, &mut st_packed, Some(&mut prof_packed));
-            let (reloaded_logits, _) = reloaded.forward_step_packed(tok, &mut st_reloaded);
-            let (fast_logits, _) =
-                fast.forward_step_packed_profiled(tok, &mut st_fast, Some(&mut prof_fast));
-
-            // O(1) state memory must remain strictly constant across all tokens including past W=8
-            assert_eq!(st_fast.memory_bytes(), expected_state_bytes);
-
-            for i in 0..cfg.vocab_size {
-                max_burn_vs_packed = max_burn_vs_packed.max((burn_logits[i] - packed_logits[i]).abs());
-                max_packed_vs_reloaded =
-                    max_packed_vs_reloaded.max((packed_logits[i] - reloaded_logits[i]).abs());
-                max_reloaded_vs_fast =
-                    max_reloaded_vs_fast.max((reloaded_logits[i] - fast_logits[i]).abs());
-            }
-        }
-
-        // Packed vs FastPacked must match tightly (< 1e-4)
-        assert!(
-            max_reloaded_vs_fast < 1e-4,
-            "SNNP0003 Packed vs FastPacked max_diff = {max_reloaded_vs_fast:.6e} >= 1e-4"
-        );
-        // Burn FP32 vs Packed (BF16 SWA KV) & Packed vs SNNP0003 (BF16 SWA/TTT weights) must be close
-        assert!(
-            max_burn_vs_packed < 5e-2,
-            "Burn vs Packed (BF16 SWA KV) max_diff = {max_burn_vs_packed:.6e}"
-        );
-        assert!(
-            max_packed_vs_reloaded < 5e-2,
-            "Packed vs SNNP0003 (BF16 weights) max_diff = {max_packed_vs_reloaded:.6e}"
-        );
-
-        // Verify --profile-cpu reports non-zero swa_us and ttt_us and formats them cleanly
-        for (label, prof) in [("packed-hybrid", &prof_packed), ("fast-hybrid", &prof_fast)] {
-            assert_eq!(prof.tokens, tokens.len());
-            let mean = prof.mean_step();
-            assert!(
-                mean.swa_us > 0.0 && mean.swa_us.is_finite(),
-                "{label}: expected swa_us > 0, got {}",
-                mean.swa_us
-            );
-            assert!(
-                mean.ttt_us > 0.0 && mean.ttt_us.is_finite(),
-                "{label}: expected ttt_us > 0, got {}",
-                mean.ttt_us
-            );
-            let table = prof.format_table(label);
-            assert!(table.contains("SWA (GQA+RoPE)"), "{label} table missing SWA row:\n{table}");
-            assert!(table.contains("TTT-Linear"), "{label} table missing TTT row:\n{table}");
-        }
-
-        let _ = std::fs::remove_file(&snnp_path);
-        let _ = std::fs::remove_dir(&tmp_dir);
-    }
-
-    #[test]
-    fn hybrid_safetensors_backward_compat_and_config_default() {
-        let device = test_device();
-        // Legacy JSON config without `hybrid` field must deserialize with hybrid disabled
-        let legacy_json = r#"{"vocab_size":32,"d_model":37,"n_layers":2}"#;
-        let cfg: SpikingRwkvConfig = serde_json::from_str(legacy_json).unwrap();
-        assert!(!cfg.hybrid.is_enabled());
-        cfg.validate(); // Must NOT fail even though d_model=37 is not divisible by default swa_q_heads=10!
-
-        // Pure-RWKV model saves with exact `blocks.i.time_mix.*` keys and reloads cleanly
-        let model = cfg.init(&device);
-        let tmp_path = std::env::temp_dir().join(format!(
-            "snn_model_hybrid_compat_{}.safetensors",
-            std::process::id()
-        ));
-        let mut save_store = SafetensorsStore::from_file(&tmp_path);
-        model.save_into(&mut save_store).unwrap();
-
-        let raw = std::fs::read(&tmp_path).unwrap();
-        let hlen = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
-        let header = std::str::from_utf8(&raw[8..8 + hlen]).unwrap();
-        assert!(header.contains("blocks.0.time_mix.time_decay_raw"));
-        assert!(header.contains("blocks.1.time_mix.o_proj.bit.weight"));
-        assert!(!header.contains("swa_time_mix"));
-        assert!(!header.contains("ttt_time_mix"));
-
-        let mut reloaded = cfg.init(&device);
-        let mut load_store = SafetensorsStore::from_file(&tmp_path);
-        reloaded.load_from(&mut load_store).unwrap();
         let _ = std::fs::remove_file(&tmp_path);
     }
 }
