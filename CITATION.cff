@@ -9,8 +9,7 @@ date-released: "2026-12-30"
 license: Apache-2.0
 repository-code: "https://github.com/TT0518/terspike"
 url: "https://github.com/TT0518/terspike"
-# After minting a Zenodo DOI via GitHub <-> Zenodo release archiving, uncomment and set:
-# doi: "10.5281/zenodo.XXXXXXX"
+doi: "10.5281/zenodo.25775410"
 authors:
   - name: "TerSpike Contributors"
 abstract: >-

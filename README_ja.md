@@ -1,6 +1,7 @@
 # TerSpike / SpikeCore (`snn-llm`)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](#ライセンス)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25775410.svg)](https://doi.org/10.5281/zenodo.25775410)
 [![Status: Research Preview](https://img.shields.io/badge/Status-v0.1.0--alpha%20(Research%20Preview)-orange.svg)](#現在のステータスv010-alpha--research-preview)
 [![Rust](https://img.shields.io/badge/Built%20with-Rust%20%7C%20Burn%200.22%20%7C%20CubeCL%200.11-black.svg)](#ワークスペース構成)
 
@@ -148,8 +149,9 @@ TerSpike / SpikeCore のアーキテクチャ・カーネル・設計文書を�
 @software{terspike_spikecore_2026,
   title   = {TerSpike / SpikeCore: KV-Cache-Free, Multiplication-Free Spiking-RWKV x BitNet b1.58 Language Model and Software-Neuromorphic Execution Engine},
   author  = {{TerSpike Contributors}},
-  version = {0.1.0-alpha},
+  version = {0.1.0-alpha.1},
   year    = {2026},
+  doi     = {10.5281/zenodo.25775410},
   url     = {https://github.com/TT0518/terspike}
 }
 ```
