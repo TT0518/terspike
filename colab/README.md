@@ -10,6 +10,7 @@ End-to-end production runbooks for **Zero-From-Scratch Pretraining**, **Spot-Res
 | `colab/run_3b_a100_80g.sh` | Production `3b` launcher for **Colab A100 80GB** & **Vast.ai A100 80GB Spot**: hard `>= 75 GiB` guardrail, live `bs=1/2/4` `--dry-run-vram` pre-flight table, WSD `PHASE=stable\|decay`, HF spot auto-pull & auto `--resume`, portable `SYNC_TARGET=drive\|hf\|none`, and `--dry-run` |
 | `colab/eval_scaled_model.sh` | Single-command post-training pipeline (`best.safetensors` → `.snnp` size verification → `--verify-packed` numerical parity → `--diagnose-decay` → 3 deterministic `--auto-salience --show-salience` probes) + `--dry-run` |
 | `colab/terspike_browser_smoke.ipynb` | **1-Click Browser Colab Auto-Smoke & Auto-Disconnect**: auto-detects GPU (`A100/H100/G4 -> 3b`, `L4/A100-40G -> 500m`), downloads private HF source & 5B corpus in parallel with CUDA build (with Drive SHA-256 binary cache), runs `--dry-run-vram` + smoke benchmark + 2s VRAM trace + OOM fallback, syncs checkpoints & logs to HF Private, verifies roundtrip `--resume --bf16`, and calls `google.colab.runtime.unassign()` for **zero idle CU burn** |
+| `colab/terspike_p0_ablation_105m.ipynb` | **Lane B-1 P0 105.9M 3-Way Ablation (L4 / A100)**: turnkey 8-cell notebook executing [`scripts/run_p0_ablation_105m.sh`](../scripts/run_p0_ablation_105m.sh) (`--dense-rwkv` vs `--no-spike-ternary` vs standard TerSpike, anchored to commit `7c64369`) with VRAM-tier auto-tuning (`32,768 tok/step`), `--dry-run-vram` pre-flight, `nvidia-smi` wattage telemetry, automated P0 Go/No-Go gate evaluation, Private HF / Drive artifact upload, and CU-safe runtime disconnect |
 | `colab/terspike_colab_train.ipynb` | 7-stage Colab notebook integrating GPU auto-detect, Drive binary cache, `--dry-run-vram` sweep, `v3_pretrain_5b_u16.bin` / `v3_val_u16.bin` staging, `run_500m.sh` / `run_3b_a100_80g.sh`, `sync_ckpt.sh`, and `eval_scaled_model.sh` |
 | `colab/prepare_corpus_v3.py` | Anti-Wikipedia-Bias streaming corpus builder emitting sharded `SNNT0002` (`u16` LE, 2 B/tok) `.bin` files with `manifest.json` resume and constant-RAM `--merge-shards` |
 | `colab/sync_ckpt.sh` | Crash-safe background checkpoint & log synchronizer (`cp -> .tmp -> mv`) mirroring local SSD checkpoints (`config.json`, `latest.safetensors`, `best.safetensors`, `trainer_state.json`, `metrics.jsonl`, logs) to Google Drive |
@@ -36,6 +37,20 @@ Hands-free Colab Browser workflow that benchmarks `3b` or `500m`, syncs checkpoi
    ```
 
 *(Switch `MODE = "train"` in Cell 1 to run continuous HF-synced pretraining with the same 1-click setup.)*
+
+---
+
+## Lane B-1: P0 105.9M 3-Way Zero-Training Ablation (`colab/terspike_p0_ablation_105m.ipynb`)
+
+Turnkey Google Colab **L4 (24 GB)** / **A100 (40/80 GB)** notebook executing [`scripts/run_p0_ablation_105m.sh`](../scripts/run_p0_ablation_105m.sh) without touching local GPUs, anchored to baseline commit **`7c64369`** (see [ROADMAP_v1_1.md](../docs/ROADMAP_v1_1.md) Principle 2 & Gate G1):
+
+- **3 Controlled Arms** (identical dataset, `v2_bpe16k.json`, seed `42`, `32,768 tok/step`, `--no-cli-assist` evaluation):
+  1. `1_dense_rwkv` (`--preset 115m --dense-rwkv`) — Standard FP/Dense RWKV
+  2. `2_no_spike_ternary` (`--preset 115m --no-spike-ternary`) — Non-Spiking Ternary RWKV
+  3. `3_terspike` (`--preset 115m`) — Standard TerSpike (ISN + BitNet b1.58)
+- **VRAM-Tier Auto-Tuning** (constant `32,768 tok/step` across tiers): L4 24GB (`bs=8, ga=4`), A100 40GB (`bs=16, ga=2`), A100 80GB (`bs=32, ga=1`); set `QUICK_SMOKE = True` in Cell 2 for a fast `200`-step smoke check before the full `2000`-step run.
+- **Automated P0 Go/No-Go Gate Evaluator (Cell 7)**: Parses `p0_ablation_105m_summary.json` and evaluates `PPL <= +5.0%` vs `1_dense_rwkv`, pure-model `task success >= -2.0 pt` vs `2_no_spike_ternary`, and energy advantage (`J/tok` ratio + `eff_ops < 10%`).
+- **Safe Artifact Upload & CU Protection (Cell 8)**: Uploads `p0_ablation_105m_summary.md`, `p0_ablation_105m_summary.json`, `p0_gate_verdict.json`, per-arm metrics, and `.snnp` files to Private HF (`<your-org>/terspike-v2-p0-ablation-105m`) or Google Drive, with a built-in `disconnect_colab_runtime()` helper (and optional `AUTO_UNASSIGN_ON_FINISH = True`). Record completed runs using [EXPERIMENT_LOG_TEMPLATE.md](../docs/reports/EXPERIMENT_LOG_TEMPLATE.md).
 
 ---
 

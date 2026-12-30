@@ -195,30 +195,48 @@ def validate_local_endpoint_url(url: str) -> str:
 # Process Memory Measurement (Cross-Platform Pure Stdlib)
 # ---------------------------------------------------------------------------
 
+def _win_get_process_memory_mib(handle: int, peak: bool = False) -> float:
+    """Return Windows process WorkingSetSize (or PeakWorkingSetSize) in MiB."""
+    try:
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        psapi = ctypes.windll.psapi
+        psapi.GetProcessMemoryInfo.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_PMC),
+            ctypes.c_ulong,
+        ]
+        psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        if psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+            val = pmc.PeakWorkingSetSize if peak else pmc.WorkingSetSize
+            return float(val) / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    return 0.0
+
+
 def get_process_rss_mib() -> float:
     """Return current process resident set size (RSS) in MiB using pure stdlib."""
     system = platform.system().lower()
     if system == "windows":
         try:
-            class _PMC(ctypes.Structure):
-                _fields_ = [
-                    ("cb", ctypes.c_ulong),
-                    ("PageFaultCount", ctypes.c_ulong),
-                    ("PeakWorkingSetSize", ctypes.c_size_t),
-                    ("WorkingSetSize", ctypes.c_size_t),
-                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                    ("PagefileUsage", ctypes.c_size_t),
-                    ("PeakPagefileUsage", ctypes.c_size_t),
-                ]
-
-            pmc = _PMC()
-            pmc.cb = ctypes.sizeof(_PMC)
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
-            if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
-                return float(pmc.WorkingSetSize) / (1024.0 * 1024.0)
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            return _win_get_process_memory_mib(k32.GetCurrentProcess(), peak=False)
         except Exception:
             pass
     else:
@@ -1005,6 +1023,9 @@ class ModelAdapter:
     def estimated_model_state_mib(self, num_sessions: int) -> float:
         return 0.0
 
+    def peak_subprocess_rss_mib(self) -> float:
+        return 0.0
+
     def query(
         self,
         query: Dict[str, Any],
@@ -1224,6 +1245,8 @@ class SnnCliAdapter(ModelAdapter):
         tokenizer: str,
         exec_mode: str = "cpu-fast",
         lm_head_int8: bool = False,
+        threads: Optional[int] = None,
+        prompt_format: str = "auto",
         max_tokens: int = 256,
         temperature: float = 0.0,
         seed: int = 42,
@@ -1236,6 +1259,8 @@ class SnnCliAdapter(ModelAdapter):
         self.tokenizer = tokenizer
         self.exec_mode = exec_mode
         self.lm_head_int8 = lm_head_int8
+        self.threads = threads
+        self.prompt_format = prompt_format
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.seed = seed
@@ -1243,6 +1268,12 @@ class SnnCliAdapter(ModelAdapter):
         self.volatile_window = volatile_window
         self._volatile_buf: List[Dict[str, Any]] = []
         self._saved_bufs: Dict[str, List[Dict[str, Any]]] = {}
+        self._state_bytes_o1: Optional[int] = None
+        self._packed_bitlinear_bytes: Optional[int] = None
+        self._child_peak_rss_mib: float = 0.0
+
+    def peak_subprocess_rss_mib(self) -> float:
+        return round(self._child_peak_rss_mib, 4)
 
     def reset_volatile_state(self) -> None:
         self._volatile_buf.clear()
@@ -1258,6 +1289,13 @@ class SnnCliAdapter(ModelAdapter):
     def restore_state(self, session_id: str) -> None:
         if session_id in self._saved_bufs:
             self._volatile_buf = list(self._saved_bufs[session_id])
+
+    def estimated_model_state_mib(self, num_sessions: int) -> float:
+        if self._state_bytes_o1 is None or self._state_bytes_o1 <= 0:
+            return 0.0
+        per_state_mib = float(self._state_bytes_o1) / (1024.0 * 1024.0)
+        saved_states = max(1, len(self._saved_bufs))
+        return round(per_state_mib * min(saved_states, num_sessions), 4)
 
     def _build_prompt(
         self,
@@ -1279,7 +1317,44 @@ class SnnCliAdapter(ModelAdapter):
         sections.append("[QUERY]\n" + query["prompt"])
         return "\n\n".join(sections)
 
+    def _format_prompt(self, raw_prompt: str) -> str:
+        if self.prompt_format == "raw":
+            return raw_prompt
+        if self.prompt_format == "auto" and (
+            "<|assistant|>" in raw_prompt or "<|user|>" in raw_prompt
+        ):
+            return raw_prompt
+        return f"<|bos|><|user|>\n{raw_prompt}\n<|assistant|>\n"
+
+    @staticmethod
+    def _extract_generated_text(stdout: str, formatted_prompt: str) -> str:
+        """
+        Extract ONLY the newly generated model completion from `snn-cli --generate` stdout,
+        stripping metadata headers, `--- output ---`, the echoed prompt prefix, and trailing `<|eos|>`.
+        """
+        norm = stdout.replace("\r\n", "\n")
+        marker = "--- output ---\n"
+        idx = norm.find(marker)
+        full_text = norm[idx + len(marker) :].rstrip("\n") if idx != -1 else norm.strip()
+
+        norm_prompt = formatted_prompt.replace("\r\n", "\n")
+        if full_text.startswith(norm_prompt):
+            resp = full_text[len(norm_prompt) :]
+        else:
+            assist_tag = "<|assistant|>\n"
+            a_idx = full_text.rfind(assist_tag)
+            if a_idx != -1:
+                resp = full_text[a_idx + len(assist_tag) :]
+            else:
+                a_idx2 = full_text.rfind("<|assistant|>")
+                resp = full_text[a_idx2 + len("<|assistant|>") :] if a_idx2 != -1 else full_text
+
+        if "<|eos|>" in resp:
+            resp = resp.split("<|eos|>", 1)[0]
+        return resp.strip()
+
     def _invoke_cli(self, prompt: str, condition: str) -> str:
+        formatted_prompt = self._format_prompt(prompt)
         cmd = [
             self.snn_cli_bin,
             "--generate",
@@ -1288,7 +1363,7 @@ class SnnCliAdapter(ModelAdapter):
             "--tokenizer",
             self.tokenizer,
             "--prompt",
-            prompt,
+            formatted_prompt,
             "--max-tokens",
             str(self.max_tokens),
             "--temperature",
@@ -1306,24 +1381,68 @@ class SnnCliAdapter(ModelAdapter):
         else:
             cmd.append("--packed")
 
+        if self.threads is not None and self.threads > 0:
+            cmd.extend(["--threads", str(self.threads)])
         if self.lm_head_int8:
             cmd.append("--lm-head-int8")
         if condition == "model_only":
             cmd.append("--no-cli-assist")
 
+        profile_tmp: Optional[Path] = None
+        if self._state_bytes_o1 is None:
+            fd, tmp_name = tempfile.mkstemp(prefix="terspike_snn_prof_", suffix=".json")
+            os.close(fd)
+            profile_tmp = Path(tmp_name)
+            cmd.extend(["--profile-json", str(profile_tmp)])
+
         env = os.environ.copy()
         if self.exec_mode in ("cpu-fast", "packed"):
             env["CUDA_VISIBLE_DEVICES"] = ""
 
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=self.timeout_sec,
-            env=env,
-            check=False,
-        )
-        return proc.stdout
+        stdout_text = ""
+        returncode = -1
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
+            try:
+                stdout_text, _stderr_text = proc.communicate(timeout=self.timeout_sec)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                return ""
+            returncode = proc.returncode
+            if platform.system().lower() == "windows" and hasattr(proc, "_handle"):
+                child_mib = _win_get_process_memory_mib(int(proc._handle), peak=True)
+                if child_mib > self._child_peak_rss_mib:
+                    self._child_peak_rss_mib = child_mib
+            if profile_tmp is not None and profile_tmp.is_file():
+                try:
+                    prof = json.loads(profile_tmp.read_text(encoding="utf-8"))
+                    if isinstance(prof.get("state_bytes_o1"), int):
+                        self._state_bytes_o1 = prof["state_bytes_o1"]
+                except Exception:
+                    pass
+        finally:
+            if profile_tmp is not None:
+                try:
+                    profile_tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+        if returncode != 0:
+            return ""
+        if self._packed_bitlinear_bytes is None:
+            m_pb = re.search(r"packed_bitlinear_bytes=(\d+)", stdout_text)
+            if m_pb:
+                self._packed_bitlinear_bytes = int(m_pb.group(1))
+        return self._extract_generated_text(stdout_text, formatted_prompt)
 
     def query(
         self,
@@ -1616,6 +1735,7 @@ def run_condition_on_dataset(
                     query_grades.append(grade)
             ext_mem_mib = baseline.memory.memory_footprint_mib()
             model_state_mib = 0.0
+            subproc_rss_mib = 0.0
             backend_name = "deterministic_rule_sqlite"
         finally:
             baseline.close()
@@ -1669,17 +1789,20 @@ def run_condition_on_dataset(
                     grade["latency_ms"] = round(dt_ms, 4)
                     grade["attempts"] = attempts
                     grade["tool_calls_used"] = calls_used
+                    grade["parsed_ok"] = parsed_pred is not None
+                    grade["raw_response_preview"] = raw_resp[:240]
                     query_grades.append(grade)
 
             ext_mem_mib = ext_mem.memory_footprint_mib() if ext_mem is not None else 0.0
             model_state_mib = adapter.estimated_model_state_mib(num_sessions)
+            subproc_rss_mib = adapter.peak_subprocess_rss_mib()
         finally:
             if ext_mem is not None:
                 ext_mem.close()
 
     gpu_power, sys_power = sampler.stop()
     rss_after = get_process_rss_mib()
-    rss_peak_mib = max(rss_before, rss_after)
+    rss_peak_mib = max(rss_before, rss_after) + subproc_rss_mib
 
     total_queries = len(query_grades)
     contamination_count = sum(1 for g in query_grades if g["contaminated"])
@@ -2061,6 +2184,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="snn-cli inference execution mode (default: cpu-fast).",
     )
     parser.add_argument("--lm-head-int8", action="store_true", help="Pass --lm-head-int8 to snn-cli.")
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="Optional worker thread count forwarded as --threads <N> to snn-cli.",
+    )
+    parser.add_argument(
+        "--snn-prompt-format",
+        choices=("auto", "chat", "raw"),
+        default="auto",
+        help="Prompt wrapping for snn-cli (`auto`/`chat` wraps with <|bos|><|user|>...<|assistant|>; default: auto).",
+    )
     # openai-http options (fair Transformer baseline, e.g. Qwen2.5-0.5B-Instruct)
     parser.add_argument(
         "--openai-url",
@@ -2123,6 +2258,8 @@ def _make_adapter_factory(args: argparse.Namespace) -> Callable[[], ModelAdapter
             tokenizer=args.tokenizer,
             exec_mode=args.snn_exec_mode,
             lm_head_int8=args.lm_head_int8,
+            threads=args.threads,
+            prompt_format=args.snn_prompt_format,
             max_tokens=args.max_tokens,
             temperature=args.temperature,
             seed=args.seed,
