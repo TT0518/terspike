@@ -26,6 +26,12 @@ pub use cubecl::server::Handle as GpuFastHandle;
 /// Layers with more than `1024` active spikes seamlessly read remaining events from global memory.
 pub const MAX_SHARED_ACTIVE_SPIKES: usize = 1024;
 
+/// Active spike shared-memory tile capacity used by fused `v_proj + next_ln1 + shift + LoRA`
+/// kernels (`512 * (4 + 4) = 4 KiB`), leaving headroom for FP32 LoRA shared memory within the
+/// `16 KiB` Vulkan/WGPU workgroup storage limit while fitting 100% of typical `~8%` firing on 500M
+/// (`K ~ 410`) in a single tile.
+pub const FUSED_LORA_SHARED_ACTIVE_SPIKES: usize = 512;
+
 /// Maximum input dimension `d_in` cached in GPU shared memory as unpacked `i32`/`f32` elements
 /// (`3072 * 4 + 256 * 4 = 13 KiB < 16 KiB` Vulkan/WGPU workgroup storage limit).
 /// Larger dimensions (`d_in > 3072`) automatically route to the zero-host-sync global-memory path.
@@ -227,11 +233,78 @@ fn shared_fast_bucket(elems: usize) -> usize {
         512
     } else if elems <= 1024 {
         1024
+    } else if elems <= 1280 {
+        1280
     } else if elems <= 2048 {
         2048
+    } else if elems <= 2560 {
+        2560
     } else {
         MAX_SHARED_FAST_DIM
     }
+}
+
+#[inline]
+fn shared_rank_bucket(rank: usize) -> usize {
+    if rank <= 64 {
+        64
+    } else if rank <= 128 {
+        128
+    } else {
+        256
+    }
+}
+
+#[inline]
+fn fused_quads_per_thread(d_out: usize) -> usize {
+    if d_out <= 1024 {
+        1
+    } else if d_out <= 2048 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Returns `true` when `ln1 + time_mix_shift_rkv + dynamic_decay_lora` fits in a single fused
+/// 1-cube kernel within the `16 KiB` Vulkan/WGPU workgroup shared-memory cap.
+#[inline]
+pub fn can_fuse_ln_tmix_shift_lora(
+    d_model: usize,
+    has_dynamic_decay: bool,
+    rank: usize,
+) -> bool {
+    if d_model == 0 {
+        return false;
+    }
+    if !has_dynamic_decay {
+        return true;
+    }
+    d_model <= MAX_SHARED_FAST_DIM && rank > 0 && rank <= 256
+}
+
+/// Returns `true` when `v_proj` (`SpikeBitLinear` + gate + residual) + next layer's
+/// `ln1 + time_mix_shift_rkv + dynamic_decay_lora` fits in a single fused 1-cube kernel within
+/// the `16 KiB` Vulkan/WGPU workgroup shared-memory cap (`<= 15,872 B` safety margin).
+#[inline]
+pub fn can_fuse_vproj_tmix_shift_lora(
+    d_model: usize,
+    has_dynamic_decay: bool,
+    rank: usize,
+) -> bool {
+    if d_model == 0 || d_model > MAX_SHARED_FAST_DIM {
+        return false;
+    }
+    if !has_dynamic_decay {
+        return true;
+    }
+    if rank == 0 || rank > 256 || d_model > 2560 {
+        return false;
+    }
+    let d_cap = shared_fast_bucket(d_model);
+    let r_cap = shared_rank_bucket(rank);
+    let total_bytes = FUSED_LORA_SHARED_ACTIVE_SPIKES * 8 + 256 * 4 + (d_cap + r_cap) * 4;
+    total_bytes <= 15_872
 }
 
 /// Exact IEEE-754 round-ties-to-even inside CubeCL `#[cube]` kernels so activation quantization
@@ -2617,6 +2690,7 @@ pub fn lm_head_int8_gemv_kernel(
     d_model: u32,
     d_words4: u32,
     total_spikes_offset: u32,
+    spike_meta_count: u32,
     #[comptime] has_bias: bool,
     #[comptime] write_spike_meta: bool,
     #[comptime] shared_capacity: usize,
@@ -2709,7 +2783,11 @@ pub fn lm_head_int8_gemv_kernel(
     let n_vocab = vocab_size as usize;
     if comptime!(write_spike_meta) {
         if v == 0usize {
-            out[n_vocab] = f32::cast_from(spike_meta[total_spikes_offset as usize]);
+            let m_off = total_spikes_offset as usize;
+            let m_cnt = spike_meta_count as usize;
+            for m in 0..m_cnt {
+                out[n_vocab + m] = f32::cast_from(spike_meta[m_off + m]);
+            }
         }
     }
     if v >= n_vocab {
@@ -2848,6 +2926,7 @@ pub fn lm_head_int8_gemv_global_kernel(
     vocab_size: u32,
     d_words4: u32,
     total_spikes_offset: u32,
+    spike_meta_count: u32,
     #[comptime] has_bias: bool,
     #[comptime] write_spike_meta: bool,
 ) {
@@ -2855,7 +2934,11 @@ pub fn lm_head_int8_gemv_global_kernel(
     let n_vocab = vocab_size as usize;
     if comptime!(write_spike_meta) {
         if v == 0usize {
-            out[n_vocab] = f32::cast_from(spike_meta[total_spikes_offset as usize]);
+            let m_off = total_spikes_offset as usize;
+            let m_cnt = spike_meta_count as usize;
+            for m in 0..m_cnt {
+                out[n_vocab + m] = f32::cast_from(spike_meta[m_off + m]);
+            }
         }
     }
     if v >= n_vocab {
@@ -2887,9 +2970,10 @@ pub fn lm_head_int8_gemv_global_kernel(
     out[v] = logit;
 }
 
-/// Launches Kernel 4 (`lm_head_int8_gemv_kernel`, or global fallback) into pre-allocated `out`.
+/// Launches Kernel 4 (`lm_head_int8_gemv_kernel`, or global fallback) into pre-allocated `out`,
+/// optionally copying `spike_meta_count` per-layer spike counters inline into `out[vocab_size..]`.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_lm_head_int8_gemv_into(
+pub fn launch_lm_head_int8_gemv_with_meta_into(
     client: &GpuFastClient,
     x_norm: GpuFastHandle,
     weights_packed_col: GpuFastHandle,
@@ -2900,6 +2984,7 @@ pub fn launch_lm_head_int8_gemv_into(
     spike_meta: GpuFastHandle,
     spike_meta_len: usize,
     total_spikes_offset: usize,
+    spike_meta_count: usize,
     write_spike_meta: bool,
     out: GpuFastHandle,
     out_len: usize,
@@ -2932,6 +3017,7 @@ pub fn launch_lm_head_int8_gemv_into(
             d_model as u32,
             d_words4 as u32,
             total_spikes_offset as u32,
+            spike_meta_count as u32,
             has_bias,
             write_spike_meta,
             shared_cap,
@@ -2963,10 +3049,54 @@ pub fn launch_lm_head_int8_gemv_into(
             vocab_size as u32,
             d_words4 as u32,
             total_spikes_offset as u32,
+            spike_meta_count as u32,
             has_bias,
             write_spike_meta,
         );
     }
+}
+
+/// Launches Kernel 4 (`lm_head_int8_gemv_kernel`, or global fallback) into pre-allocated `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_lm_head_int8_gemv_into(
+    client: &GpuFastClient,
+    x_norm: GpuFastHandle,
+    weights_packed_col: GpuFastHandle,
+    row_scales: GpuFastHandle,
+    bias: GpuFastHandle,
+    bias_len: usize,
+    has_bias: bool,
+    spike_meta: GpuFastHandle,
+    spike_meta_len: usize,
+    total_spikes_offset: usize,
+    write_spike_meta: bool,
+    out: GpuFastHandle,
+    out_len: usize,
+    global_xq_scratch: Option<(GpuFastHandle, GpuFastHandle)>,
+    vocab_size: usize,
+    d_model: usize,
+    d_words4: usize,
+) {
+    launch_lm_head_int8_gemv_with_meta_into(
+        client,
+        x_norm,
+        weights_packed_col,
+        row_scales,
+        bias,
+        bias_len,
+        has_bias,
+        spike_meta,
+        spike_meta_len,
+        total_spikes_offset,
+        usize::from(write_spike_meta),
+        write_spike_meta,
+        out,
+        out_len,
+        global_xq_scratch,
+        vocab_size,
+        d_model,
+        d_words4,
+    );
 }
 
 /// CubeCL 0.11.4 Shared-Memory FP32 `lm_head` & General Dense GEMV Kernel
@@ -2990,6 +3120,7 @@ pub fn lm_head_fp32_gemv_kernel(
     d_in: u32,
     d_out: u32,
     total_spikes_offset: u32,
+    spike_meta_count: u32,
     #[comptime] col_major_by_in: bool,
     #[comptime] has_bias: bool,
     #[comptime] apply_tanh: bool,
@@ -3011,7 +3142,11 @@ pub fn lm_head_fp32_gemv_kernel(
     let n_out = d_out as usize;
     if comptime!(write_spike_meta) {
         if j == 0usize {
-            out[n_out] = f32::cast_from(spike_meta[total_spikes_offset as usize]);
+            let m_off = total_spikes_offset as usize;
+            let m_cnt = spike_meta_count as usize;
+            for m in 0..m_cnt {
+                out[n_out + m] = f32::cast_from(spike_meta[m_off + m]);
+            }
         }
     }
     if j >= n_out {
@@ -3054,6 +3189,7 @@ pub fn lm_head_fp32_gemv_global_kernel(
     d_in: u32,
     d_out: u32,
     total_spikes_offset: u32,
+    spike_meta_count: u32,
     #[comptime] col_major_by_in: bool,
     #[comptime] has_bias: bool,
     #[comptime] apply_tanh: bool,
@@ -3063,7 +3199,11 @@ pub fn lm_head_fp32_gemv_global_kernel(
     let n_out = d_out as usize;
     if comptime!(write_spike_meta) {
         if j == 0usize {
-            out[n_out] = f32::cast_from(spike_meta[total_spikes_offset as usize]);
+            let m_off = total_spikes_offset as usize;
+            let m_cnt = spike_meta_count as usize;
+            for m in 0..m_cnt {
+                out[n_out + m] = f32::cast_from(spike_meta[m_off + m]);
+            }
         }
     }
     if j >= n_out {
@@ -3096,9 +3236,9 @@ pub fn lm_head_fp32_gemv_global_kernel(
 }
 
 /// Launches [`lm_head_fp32_gemv_kernel`] (or its global fallback when `d_in > MAX_SHARED_FAST_DIM`)
-/// into pre-allocated `out`.
+/// into pre-allocated `out`, optionally copying `spike_meta_count` per-layer spike counters inline.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_lm_head_fp32_gemv_into(
+pub fn launch_lm_head_fp32_gemv_with_meta_into(
     client: &GpuFastClient,
     x: GpuFastHandle,
     weights: GpuFastHandle,
@@ -3108,6 +3248,7 @@ pub fn launch_lm_head_fp32_gemv_into(
     spike_meta: GpuFastHandle,
     spike_meta_len: usize,
     total_spikes_offset: usize,
+    spike_meta_count: usize,
     write_spike_meta: bool,
     out: GpuFastHandle,
     out_len: usize,
@@ -3136,6 +3277,7 @@ pub fn launch_lm_head_fp32_gemv_into(
             d_in as u32,
             d_out as u32,
             total_spikes_offset as u32,
+            spike_meta_count as u32,
             col_major_by_in,
             has_bias,
             apply_tanh,
@@ -3155,12 +3297,55 @@ pub fn launch_lm_head_fp32_gemv_into(
             d_in as u32,
             d_out as u32,
             total_spikes_offset as u32,
+            spike_meta_count as u32,
             col_major_by_in,
             has_bias,
             apply_tanh,
             write_spike_meta,
         );
     }
+}
+
+/// Launches [`lm_head_fp32_gemv_kernel`] (or its global fallback when `d_in > MAX_SHARED_FAST_DIM`)
+/// into pre-allocated `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_lm_head_fp32_gemv_into(
+    client: &GpuFastClient,
+    x: GpuFastHandle,
+    weights: GpuFastHandle,
+    bias: GpuFastHandle,
+    bias_len: usize,
+    has_bias: bool,
+    spike_meta: GpuFastHandle,
+    spike_meta_len: usize,
+    total_spikes_offset: usize,
+    write_spike_meta: bool,
+    out: GpuFastHandle,
+    out_len: usize,
+    d_in: usize,
+    d_out: usize,
+    col_major_by_in: bool,
+    apply_tanh: bool,
+) {
+    launch_lm_head_fp32_gemv_with_meta_into(
+        client,
+        x,
+        weights,
+        bias,
+        bias_len,
+        has_bias,
+        spike_meta,
+        spike_meta_len,
+        total_spikes_offset,
+        usize::from(write_spike_meta),
+        write_spike_meta,
+        out,
+        out_len,
+        d_in,
+        d_out,
+        col_major_by_in,
+        apply_tanh,
+    );
 }
 
 // ============================================================================
@@ -4612,11 +4797,13 @@ pub fn int8_bitlinear_rkv_fused_kernel(
     y_rkv[x_base + j] = f32::cast_from(acc) * scale;
 }
 
-/// Launches [`int8_bitlinear_rkv_fused_kernel`] when `in_words_per_out * 16 <= MAX_SHARED_FAST_DIM`.
+/// Launches [`int8_bitlinear_rkv_fused_kernel`] when `in_words_per_out * 16 <= MAX_SHARED_FAST_DIM`,
+/// accepting a packed `x_rkv` buffer of length `x_rkv_len >= 3 * d_model` (e.g. `[xr, xk, xv, delta_w]`).
 #[allow(clippy::too_many_arguments)]
-pub fn launch_int8_bitlinear_rkv_fused_into(
+pub fn launch_int8_bitlinear_rkv_fused_buf_into(
     client: &GpuFastClient,
     x_rkv: GpuFastHandle,
+    x_rkv_len: usize,
     packed_weights_rkv: GpuFastHandle,
     y_rkv: GpuFastHandle,
     d_model: usize,
@@ -4640,7 +4827,7 @@ pub fn launch_int8_bitlinear_rkv_fused_into(
         client,
         CubeCount::Static(cubes_x, 3, 1),
         CubeDim::new_1d(FAST_CUBE_DIM),
-        unsafe { BufferArg::from_raw_parts(x_rkv, (3 * d_model).max(1)) },
+        unsafe { BufferArg::from_raw_parts(x_rkv, x_rkv_len.max(3 * d_model).max(1)) },
         unsafe { BufferArg::from_raw_parts(packed_weights_rkv, (3 * in_words_per_out * d_model).max(1)) },
         unsafe { BufferArg::from_raw_parts(y_rkv, (3 * d_model).max(1)) },
         d_model as u32,
@@ -4649,6 +4836,33 @@ pub fn launch_int8_bitlinear_rkv_fused_into(
         gamma_k,
         gamma_v,
         shared_cap,
+    );
+}
+
+/// Launches [`int8_bitlinear_rkv_fused_kernel`] when `in_words_per_out * 16 <= MAX_SHARED_FAST_DIM`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_int8_bitlinear_rkv_fused_into(
+    client: &GpuFastClient,
+    x_rkv: GpuFastHandle,
+    packed_weights_rkv: GpuFastHandle,
+    y_rkv: GpuFastHandle,
+    d_model: usize,
+    in_words_per_out: usize,
+    gamma_r: f32,
+    gamma_k: f32,
+    gamma_v: f32,
+) {
+    launch_int8_bitlinear_rkv_fused_buf_into(
+        client,
+        x_rkv,
+        3 * d_model,
+        packed_weights_rkv,
+        y_rkv,
+        d_model,
+        in_words_per_out,
+        gamma_r,
+        gamma_k,
+        gamma_v,
     );
 }
 
@@ -4670,6 +4884,7 @@ pub fn rwkv_lif_step_fused_packed_kernel(
     active_idx_and_counts: &mut [u32],
     active_val: &mut [i32],
     d_model: u32,
+    delta_w_offset: u32,
     time_state_offset: u32,
     time_lif_v_offset: u32,
     count_offset: u32,
@@ -4689,6 +4904,7 @@ pub fn rwkv_lif_step_fused_packed_kernel(
 
     let tid = UNIT_POS as usize;
     let n = d_model as usize;
+    let dw_off = delta_w_offset as usize;
     let ts_off = time_state_offset as usize;
     let tlv_off = time_lif_v_offset as usize;
     let num_tiles = (n + 255usize) / 256usize;
@@ -4710,7 +4926,7 @@ pub fn rwkv_lif_step_fused_packed_kernel(
 
         if c < n {
             let decay_t = if comptime!(has_dynamic_decay) {
-                let w = (decay_params[c] + delta_w[c]).clamp(w_min, w_max);
+                let w = (decay_params[c] + delta_w[dw_off + c]).clamp(w_min, w_max);
                 (zero_f - w.exp()).exp()
             } else {
                 decay_params[c]
@@ -4833,15 +5049,17 @@ pub fn rwkv_lif_step_fused_packed_kernel(
     }
 }
 
-/// Launches [`rwkv_lif_step_fused_packed_kernel`] reading `k_raw, v_buf` from `y_rkv[d..3*d]`.
+/// Launches [`rwkv_lif_step_fused_packed_kernel`] reading `k_raw, v_buf` from `y_rkv[d..3*d]`
+/// and `delta_w` from `delta_w[delta_w_offset..delta_w_offset + d]`.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_rwkv_lif_step_fused_packed_into(
+pub fn launch_rwkv_lif_step_fused_packed_with_dw_offset_into(
     client: &GpuFastClient,
     y_rkv: GpuFastHandle,
     decay_params: GpuFastHandle,
     decay_params_len: usize,
     delta_w: GpuFastHandle,
     delta_w_len: usize,
+    delta_w_offset: usize,
     state_buf: GpuFastHandle,
     state_buf_len: usize,
     spikes_f32: GpuFastHandle,
@@ -4876,6 +5094,7 @@ pub fn launch_rwkv_lif_step_fused_packed_into(
         unsafe { BufferArg::from_raw_parts(active_idx_and_counts, idx_buf_len.max(1)) },
         unsafe { BufferArg::from_raw_parts(active_val, val_buf_len.max(1)) },
         d_model as u32,
+        delta_w_offset as u32,
         time_state_offset as u32,
         time_lif_v_offset as u32,
         count_offset as u32,
@@ -4887,6 +5106,61 @@ pub fn launch_rwkv_lif_step_fused_packed_into(
         lif.hard_reset,
         lif.max_spike_level.max(1),
         lif.bipolar,
+        use_silu,
+        accum_total_spikes,
+    );
+}
+
+/// Launches [`rwkv_lif_step_fused_packed_kernel`] reading `k_raw, v_buf` from `y_rkv[d..3*d]`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_rwkv_lif_step_fused_packed_into(
+    client: &GpuFastClient,
+    y_rkv: GpuFastHandle,
+    decay_params: GpuFastHandle,
+    decay_params_len: usize,
+    delta_w: GpuFastHandle,
+    delta_w_len: usize,
+    state_buf: GpuFastHandle,
+    state_buf_len: usize,
+    spikes_f32: GpuFastHandle,
+    active_idx_and_counts: GpuFastHandle,
+    idx_buf_len: usize,
+    active_val: GpuFastHandle,
+    val_buf_len: usize,
+    d_model: usize,
+    time_state_offset: usize,
+    time_lif_v_offset: usize,
+    count_offset: usize,
+    total_offset: usize,
+    idx_offset: usize,
+    lif: &LifConfig,
+    has_dynamic_decay: bool,
+    use_silu: bool,
+    accum_total_spikes: bool,
+) {
+    launch_rwkv_lif_step_fused_packed_with_dw_offset_into(
+        client,
+        y_rkv,
+        decay_params,
+        decay_params_len,
+        delta_w,
+        delta_w_len,
+        0,
+        state_buf,
+        state_buf_len,
+        spikes_f32,
+        active_idx_and_counts,
+        idx_buf_len,
+        active_val,
+        val_buf_len,
+        d_model,
+        time_state_offset,
+        time_lif_v_offset,
+        count_offset,
+        total_offset,
+        idx_offset,
+        lif,
+        has_dynamic_decay,
         use_silu,
         accum_total_spikes,
     );
@@ -4974,10 +5248,12 @@ pub fn cmix_k_prune_int8_zero_kernel(x: &mut [f32], d_model: u32) {
     }
 }
 
-/// Launches [`cmix_k_prune_int8_zero_kernel`] on GPU.
-pub fn launch_cmix_k_prune_int8_zero_into(
+/// Launches [`cmix_k_prune_int8_zero_kernel`] on GPU with explicit buffer length `x_buf_len >= d_model`
+/// (e.g. modifying only `x_kr[0..d_model]` inside packed `[xk, xr]`).
+pub fn launch_cmix_k_prune_int8_zero_buf_into(
     client: &GpuFastClient,
     x: GpuFastHandle,
+    x_buf_len: usize,
     d_model: usize,
 ) {
     if d_model == 0 {
@@ -4987,9 +5263,18 @@ pub fn launch_cmix_k_prune_int8_zero_into(
         client,
         CubeCount::Static(1, 1, 1),
         CubeDim::new_1d(FAST_CUBE_DIM),
-        unsafe { BufferArg::from_raw_parts(x, d_model) },
+        unsafe { BufferArg::from_raw_parts(x, x_buf_len.max(d_model)) },
         d_model as u32,
     );
+}
+
+/// Launches [`cmix_k_prune_int8_zero_kernel`] on GPU.
+pub fn launch_cmix_k_prune_int8_zero_into(
+    client: &GpuFastClient,
+    x: GpuFastHandle,
+    d_model: usize,
+) {
+    launch_cmix_k_prune_int8_zero_buf_into(client, x, d_model, d_model);
 }
 
 /// GPU `ChannelMix.k_proj` `Teal` (`use_col_norms=false`) / `Wina` (`use_col_norms=true`)
@@ -5238,10 +5523,13 @@ pub fn cmix_k_prune_topk_kernel(
     }
 }
 
-/// Launches [`cmix_k_prune_topk_kernel`] on GPU.
-pub fn launch_cmix_k_prune_topk_into(
+/// Launches [`cmix_k_prune_topk_kernel`] on GPU with explicit buffer length `x_buf_len >= d_model`
+/// (e.g. modifying only `x_kr[0..d_model]` inside packed `[xk, xr]`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_cmix_k_prune_topk_buf_into(
     client: &GpuFastClient,
     x: GpuFastHandle,
+    x_buf_len: usize,
     col_norms: GpuFastHandle,
     col_norms_len: usize,
     d_model: usize,
@@ -5256,11 +5544,1895 @@ pub fn launch_cmix_k_prune_topk_into(
         client,
         CubeCount::Static(1, 1, 1),
         CubeDim::new_1d(FAST_CUBE_DIM),
-        unsafe { BufferArg::from_raw_parts(x, d_model) },
+        unsafe { BufferArg::from_raw_parts(x, x_buf_len.max(d_model)) },
         unsafe { BufferArg::from_raw_parts(col_norms, col_norms_len.max(1)) },
         d_model as u32,
         clamped as u32,
         use_col_norms,
+    );
+}
+
+/// Launches [`cmix_k_prune_topk_kernel`] on GPU.
+pub fn launch_cmix_k_prune_topk_into(
+    client: &GpuFastClient,
+    x: GpuFastHandle,
+    col_norms: GpuFastHandle,
+    col_norms_len: usize,
+    d_model: usize,
+    n_zero: usize,
+    use_col_norms: bool,
+) {
+    launch_cmix_k_prune_topk_buf_into(
+        client,
+        x,
+        d_model,
+        col_norms,
+        col_norms_len,
+        d_model,
+        n_zero,
+        use_col_norms,
+    );
+}
+
+// ============================================================================
+// 8. Phase 2 SpikeCore Fused Kernels (<= 6 Launches / Layer on 500M & 3B)
+// ============================================================================
+
+/// Fused FP32 `ln1` LayerNorm + TimeMix Token-Shift (`xr, xk, xv -> x_rkv_and_dw[0..3*d]`) +
+/// in-place `state_buf[time_prev_x]` update + optional Dynamic Decay LoRA
+/// (`delta_w -> x_rkv_and_dw[3*d..4*d]`, keeping `xw` and `h_lora` purely in shared memory!).
+///
+/// Layout of `tm_and_lora_params`:
+/// - `[0..d]`: `ln1_gamma`, `[d..2d]`: `ln1_beta`
+/// - `[2d..3d]`: `mix_r`, `[3d..4d]`: `mix_k`, `[4d..5d]`: `mix_v`
+/// - When `has_dynamic_decay == true`:
+///   - `[5d..6d]`: `mix_w`
+///   - `[6d .. 6d + d*r]`: `decay_w1.weight` (`[d, r]`)
+///   - `[6d + d*r .. 6d + d*r + r]`: `decay_w1.bias` (`[r]`, zero-padded if `!has_b1`)
+///   - `[6d + d*r + r .. 6d + 2*d*r + r]`: `decay_w2.weight` (`[r, d]`)
+///   - `[6d + 2*d*r + r .. 7d + 2*d*r + r]`: `decay_w2.bias` (`[d]`, zero-padded if `!has_b2`)
+///
+/// Uses only `4` storage buffer bindings (`<= 8` Vulkan cap) and `<= 14 KiB` shared memory.
+#[cube(launch)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::assign_op_pattern,
+    clippy::collapsible_if
+)]
+pub fn ln_time_mix_shift_rkv_and_lora_kernel(
+    x: &[f32],
+    tm_and_lora_params: &[f32],
+    state_buf: &mut [f32],
+    x_rkv_and_dw: &mut [f32],
+    d_model: u32,
+    rank: u32,
+    time_prev_x_offset: u32,
+    eps: f32,
+    #[comptime] has_dynamic_decay: bool,
+    #[comptime] has_b1: bool,
+    #[comptime] has_b2: bool,
+    #[comptime] shared_d_cap: usize,
+    #[comptime] shared_r_cap: usize,
+) {
+    let mut shared = Shared::<[f32]>::new_slice(256usize);
+    let mut s_xw = Shared::<[f32]>::new_slice(shared_d_cap);
+    let mut s_h = Shared::<[f32]>::new_slice(shared_r_cap);
+
+    let tid = UNIT_POS as usize;
+    let stride = CUBE_DIM as usize;
+    let n = d_model as usize;
+    let tpx_off = time_prev_x_offset as usize;
+    let inv_n = f32::new(1.0_f32) / f32::cast_from(d_model);
+
+    let mut local_sum = f32::new(0.0_f32);
+    for c in range_stepped(tid, n, stride) {
+        local_sum += x[c];
+    }
+    shared[tid] = local_sum;
+    sync_cube();
+    if tid < 128usize { shared[tid] = shared[tid] + shared[tid + 128usize]; }
+    sync_cube();
+    if tid < 64usize { shared[tid] = shared[tid] + shared[tid + 64usize]; }
+    sync_cube();
+    if tid < 32usize { shared[tid] = shared[tid] + shared[tid + 32usize]; }
+    sync_cube();
+    if tid < 16usize { shared[tid] = shared[tid] + shared[tid + 16usize]; }
+    sync_cube();
+    if tid < 8usize { shared[tid] = shared[tid] + shared[tid + 8usize]; }
+    sync_cube();
+    if tid < 4usize { shared[tid] = shared[tid] + shared[tid + 4usize]; }
+    sync_cube();
+    if tid < 2usize { shared[tid] = shared[tid] + shared[tid + 2usize]; }
+    sync_cube();
+    if tid < 1usize { shared[tid] = shared[tid] + shared[tid + 1usize]; }
+    sync_cube();
+
+    let mean = shared[0usize] * inv_n;
+
+    let mut local_sq = f32::new(0.0_f32);
+    for c in range_stepped(tid, n, stride) {
+        let diff = x[c] - mean;
+        local_sq += diff * diff;
+    }
+    shared[tid] = local_sq;
+    sync_cube();
+    if tid < 128usize { shared[tid] = shared[tid] + shared[tid + 128usize]; }
+    sync_cube();
+    if tid < 64usize { shared[tid] = shared[tid] + shared[tid + 64usize]; }
+    sync_cube();
+    if tid < 32usize { shared[tid] = shared[tid] + shared[tid + 32usize]; }
+    sync_cube();
+    if tid < 16usize { shared[tid] = shared[tid] + shared[tid + 16usize]; }
+    sync_cube();
+    if tid < 8usize { shared[tid] = shared[tid] + shared[tid + 8usize]; }
+    sync_cube();
+    if tid < 4usize { shared[tid] = shared[tid] + shared[tid + 4usize]; }
+    sync_cube();
+    if tid < 2usize { shared[tid] = shared[tid] + shared[tid + 2usize]; }
+    sync_cube();
+    if tid < 1usize { shared[tid] = shared[tid] + shared[tid + 1usize]; }
+    sync_cube();
+
+    let var = shared[0usize] * inv_n;
+    let one_f = f32::new(1.0_f32);
+    let inv_std = one_f / (var + eps).sqrt();
+
+    for c in range_stepped(tid, n, stride) {
+        let gamma = tm_and_lora_params[c];
+        let beta = tm_and_lora_params[n + c];
+        let mr = tm_and_lora_params[2usize * n + c];
+        let mk = tm_and_lora_params[3usize * n + c];
+        let mv = tm_and_lora_params[4usize * n + c];
+
+        let h1 = (x[c] - mean) * inv_std * gamma + beta;
+        let prev = state_buf[tpx_off + c];
+
+        x_rkv_and_dw[c] = h1 * mr + prev * (one_f - mr);
+        x_rkv_and_dw[n + c] = h1 * mk + prev * (one_f - mk);
+        x_rkv_and_dw[2usize * n + c] = h1 * mv + prev * (one_f - mv);
+        if comptime!(has_dynamic_decay) {
+            let mw = tm_and_lora_params[5usize * n + c];
+            s_xw[c] = h1 * mw + prev * (one_f - mw);
+        }
+        state_buf[tpx_off + c] = h1;
+    }
+
+    if comptime!(has_dynamic_decay) {
+        sync_cube();
+        let n_r = rank as usize;
+        let w1_off = 6usize * n;
+        let b1_off = w1_off + n * n_r;
+        let w2_off = b1_off + n_r;
+        let b2_off = w2_off + n_r * n;
+
+        for r in range_stepped(tid, n_r, stride) {
+            let mut acc = if comptime!(has_b1) {
+                tm_and_lora_params[b1_off + r]
+            } else {
+                f32::new(0.0_f32)
+            };
+            for i in 0..n {
+                acc += s_xw[i] * tm_and_lora_params[w1_off + i * n_r + r];
+            }
+            s_h[r] = acc.tanh();
+        }
+        sync_cube();
+
+        for c in range_stepped(tid, n, stride) {
+            let mut acc = if comptime!(has_b2) {
+                tm_and_lora_params[b2_off + c]
+            } else {
+                f32::new(0.0_f32)
+            };
+            for r in 0..n_r {
+                acc += s_h[r] * tm_and_lora_params[w2_off + r * n + c];
+            }
+            x_rkv_and_dw[3usize * n + c] = acc;
+        }
+    }
+}
+
+/// Launches [`ln_time_mix_shift_rkv_and_lora_kernel`] in a single 1-cube GPU launch.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ln_time_mix_shift_rkv_and_lora_into(
+    client: &GpuFastClient,
+    x: GpuFastHandle,
+    tm_and_lora_params: GpuFastHandle,
+    tm_and_lora_params_len: usize,
+    state_buf: GpuFastHandle,
+    state_buf_len: usize,
+    x_rkv_and_dw: GpuFastHandle,
+    x_rkv_and_dw_len: usize,
+    d_model: usize,
+    rank: usize,
+    time_prev_x_offset: usize,
+    eps: f32,
+    has_dynamic_decay: bool,
+    has_b1: bool,
+    has_b2: bool,
+) {
+    if d_model == 0 {
+        return;
+    }
+    assert!(
+        can_fuse_ln_tmix_shift_lora(d_model, has_dynamic_decay, rank),
+        "ln_time_mix_shift_rkv_and_lora_kernel requires can_fuse_ln_tmix_shift_lora(d={d_model}, dyn={has_dynamic_decay}, r={rank})"
+    );
+    let shared_d_cap = if has_dynamic_decay {
+        shared_fast_bucket(d_model)
+    } else {
+        1
+    };
+    let shared_r_cap = if has_dynamic_decay {
+        shared_rank_bucket(rank)
+    } else {
+        1
+    };
+    ln_time_mix_shift_rkv_and_lora_kernel::launch(
+        client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new_1d(FAST_CUBE_DIM),
+        unsafe { BufferArg::from_raw_parts(x, d_model) },
+        unsafe { BufferArg::from_raw_parts(tm_and_lora_params, tm_and_lora_params_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(state_buf, state_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(x_rkv_and_dw, x_rkv_and_dw_len.max(3 * d_model)) },
+        d_model as u32,
+        rank as u32,
+        time_prev_x_offset as u32,
+        eps,
+        has_dynamic_decay,
+        has_b1,
+        has_b2,
+        shared_d_cap,
+        shared_r_cap,
+    );
+}
+
+/// Fused Embedding Lookup + Reset Per-Layer Spike Counters + Layer 0 `ln1` + TimeMix Token-Shift
+/// + optional Dynamic Decay LoRA in ONE 1-cube GPU launch (`6` bindings, `<= 14 KiB` shared mem).
+#[cube(launch)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::assign_op_pattern,
+    clippy::collapsible_if
+)]
+pub fn embed_ln_time_mix_shift_rkv_and_lora_kernel(
+    embed_weight: &[f32],
+    x_out: &mut [f32],
+    spike_meta: &mut [u32],
+    tm_and_lora_params: &[f32],
+    state_buf: &mut [f32],
+    x_rkv_and_dw: &mut [f32],
+    token_id: u32,
+    d_model: u32,
+    rank: u32,
+    meta_offset: u32,
+    meta_count: u32,
+    time_prev_x_offset: u32,
+    eps: f32,
+    #[comptime] has_dynamic_decay: bool,
+    #[comptime] has_b1: bool,
+    #[comptime] has_b2: bool,
+    #[comptime] shared_d_cap: usize,
+    #[comptime] shared_r_cap: usize,
+) {
+    let mut shared = Shared::<[f32]>::new_slice(256usize);
+    let mut s_xw = Shared::<[f32]>::new_slice(shared_d_cap);
+    let mut s_h = Shared::<[f32]>::new_slice(shared_r_cap);
+
+    let tid = UNIT_POS as usize;
+    let stride = CUBE_DIM as usize;
+    let n = d_model as usize;
+    let m_off = meta_offset as usize;
+    let m_cnt = meta_count as usize;
+    let tok_base = (token_id as usize) * n;
+    let tpx_off = time_prev_x_offset as usize;
+    let inv_n = f32::new(1.0_f32) / f32::cast_from(d_model);
+
+    for m in range_stepped(tid, m_cnt, stride) {
+        spike_meta[m_off + m] = 0u32;
+    }
+
+    let mut local_sum = f32::new(0.0_f32);
+    for c in range_stepped(tid, n, stride) {
+        let v = embed_weight[tok_base + c];
+        x_out[c] = v;
+        local_sum += v;
+    }
+    shared[tid] = local_sum;
+    sync_cube();
+    if tid < 128usize { shared[tid] = shared[tid] + shared[tid + 128usize]; }
+    sync_cube();
+    if tid < 64usize { shared[tid] = shared[tid] + shared[tid + 64usize]; }
+    sync_cube();
+    if tid < 32usize { shared[tid] = shared[tid] + shared[tid + 32usize]; }
+    sync_cube();
+    if tid < 16usize { shared[tid] = shared[tid] + shared[tid + 16usize]; }
+    sync_cube();
+    if tid < 8usize { shared[tid] = shared[tid] + shared[tid + 8usize]; }
+    sync_cube();
+    if tid < 4usize { shared[tid] = shared[tid] + shared[tid + 4usize]; }
+    sync_cube();
+    if tid < 2usize { shared[tid] = shared[tid] + shared[tid + 2usize]; }
+    sync_cube();
+    if tid < 1usize { shared[tid] = shared[tid] + shared[tid + 1usize]; }
+    sync_cube();
+
+    let mean = shared[0usize] * inv_n;
+
+    let mut local_sq = f32::new(0.0_f32);
+    for c in range_stepped(tid, n, stride) {
+        let diff = x_out[c] - mean;
+        local_sq += diff * diff;
+    }
+    shared[tid] = local_sq;
+    sync_cube();
+    if tid < 128usize { shared[tid] = shared[tid] + shared[tid + 128usize]; }
+    sync_cube();
+    if tid < 64usize { shared[tid] = shared[tid] + shared[tid + 64usize]; }
+    sync_cube();
+    if tid < 32usize { shared[tid] = shared[tid] + shared[tid + 32usize]; }
+    sync_cube();
+    if tid < 16usize { shared[tid] = shared[tid] + shared[tid + 16usize]; }
+    sync_cube();
+    if tid < 8usize { shared[tid] = shared[tid] + shared[tid + 8usize]; }
+    sync_cube();
+    if tid < 4usize { shared[tid] = shared[tid] + shared[tid + 4usize]; }
+    sync_cube();
+    if tid < 2usize { shared[tid] = shared[tid] + shared[tid + 2usize]; }
+    sync_cube();
+    if tid < 1usize { shared[tid] = shared[tid] + shared[tid + 1usize]; }
+    sync_cube();
+
+    let var = shared[0usize] * inv_n;
+    let one_f = f32::new(1.0_f32);
+    let inv_std = one_f / (var + eps).sqrt();
+
+    for c in range_stepped(tid, n, stride) {
+        let gamma = tm_and_lora_params[c];
+        let beta = tm_and_lora_params[n + c];
+        let mr = tm_and_lora_params[2usize * n + c];
+        let mk = tm_and_lora_params[3usize * n + c];
+        let mv = tm_and_lora_params[4usize * n + c];
+
+        let h1 = (x_out[c] - mean) * inv_std * gamma + beta;
+        let prev = state_buf[tpx_off + c];
+
+        x_rkv_and_dw[c] = h1 * mr + prev * (one_f - mr);
+        x_rkv_and_dw[n + c] = h1 * mk + prev * (one_f - mk);
+        x_rkv_and_dw[2usize * n + c] = h1 * mv + prev * (one_f - mv);
+        if comptime!(has_dynamic_decay) {
+            let mw = tm_and_lora_params[5usize * n + c];
+            s_xw[c] = h1 * mw + prev * (one_f - mw);
+        }
+        state_buf[tpx_off + c] = h1;
+    }
+
+    if comptime!(has_dynamic_decay) {
+        sync_cube();
+        let n_r = rank as usize;
+        let w1_off = 6usize * n;
+        let b1_off = w1_off + n * n_r;
+        let w2_off = b1_off + n_r;
+        let b2_off = w2_off + n_r * n;
+
+        for r in range_stepped(tid, n_r, stride) {
+            let mut acc = if comptime!(has_b1) {
+                tm_and_lora_params[b1_off + r]
+            } else {
+                f32::new(0.0_f32)
+            };
+            for i in 0..n {
+                acc += s_xw[i] * tm_and_lora_params[w1_off + i * n_r + r];
+            }
+            s_h[r] = acc.tanh();
+        }
+        sync_cube();
+
+        for c in range_stepped(tid, n, stride) {
+            let mut acc = if comptime!(has_b2) {
+                tm_and_lora_params[b2_off + c]
+            } else {
+                f32::new(0.0_f32)
+            };
+            for r in 0..n_r {
+                acc += s_h[r] * tm_and_lora_params[w2_off + r * n + c];
+            }
+            x_rkv_and_dw[3usize * n + c] = acc;
+        }
+    }
+}
+
+/// Launches [`embed_ln_time_mix_shift_rkv_and_lora_kernel`] in a single 1-cube GPU launch.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_embed_ln_time_mix_shift_rkv_and_lora_into(
+    client: &GpuFastClient,
+    embed_weight: GpuFastHandle,
+    vocab_size: usize,
+    x_out: GpuFastHandle,
+    spike_meta: GpuFastHandle,
+    spike_meta_len: usize,
+    tm_and_lora_params: GpuFastHandle,
+    tm_and_lora_params_len: usize,
+    state_buf: GpuFastHandle,
+    state_buf_len: usize,
+    x_rkv_and_dw: GpuFastHandle,
+    x_rkv_and_dw_len: usize,
+    token_id: usize,
+    d_model: usize,
+    rank: usize,
+    meta_offset: usize,
+    meta_count: usize,
+    time_prev_x_offset: usize,
+    eps: f32,
+    has_dynamic_decay: bool,
+    has_b1: bool,
+    has_b2: bool,
+) {
+    assert!(token_id < vocab_size);
+    if d_model == 0 {
+        return;
+    }
+    assert!(
+        can_fuse_ln_tmix_shift_lora(d_model, has_dynamic_decay, rank),
+        "embed_ln_time_mix_shift_rkv_and_lora_kernel requires can_fuse_ln_tmix_shift_lora(d={d_model}, dyn={has_dynamic_decay}, r={rank})"
+    );
+    let shared_d_cap = if has_dynamic_decay {
+        shared_fast_bucket(d_model)
+    } else {
+        1
+    };
+    let shared_r_cap = if has_dynamic_decay {
+        shared_rank_bucket(rank)
+    } else {
+        1
+    };
+    embed_ln_time_mix_shift_rkv_and_lora_kernel::launch(
+        client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new_1d(FAST_CUBE_DIM),
+        unsafe { BufferArg::from_raw_parts(embed_weight, (vocab_size * d_model).max(1)) },
+        unsafe { BufferArg::from_raw_parts(x_out, d_model) },
+        unsafe { BufferArg::from_raw_parts(spike_meta, spike_meta_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(tm_and_lora_params, tm_and_lora_params_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(state_buf, state_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(x_rkv_and_dw, x_rkv_and_dw_len.max(3 * d_model)) },
+        token_id as u32,
+        d_model as u32,
+        rank as u32,
+        meta_offset as u32,
+        meta_count as u32,
+        time_prev_x_offset as u32,
+        eps,
+        has_dynamic_decay,
+        has_b1,
+        has_b2,
+        shared_d_cap,
+        shared_r_cap,
+    );
+}
+
+/// Fused FP32 `ln2` LayerNorm + ChannelMix Token-Shift writing `xk` (`[0..d]`) and `xr` (`[d..2*d]`)
+/// into a single packed `x_kr [2 * d_model]` buffer + in-place `channel_prev_x` update (`4` bindings).
+#[cube(launch)]
+#[allow(clippy::too_many_arguments, clippy::assign_op_pattern)]
+pub fn ln_and_chan_mix_shift_kr_kernel(
+    x: &[f32],
+    cm_params_1d: &[f32],
+    state_buf: &mut [f32],
+    x_kr: &mut [f32],
+    d_model: u32,
+    chan_prev_x_offset: u32,
+    eps: f32,
+) {
+    let mut shared = Shared::<[f32]>::new_slice(256usize);
+
+    let tid = UNIT_POS as usize;
+    let stride = CUBE_DIM as usize;
+    let n = d_model as usize;
+    let cpx_off = chan_prev_x_offset as usize;
+    let inv_n = f32::new(1.0_f32) / f32::cast_from(d_model);
+
+    let mut local_sum = f32::new(0.0_f32);
+    for c in range_stepped(tid, n, stride) {
+        local_sum += x[c];
+    }
+    shared[tid] = local_sum;
+    sync_cube();
+    if tid < 128usize { shared[tid] = shared[tid] + shared[tid + 128usize]; }
+    sync_cube();
+    if tid < 64usize { shared[tid] = shared[tid] + shared[tid + 64usize]; }
+    sync_cube();
+    if tid < 32usize { shared[tid] = shared[tid] + shared[tid + 32usize]; }
+    sync_cube();
+    if tid < 16usize { shared[tid] = shared[tid] + shared[tid + 16usize]; }
+    sync_cube();
+    if tid < 8usize { shared[tid] = shared[tid] + shared[tid + 8usize]; }
+    sync_cube();
+    if tid < 4usize { shared[tid] = shared[tid] + shared[tid + 4usize]; }
+    sync_cube();
+    if tid < 2usize { shared[tid] = shared[tid] + shared[tid + 2usize]; }
+    sync_cube();
+    if tid < 1usize { shared[tid] = shared[tid] + shared[tid + 1usize]; }
+    sync_cube();
+
+    let mean = shared[0usize] * inv_n;
+
+    let mut local_sq = f32::new(0.0_f32);
+    for c in range_stepped(tid, n, stride) {
+        let diff = x[c] - mean;
+        local_sq += diff * diff;
+    }
+    shared[tid] = local_sq;
+    sync_cube();
+    if tid < 128usize { shared[tid] = shared[tid] + shared[tid + 128usize]; }
+    sync_cube();
+    if tid < 64usize { shared[tid] = shared[tid] + shared[tid + 64usize]; }
+    sync_cube();
+    if tid < 32usize { shared[tid] = shared[tid] + shared[tid + 32usize]; }
+    sync_cube();
+    if tid < 16usize { shared[tid] = shared[tid] + shared[tid + 16usize]; }
+    sync_cube();
+    if tid < 8usize { shared[tid] = shared[tid] + shared[tid + 8usize]; }
+    sync_cube();
+    if tid < 4usize { shared[tid] = shared[tid] + shared[tid + 4usize]; }
+    sync_cube();
+    if tid < 2usize { shared[tid] = shared[tid] + shared[tid + 2usize]; }
+    sync_cube();
+    if tid < 1usize { shared[tid] = shared[tid] + shared[tid + 1usize]; }
+    sync_cube();
+
+    let var = shared[0usize] * inv_n;
+    let one_f = f32::new(1.0_f32);
+    let inv_std = one_f / (var + eps).sqrt();
+
+    for c in range_stepped(tid, n, stride) {
+        let gamma = cm_params_1d[c];
+        let beta = cm_params_1d[n + c];
+        let mk = cm_params_1d[2usize * n + c];
+        let mr = cm_params_1d[3usize * n + c];
+
+        let h2 = (x[c] - mean) * inv_std * gamma + beta;
+        let prev = state_buf[cpx_off + c];
+
+        x_kr[c] = h2 * mk + prev * (one_f - mk);
+        x_kr[n + c] = h2 * mr + prev * (one_f - mr);
+        state_buf[cpx_off + c] = h2;
+    }
+}
+
+/// Launches [`ln_and_chan_mix_shift_kr_kernel`] on GPU.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ln_and_chan_mix_shift_kr_into(
+    client: &GpuFastClient,
+    x: GpuFastHandle,
+    cm_params_1d: GpuFastHandle,
+    state_buf: GpuFastHandle,
+    state_buf_len: usize,
+    x_kr: GpuFastHandle,
+    d_model: usize,
+    chan_prev_x_offset: usize,
+    eps: f32,
+) {
+    if d_model == 0 {
+        return;
+    }
+    ln_and_chan_mix_shift_kr_kernel::launch(
+        client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new_1d(FAST_CUBE_DIM),
+        unsafe { BufferArg::from_raw_parts(x, d_model) },
+        unsafe { BufferArg::from_raw_parts(cm_params_1d, (4 * d_model).max(1)) },
+        unsafe { BufferArg::from_raw_parts(state_buf, state_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(x_kr, (2 * d_model).max(1)) },
+        d_model as u32,
+        chan_prev_x_offset as u32,
+        eps,
+    );
+}
+
+/// CPU simulation counterpart of [`int8_bitlinear_kr_fused_kernel`] operating on the exact
+/// concatenated `[k_pack (in_words * d_ffn), r_pack (in_words * d_model)]` 2-bit weight buffer
+/// and packed `x_kr = [xk (d_model), xr (d_model)]` input vector.
+#[allow(clippy::too_many_arguments)]
+pub fn int8_bitlinear_kr_fused_into_cpu(
+    x_kr: &[f32],
+    packed_weights_kr: &[u32],
+    d_model: usize,
+    d_ffn: usize,
+    in_words_per_out: usize,
+    gamma_k: f32,
+    gamma_r: f32,
+    k_ffn_out: &mut [f32],
+    r_ch_out: &mut [f32],
+    x_q_scratch: &mut [i32],
+) {
+    assert_eq!(x_kr.len(), 2 * d_model);
+    assert_eq!(in_words_per_out, d_model.div_ceil(16));
+    assert_eq!(packed_weights_kr.len(), in_words_per_out * (d_ffn + d_model));
+    let k_words = in_words_per_out * d_ffn;
+    int8_bitlinear_2bit_gemv_into_cpu(
+        &x_kr[..d_model],
+        &packed_weights_kr[..k_words],
+        d_model,
+        d_ffn,
+        in_words_per_out,
+        gamma_k,
+        k_ffn_out,
+        x_q_scratch,
+    );
+    int8_bitlinear_2bit_gemv_into_cpu(
+        &x_kr[d_model..2 * d_model],
+        &packed_weights_kr[k_words..],
+        d_model,
+        d_model,
+        in_words_per_out,
+        gamma_r,
+        r_ch_out,
+        x_q_scratch,
+    );
+}
+
+/// Fused ChannelMix `k_proj` (`[d_model -> d_ffn]`) + `r_proj` (`[d_model -> d_model]`) 2-bit
+/// `Int8BitLinear` kernel using a 1D grid of `cubes_k + cubes_r` cubes (**zero idle cubes**!),
+/// supporting arbitrary variable `d_ffn_per_layer` and `CmixKPruneConfig` (which prunes only
+/// `x_kr[0..d_model]` before launch while leaving `x_kr[d_model..2*d_model]` untouched).
+///
+/// Saves **1 kernel launch per layer** (`22` launches/token on 500M) and executes `k_proj` and
+/// `r_proj` concurrently across SMs (`4` storage buffer bindings, `<= 13 KiB` shared memory).
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+pub fn int8_bitlinear_kr_fused_kernel(
+    x_kr: &[f32],
+    packed_weights_kr: &[u32],
+    k_ffn_out: &mut [f32],
+    r_ch_out: &mut [f32],
+    d_model: u32,
+    d_ffn: u32,
+    in_words_per_out: u32,
+    cubes_k: u32,
+    gamma_k: f32,
+    gamma_r: f32,
+    #[comptime] shared_capacity: usize,
+) {
+    let mut s_max = Shared::<[f32]>::new_slice(256usize);
+    let mut shared_x_q = Shared::<[i32]>::new_slice(shared_capacity);
+
+    let tid = UNIT_POS as usize;
+    let stride = CUBE_DIM as usize;
+    let cube_id = CUBE_POS_X as usize;
+    let n_cubes_k = cubes_k as usize;
+    let is_r = cube_id >= n_cubes_k;
+
+    let n_in = d_model as usize;
+    let n_ffn = d_ffn as usize;
+    let in_words = in_words_per_out as usize;
+    let padded_in = in_words * 16usize;
+    let x_base = select(is_r, n_in, 0usize);
+
+    let mut local_max = f32::new(0.0_f32);
+    for idx in range_stepped(tid, n_in, stride) {
+        let a = x_kr[x_base + idx].abs();
+        local_max = select(a > local_max, a, local_max);
+    }
+    s_max[tid] = local_max;
+    sync_cube();
+    if tid < 128usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 128usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 64usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 64usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 32usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 32usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 16usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 16usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 8usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 8usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 4usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 4usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 2usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 2usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+    if tid < 1usize {
+        let a = s_max[tid];
+        let b = s_max[tid + 1usize];
+        s_max[tid] = select(b > a, b, a);
+    }
+    sync_cube();
+
+    let eps = f32::new(1e-5_f32);
+    let qmax = f32::new(127.0_f32);
+    let neg_qmax = f32::new(-127.0_f32);
+    let raw_max = s_max[0usize];
+    let alpha = select(raw_max > eps, raw_max, eps);
+    let inv_alpha = qmax / alpha;
+
+    for idx in range_stepped(tid, padded_in, stride) {
+        if idx < n_in {
+            let qf = round_ties_even_cube(x_kr[x_base + idx] * inv_alpha).clamp(neg_qmax, qmax);
+            shared_x_q[idx] = i32::cast_from(qf);
+        } else {
+            shared_x_q[idx] = i32::new(0);
+        }
+    }
+    sync_cube();
+
+    let local_cube = if is_r {
+        cube_id - n_cubes_k
+    } else {
+        cube_id
+    };
+    let j = local_cube * stride + tid;
+    let n_out = select(is_r, n_in, n_ffn);
+    if j >= n_out {
+        terminate!();
+    }
+
+    let w_base = select(is_r, in_words * n_ffn, 0usize);
+    let mut acc = i32::new(0);
+    for iw in 0..in_words {
+        let word = packed_weights_kr[w_base + iw * n_out + j];
+        if word != 0u32 {
+            let i_base = iw * 16usize;
+            #[unroll]
+            for lane in 0..16usize {
+                let shift = u32::cast_from(lane * 2usize);
+                let code = (word >> shift) & 3u32;
+                let xv = shared_x_q[i_base + lane];
+                acc += select((code & 1u32) != 0u32, xv, i32::new(0))
+                    - select((code & 2u32) != 0u32, xv, i32::new(0));
+            }
+        }
+    }
+
+    let gamma = select(is_r, gamma_r, gamma_k);
+    let out_val = f32::cast_from(acc) * ((alpha / qmax) * gamma);
+    if is_r {
+        r_ch_out[j] = out_val;
+    } else {
+        k_ffn_out[j] = out_val;
+    }
+}
+
+/// Launches [`int8_bitlinear_kr_fused_kernel`] when `in_words_per_out * 16 <= MAX_SHARED_FAST_DIM`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_int8_bitlinear_kr_fused_into(
+    client: &GpuFastClient,
+    x_kr: GpuFastHandle,
+    packed_weights_kr: GpuFastHandle,
+    k_ffn_out: GpuFastHandle,
+    k_ffn_buf_len: usize,
+    r_ch_out: GpuFastHandle,
+    d_model: usize,
+    d_ffn: usize,
+    in_words_per_out: usize,
+    gamma_k: f32,
+    gamma_r: f32,
+) {
+    assert_eq!(in_words_per_out, d_model.div_ceil(16));
+    if d_model == 0 || d_ffn == 0 {
+        return;
+    }
+    let padded_in = in_words_per_out * 16;
+    assert!(
+        padded_in <= MAX_SHARED_FAST_DIM,
+        "launch_int8_bitlinear_kr_fused_into requires padded_in ({padded_in}) <= {MAX_SHARED_FAST_DIM}"
+    );
+    let cubes_k = d_ffn.div_ceil(FAST_CUBE_DIM as usize) as u32;
+    let cubes_r = d_model.div_ceil(FAST_CUBE_DIM as usize) as u32;
+    let total_cubes = cubes_k + cubes_r;
+    let shared_cap = shared_fast_bucket(padded_in);
+
+    int8_bitlinear_kr_fused_kernel::launch(
+        client,
+        CubeCount::Static(total_cubes, 1, 1),
+        CubeDim::new_1d(FAST_CUBE_DIM),
+        unsafe { BufferArg::from_raw_parts(x_kr, (2 * d_model).max(1)) },
+        unsafe {
+            BufferArg::from_raw_parts(
+                packed_weights_kr,
+                (in_words_per_out * (d_ffn + d_model)).max(1),
+            )
+        },
+        unsafe { BufferArg::from_raw_parts(k_ffn_out, k_ffn_buf_len.max(d_ffn)) },
+        unsafe { BufferArg::from_raw_parts(r_ch_out, d_model) },
+        d_model as u32,
+        d_ffn as u32,
+        in_words_per_out as u32,
+        cubes_k,
+        gamma_k,
+        gamma_r,
+        shared_cap,
+    );
+}
+
+/// Fused TimeMix `o_proj` (`SpikeBitLinear` event-driven 2-bit GEMV + receptance sigmoid gate +
+/// in-place residual add `x`) + `ln2` LayerNorm + ChannelMix Token-Shift (`x_kr [xk, xr]`) +
+/// in-place `state_buf[chan_prev_x]` update in ONE 1-cube GPU launch (`d_model <= 3072`).
+///
+/// Uses `8` storage buffer bindings (exact Vulkan cap) and `9 KiB` shared memory (`< 16 KiB`),
+/// saving **1 kernel launch per layer** (`22` launches/token on 500M).
+#[cube(launch)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::manual_div_ceil,
+    clippy::collapsible_if,
+    clippy::assign_op_pattern
+)]
+pub fn spike_bitlinear_gated_residual_and_ln_cmix_shift_kernel(
+    active_idx_and_counts: &[u32],
+    active_val: &[i32],
+    packed_weights: &[u32],
+    r_raw: &[f32],
+    x: &mut [f32],
+    cm_params_1d: &[f32],
+    state_buf: &mut [f32],
+    x_kr: &mut [f32],
+    d_model: u32,
+    out_words_per_in: u32,
+    count_offset: u32,
+    idx_offset: u32,
+    r_offset: u32,
+    chan_prev_x_offset: u32,
+    gamma_proj: f32,
+    eps: f32,
+    #[comptime] shared_cap: usize,
+    #[comptime] num_quads_per_thread: usize,
+) {
+    let mut s_idx = Shared::<[u32]>::new_slice(shared_cap);
+    let mut s_val = Shared::<[i32]>::new_slice(shared_cap);
+    let mut shared = Shared::<[f32]>::new_slice(256usize);
+
+    let tid = UNIT_POS as usize;
+    let stride = CUBE_DIM as usize;
+    let n = d_model as usize;
+    let out_words = out_words_per_in as usize;
+
+    let quad0 = tid;
+    let j0 = quad0 * 4usize;
+    let valid0 = j0 < n;
+    let ow0 = quad0 >> 2usize;
+    let byte_shift = u32::cast_from((quad0 & 3usize) * 8usize);
+
+    let j1 = (tid + 256usize) * 4usize;
+    let valid1 = j1 < n;
+    let ow1 = ow0 + 64usize;
+
+    let j2 = (tid + 512usize) * 4usize;
+    let valid2 = j2 < n;
+    let ow2 = ow0 + 128usize;
+
+    let k_total = active_idx_and_counts[count_offset as usize] as usize;
+    let num_tiles = (k_total + shared_cap - 1usize) / shared_cap;
+
+    let mut a0_0 = i32::new(0);
+    let mut a0_1 = i32::new(0);
+    let mut a0_2 = i32::new(0);
+    let mut a0_3 = i32::new(0);
+
+    let mut a1_0 = i32::new(0);
+    let mut a1_1 = i32::new(0);
+    let mut a1_2 = i32::new(0);
+    let mut a1_3 = i32::new(0);
+
+    let mut a2_0 = i32::new(0);
+    let mut a2_1 = i32::new(0);
+    let mut a2_2 = i32::new(0);
+    let mut a2_3 = i32::new(0);
+
+    for tile in 0..num_tiles {
+        let tile_start = tile * shared_cap;
+        let rem = k_total - tile_start;
+        let tile_len = select(rem < shared_cap, rem, shared_cap);
+
+        for local in range_stepped(tid, tile_len, stride) {
+            s_idx[local] = active_idx_and_counts[idx_offset as usize + tile_start + local];
+            s_val[local] = active_val[tile_start + local];
+        }
+        sync_cube();
+
+        for local in 0..tile_len {
+            let col = s_idx[local] as usize;
+            let val = s_val[local];
+            let col_base = col * out_words;
+
+            if valid0 {
+                let pb = (packed_weights[col_base + ow0] >> byte_shift) & 0xFFu32;
+                if pb != 0u32 {
+                    let c0 = pb & 3u32;
+                    let c1 = (pb >> 2u32) & 3u32;
+                    let c2 = (pb >> 4u32) & 3u32;
+                    let c3 = (pb >> 6u32) & 3u32;
+                    a0_0 += select((c0 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c0 & 2u32) != 0u32, val, i32::new(0));
+                    a0_1 += select((c1 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c1 & 2u32) != 0u32, val, i32::new(0));
+                    a0_2 += select((c2 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c2 & 2u32) != 0u32, val, i32::new(0));
+                    a0_3 += select((c3 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c3 & 2u32) != 0u32, val, i32::new(0));
+                }
+            }
+            if comptime!(num_quads_per_thread >= 2) {
+                if valid1 {
+                    let pb = (packed_weights[col_base + ow1] >> byte_shift) & 0xFFu32;
+                    if pb != 0u32 {
+                        let c0 = pb & 3u32;
+                        let c1 = (pb >> 2u32) & 3u32;
+                        let c2 = (pb >> 4u32) & 3u32;
+                        let c3 = (pb >> 6u32) & 3u32;
+                        a1_0 += select((c0 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c0 & 2u32) != 0u32, val, i32::new(0));
+                        a1_1 += select((c1 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c1 & 2u32) != 0u32, val, i32::new(0));
+                        a1_2 += select((c2 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c2 & 2u32) != 0u32, val, i32::new(0));
+                        a1_3 += select((c3 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c3 & 2u32) != 0u32, val, i32::new(0));
+                    }
+                }
+            }
+            if comptime!(num_quads_per_thread >= 3) {
+                if valid2 {
+                    let pb = (packed_weights[col_base + ow2] >> byte_shift) & 0xFFu32;
+                    if pb != 0u32 {
+                        let c0 = pb & 3u32;
+                        let c1 = (pb >> 2u32) & 3u32;
+                        let c2 = (pb >> 4u32) & 3u32;
+                        let c3 = (pb >> 6u32) & 3u32;
+                        a2_0 += select((c0 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c0 & 2u32) != 0u32, val, i32::new(0));
+                        a2_1 += select((c1 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c1 & 2u32) != 0u32, val, i32::new(0));
+                        a2_2 += select((c2 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c2 & 2u32) != 0u32, val, i32::new(0));
+                        a2_3 += select((c3 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c3 & 2u32) != 0u32, val, i32::new(0));
+                    }
+                }
+            }
+        }
+        sync_cube();
+    }
+
+    let one_f = f32::new(1.0_f32);
+    let zero_f = f32::new(0.0_f32);
+    let r_off = r_offset as usize;
+
+    if valid0 {
+        x[j0] += (one_f / (one_f + (zero_f - r_raw[r_off + j0]).exp()))
+            * (f32::cast_from(a0_0) * gamma_proj);
+        if j0 + 1usize < n {
+            x[j0 + 1usize] += (one_f / (one_f + (zero_f - r_raw[r_off + j0 + 1usize]).exp()))
+                * (f32::cast_from(a0_1) * gamma_proj);
+        }
+        if j0 + 2usize < n {
+            x[j0 + 2usize] += (one_f / (one_f + (zero_f - r_raw[r_off + j0 + 2usize]).exp()))
+                * (f32::cast_from(a0_2) * gamma_proj);
+        }
+        if j0 + 3usize < n {
+            x[j0 + 3usize] += (one_f / (one_f + (zero_f - r_raw[r_off + j0 + 3usize]).exp()))
+                * (f32::cast_from(a0_3) * gamma_proj);
+        }
+    }
+    if comptime!(num_quads_per_thread >= 2) {
+        if valid1 {
+            x[j1] += (one_f / (one_f + (zero_f - r_raw[r_off + j1]).exp()))
+                * (f32::cast_from(a1_0) * gamma_proj);
+            if j1 + 1usize < n {
+                x[j1 + 1usize] += (one_f / (one_f + (zero_f - r_raw[r_off + j1 + 1usize]).exp()))
+                    * (f32::cast_from(a1_1) * gamma_proj);
+            }
+            if j1 + 2usize < n {
+                x[j1 + 2usize] += (one_f / (one_f + (zero_f - r_raw[r_off + j1 + 2usize]).exp()))
+                    * (f32::cast_from(a1_2) * gamma_proj);
+            }
+            if j1 + 3usize < n {
+                x[j1 + 3usize] += (one_f / (one_f + (zero_f - r_raw[r_off + j1 + 3usize]).exp()))
+                    * (f32::cast_from(a1_3) * gamma_proj);
+            }
+        }
+    }
+    if comptime!(num_quads_per_thread >= 3) {
+        if valid2 {
+            x[j2] += (one_f / (one_f + (zero_f - r_raw[r_off + j2]).exp()))
+                * (f32::cast_from(a2_0) * gamma_proj);
+            if j2 + 1usize < n {
+                x[j2 + 1usize] += (one_f / (one_f + (zero_f - r_raw[r_off + j2 + 1usize]).exp()))
+                    * (f32::cast_from(a2_1) * gamma_proj);
+            }
+            if j2 + 2usize < n {
+                x[j2 + 2usize] += (one_f / (one_f + (zero_f - r_raw[r_off + j2 + 2usize]).exp()))
+                    * (f32::cast_from(a2_2) * gamma_proj);
+            }
+            if j2 + 3usize < n {
+                x[j2 + 3usize] += (one_f / (one_f + (zero_f - r_raw[r_off + j2 + 3usize]).exp()))
+                    * (f32::cast_from(a2_3) * gamma_proj);
+            }
+        }
+    }
+    sync_cube();
+
+    // Phase 2: Exact FP32 ln2 + ChannelMix token-shift into packed x_kr [xk, xr]
+    let inv_n = one_f / f32::cast_from(d_model);
+    let cpx_off = chan_prev_x_offset as usize;
+
+    let mut local_sum = zero_f;
+    for c in range_stepped(tid, n, stride) {
+        local_sum += x[c];
+    }
+    shared[tid] = local_sum;
+    sync_cube();
+    if tid < 128usize { shared[tid] = shared[tid] + shared[tid + 128usize]; }
+    sync_cube();
+    if tid < 64usize { shared[tid] = shared[tid] + shared[tid + 64usize]; }
+    sync_cube();
+    if tid < 32usize { shared[tid] = shared[tid] + shared[tid + 32usize]; }
+    sync_cube();
+    if tid < 16usize { shared[tid] = shared[tid] + shared[tid + 16usize]; }
+    sync_cube();
+    if tid < 8usize { shared[tid] = shared[tid] + shared[tid + 8usize]; }
+    sync_cube();
+    if tid < 4usize { shared[tid] = shared[tid] + shared[tid + 4usize]; }
+    sync_cube();
+    if tid < 2usize { shared[tid] = shared[tid] + shared[tid + 2usize]; }
+    sync_cube();
+    if tid < 1usize { shared[tid] = shared[tid] + shared[tid + 1usize]; }
+    sync_cube();
+
+    let mean = shared[0usize] * inv_n;
+
+    let mut local_sq = zero_f;
+    for c in range_stepped(tid, n, stride) {
+        let diff = x[c] - mean;
+        local_sq += diff * diff;
+    }
+    shared[tid] = local_sq;
+    sync_cube();
+    if tid < 128usize { shared[tid] = shared[tid] + shared[tid + 128usize]; }
+    sync_cube();
+    if tid < 64usize { shared[tid] = shared[tid] + shared[tid + 64usize]; }
+    sync_cube();
+    if tid < 32usize { shared[tid] = shared[tid] + shared[tid + 32usize]; }
+    sync_cube();
+    if tid < 16usize { shared[tid] = shared[tid] + shared[tid + 16usize]; }
+    sync_cube();
+    if tid < 8usize { shared[tid] = shared[tid] + shared[tid + 8usize]; }
+    sync_cube();
+    if tid < 4usize { shared[tid] = shared[tid] + shared[tid + 4usize]; }
+    sync_cube();
+    if tid < 2usize { shared[tid] = shared[tid] + shared[tid + 2usize]; }
+    sync_cube();
+    if tid < 1usize { shared[tid] = shared[tid] + shared[tid + 1usize]; }
+    sync_cube();
+
+    let var = shared[0usize] * inv_n;
+    let inv_std = one_f / (var + eps).sqrt();
+
+    for c in range_stepped(tid, n, stride) {
+        let ln_g = cm_params_1d[c];
+        let ln_b = cm_params_1d[n + c];
+        let mk = cm_params_1d[2usize * n + c];
+        let mr = cm_params_1d[3usize * n + c];
+
+        let h2 = (x[c] - mean) * inv_std * ln_g + ln_b;
+        let prev = state_buf[cpx_off + c];
+
+        x_kr[c] = h2 * mk + prev * (one_f - mk);
+        x_kr[n + c] = h2 * mr + prev * (one_f - mr);
+        state_buf[cpx_off + c] = h2;
+    }
+}
+
+/// Launches [`spike_bitlinear_gated_residual_and_ln_cmix_shift_kernel`] (`d_model <= 3072`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_spike_bitlinear_gated_residual_and_ln_cmix_shift_into(
+    client: &GpuFastClient,
+    active_idx_and_counts: GpuFastHandle,
+    idx_buf_len: usize,
+    active_val: GpuFastHandle,
+    val_buf_len: usize,
+    packed_weights: GpuFastHandle,
+    r_raw: GpuFastHandle,
+    r_raw_len: usize,
+    x: GpuFastHandle,
+    cm_params_1d: GpuFastHandle,
+    state_buf: GpuFastHandle,
+    state_buf_len: usize,
+    x_kr: GpuFastHandle,
+    d_in: usize,
+    d_model: usize,
+    out_words_per_in: usize,
+    count_offset: usize,
+    idx_offset: usize,
+    r_offset: usize,
+    chan_prev_x_offset: usize,
+    gamma_proj: f32,
+    eps: f32,
+) {
+    assert_eq!(out_words_per_in, d_model.div_ceil(16));
+    assert!(
+        d_model <= MAX_SHARED_FAST_DIM,
+        "fused o_proj + ln2_cmix_shift requires d_model ({d_model}) <= {MAX_SHARED_FAST_DIM}"
+    );
+    if d_model == 0 {
+        return;
+    }
+    let num_quads = fused_quads_per_thread(d_model);
+    spike_bitlinear_gated_residual_and_ln_cmix_shift_kernel::launch(
+        client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new_1d(FAST_CUBE_DIM),
+        unsafe { BufferArg::from_raw_parts(active_idx_and_counts, idx_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(active_val, val_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(packed_weights, (d_in * out_words_per_in).max(1)) },
+        unsafe { BufferArg::from_raw_parts(r_raw, r_raw_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(x, d_model) },
+        unsafe { BufferArg::from_raw_parts(cm_params_1d, (4 * d_model).max(1)) },
+        unsafe { BufferArg::from_raw_parts(state_buf, state_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(x_kr, (2 * d_model).max(1)) },
+        d_model as u32,
+        out_words_per_in as u32,
+        count_offset as u32,
+        idx_offset as u32,
+        r_offset as u32,
+        chan_prev_x_offset as u32,
+        gamma_proj,
+        eps,
+        MAX_SHARED_ACTIVE_SPIKES,
+        num_quads,
+    );
+}
+
+/// Fused ChannelMix `v_proj` (`SpikeBitLinear` event-driven 2-bit GEMV + receptance sigmoid gate +
+/// in-place residual add `x`) + NEXT layer's `ln1` + TimeMix Token-Shift (`xr, xk, xv`) +
+/// in-place `state_buf[next_time_prev_x]` update + optional Dynamic Decay LoRA (`delta_w`) in ONE
+/// 1-cube GPU launch (`8` storage buffer bindings, `<= 15.5 KiB` shared memory).
+///
+/// Saves **2 kernel launches per layer** (`42` launches/token across layers `0..20` on 500M).
+#[cube(launch)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::manual_div_ceil,
+    clippy::collapsible_if,
+    clippy::assign_op_pattern
+)]
+pub fn spike_bitlinear_gated_residual_and_ln_tmix_shift_lora_kernel(
+    active_idx_and_counts: &[u32],
+    active_val: &[i32],
+    packed_weights: &[u32],
+    r_raw: &[f32],
+    x: &mut [f32],
+    next_tm_and_lora_params: &[f32],
+    state_buf: &mut [f32],
+    x_rkv_and_dw: &mut [f32],
+    d_model: u32,
+    rank: u32,
+    out_words_per_in: u32,
+    count_offset: u32,
+    idx_offset: u32,
+    next_time_prev_x_offset: u32,
+    gamma_proj: f32,
+    eps: f32,
+    #[comptime] has_dynamic_decay: bool,
+    #[comptime] has_b1: bool,
+    #[comptime] has_b2: bool,
+    #[comptime] spike_shared_cap: usize,
+    #[comptime] shared_d_cap: usize,
+    #[comptime] shared_r_cap: usize,
+    #[comptime] num_quads_per_thread: usize,
+) {
+    let mut s_idx = Shared::<[u32]>::new_slice(spike_shared_cap);
+    let mut s_val = Shared::<[i32]>::new_slice(spike_shared_cap);
+    let mut shared = Shared::<[f32]>::new_slice(256usize);
+    let mut s_xw = Shared::<[f32]>::new_slice(shared_d_cap);
+    let mut s_h = Shared::<[f32]>::new_slice(shared_r_cap);
+
+    let tid = UNIT_POS as usize;
+    let stride = CUBE_DIM as usize;
+    let n = d_model as usize;
+    let out_words = out_words_per_in as usize;
+
+    let quad0 = tid;
+    let j0 = quad0 * 4usize;
+    let valid0 = j0 < n;
+    let ow0 = quad0 >> 2usize;
+    let byte_shift = u32::cast_from((quad0 & 3usize) * 8usize);
+
+    let j1 = (tid + 256usize) * 4usize;
+    let valid1 = j1 < n;
+    let ow1 = ow0 + 64usize;
+
+    let j2 = (tid + 512usize) * 4usize;
+    let valid2 = j2 < n;
+    let ow2 = ow0 + 128usize;
+
+    let k_total = active_idx_and_counts[count_offset as usize] as usize;
+    let num_tiles = (k_total + spike_shared_cap - 1usize) / spike_shared_cap;
+
+    let mut a0_0 = i32::new(0);
+    let mut a0_1 = i32::new(0);
+    let mut a0_2 = i32::new(0);
+    let mut a0_3 = i32::new(0);
+
+    let mut a1_0 = i32::new(0);
+    let mut a1_1 = i32::new(0);
+    let mut a1_2 = i32::new(0);
+    let mut a1_3 = i32::new(0);
+
+    let mut a2_0 = i32::new(0);
+    let mut a2_1 = i32::new(0);
+    let mut a2_2 = i32::new(0);
+    let mut a2_3 = i32::new(0);
+
+    for tile in 0..num_tiles {
+        let tile_start = tile * spike_shared_cap;
+        let rem = k_total - tile_start;
+        let tile_len = select(rem < spike_shared_cap, rem, spike_shared_cap);
+
+        for local in range_stepped(tid, tile_len, stride) {
+            s_idx[local] = active_idx_and_counts[idx_offset as usize + tile_start + local];
+            s_val[local] = active_val[tile_start + local];
+        }
+        sync_cube();
+
+        for local in 0..tile_len {
+            let col = s_idx[local] as usize;
+            let val = s_val[local];
+            let col_base = col * out_words;
+
+            if valid0 {
+                let pb = (packed_weights[col_base + ow0] >> byte_shift) & 0xFFu32;
+                if pb != 0u32 {
+                    let c0 = pb & 3u32;
+                    let c1 = (pb >> 2u32) & 3u32;
+                    let c2 = (pb >> 4u32) & 3u32;
+                    let c3 = (pb >> 6u32) & 3u32;
+                    a0_0 += select((c0 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c0 & 2u32) != 0u32, val, i32::new(0));
+                    a0_1 += select((c1 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c1 & 2u32) != 0u32, val, i32::new(0));
+                    a0_2 += select((c2 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c2 & 2u32) != 0u32, val, i32::new(0));
+                    a0_3 += select((c3 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c3 & 2u32) != 0u32, val, i32::new(0));
+                }
+            }
+            if comptime!(num_quads_per_thread >= 2) {
+                if valid1 {
+                    let pb = (packed_weights[col_base + ow1] >> byte_shift) & 0xFFu32;
+                    if pb != 0u32 {
+                        let c0 = pb & 3u32;
+                        let c1 = (pb >> 2u32) & 3u32;
+                        let c2 = (pb >> 4u32) & 3u32;
+                        let c3 = (pb >> 6u32) & 3u32;
+                        a1_0 += select((c0 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c0 & 2u32) != 0u32, val, i32::new(0));
+                        a1_1 += select((c1 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c1 & 2u32) != 0u32, val, i32::new(0));
+                        a1_2 += select((c2 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c2 & 2u32) != 0u32, val, i32::new(0));
+                        a1_3 += select((c3 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c3 & 2u32) != 0u32, val, i32::new(0));
+                    }
+                }
+            }
+            if comptime!(num_quads_per_thread >= 3) {
+                if valid2 {
+                    let pb = (packed_weights[col_base + ow2] >> byte_shift) & 0xFFu32;
+                    if pb != 0u32 {
+                        let c0 = pb & 3u32;
+                        let c1 = (pb >> 2u32) & 3u32;
+                        let c2 = (pb >> 4u32) & 3u32;
+                        let c3 = (pb >> 6u32) & 3u32;
+                        a2_0 += select((c0 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c0 & 2u32) != 0u32, val, i32::new(0));
+                        a2_1 += select((c1 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c1 & 2u32) != 0u32, val, i32::new(0));
+                        a2_2 += select((c2 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c2 & 2u32) != 0u32, val, i32::new(0));
+                        a2_3 += select((c3 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c3 & 2u32) != 0u32, val, i32::new(0));
+                    }
+                }
+            }
+        }
+        sync_cube();
+    }
+
+    let one_f = f32::new(1.0_f32);
+    let zero_f = f32::new(0.0_f32);
+
+    if valid0 {
+        x[j0] += (one_f / (one_f + (zero_f - r_raw[j0]).exp()))
+            * (f32::cast_from(a0_0) * gamma_proj);
+        if j0 + 1usize < n {
+            x[j0 + 1usize] += (one_f / (one_f + (zero_f - r_raw[j0 + 1usize]).exp()))
+                * (f32::cast_from(a0_1) * gamma_proj);
+        }
+        if j0 + 2usize < n {
+            x[j0 + 2usize] += (one_f / (one_f + (zero_f - r_raw[j0 + 2usize]).exp()))
+                * (f32::cast_from(a0_2) * gamma_proj);
+        }
+        if j0 + 3usize < n {
+            x[j0 + 3usize] += (one_f / (one_f + (zero_f - r_raw[j0 + 3usize]).exp()))
+                * (f32::cast_from(a0_3) * gamma_proj);
+        }
+    }
+    if comptime!(num_quads_per_thread >= 2) {
+        if valid1 {
+            x[j1] += (one_f / (one_f + (zero_f - r_raw[j1]).exp()))
+                * (f32::cast_from(a1_0) * gamma_proj);
+            if j1 + 1usize < n {
+                x[j1 + 1usize] += (one_f / (one_f + (zero_f - r_raw[j1 + 1usize]).exp()))
+                    * (f32::cast_from(a1_1) * gamma_proj);
+            }
+            if j1 + 2usize < n {
+                x[j1 + 2usize] += (one_f / (one_f + (zero_f - r_raw[j1 + 2usize]).exp()))
+                    * (f32::cast_from(a1_2) * gamma_proj);
+            }
+            if j1 + 3usize < n {
+                x[j1 + 3usize] += (one_f / (one_f + (zero_f - r_raw[j1 + 3usize]).exp()))
+                    * (f32::cast_from(a1_3) * gamma_proj);
+            }
+        }
+    }
+    if comptime!(num_quads_per_thread >= 3) {
+        if valid2 {
+            x[j2] += (one_f / (one_f + (zero_f - r_raw[j2]).exp()))
+                * (f32::cast_from(a2_0) * gamma_proj);
+            if j2 + 1usize < n {
+                x[j2 + 1usize] += (one_f / (one_f + (zero_f - r_raw[j2 + 1usize]).exp()))
+                    * (f32::cast_from(a2_1) * gamma_proj);
+            }
+            if j2 + 2usize < n {
+                x[j2 + 2usize] += (one_f / (one_f + (zero_f - r_raw[j2 + 2usize]).exp()))
+                    * (f32::cast_from(a2_2) * gamma_proj);
+            }
+            if j2 + 3usize < n {
+                x[j2 + 3usize] += (one_f / (one_f + (zero_f - r_raw[j2 + 3usize]).exp()))
+                    * (f32::cast_from(a2_3) * gamma_proj);
+            }
+        }
+    }
+    sync_cube();
+
+    // Phase 2: Exact FP32 next-layer ln1 + TimeMix token-shift + Dynamic Decay LoRA
+    let inv_n = one_f / f32::cast_from(d_model);
+    let tpx_off = next_time_prev_x_offset as usize;
+
+    let mut local_sum = zero_f;
+    for c in range_stepped(tid, n, stride) {
+        local_sum += x[c];
+    }
+    shared[tid] = local_sum;
+    sync_cube();
+    if tid < 128usize { shared[tid] = shared[tid] + shared[tid + 128usize]; }
+    sync_cube();
+    if tid < 64usize { shared[tid] = shared[tid] + shared[tid + 64usize]; }
+    sync_cube();
+    if tid < 32usize { shared[tid] = shared[tid] + shared[tid + 32usize]; }
+    sync_cube();
+    if tid < 16usize { shared[tid] = shared[tid] + shared[tid + 16usize]; }
+    sync_cube();
+    if tid < 8usize { shared[tid] = shared[tid] + shared[tid + 8usize]; }
+    sync_cube();
+    if tid < 4usize { shared[tid] = shared[tid] + shared[tid + 4usize]; }
+    sync_cube();
+    if tid < 2usize { shared[tid] = shared[tid] + shared[tid + 2usize]; }
+    sync_cube();
+    if tid < 1usize { shared[tid] = shared[tid] + shared[tid + 1usize]; }
+    sync_cube();
+
+    let mean = shared[0usize] * inv_n;
+
+    let mut local_sq = zero_f;
+    for c in range_stepped(tid, n, stride) {
+        let diff = x[c] - mean;
+        local_sq += diff * diff;
+    }
+    shared[tid] = local_sq;
+    sync_cube();
+    if tid < 128usize { shared[tid] = shared[tid] + shared[tid + 128usize]; }
+    sync_cube();
+    if tid < 64usize { shared[tid] = shared[tid] + shared[tid + 64usize]; }
+    sync_cube();
+    if tid < 32usize { shared[tid] = shared[tid] + shared[tid + 32usize]; }
+    sync_cube();
+    if tid < 16usize { shared[tid] = shared[tid] + shared[tid + 16usize]; }
+    sync_cube();
+    if tid < 8usize { shared[tid] = shared[tid] + shared[tid + 8usize]; }
+    sync_cube();
+    if tid < 4usize { shared[tid] = shared[tid] + shared[tid + 4usize]; }
+    sync_cube();
+    if tid < 2usize { shared[tid] = shared[tid] + shared[tid + 2usize]; }
+    sync_cube();
+    if tid < 1usize { shared[tid] = shared[tid] + shared[tid + 1usize]; }
+    sync_cube();
+
+    let var = shared[0usize] * inv_n;
+    let inv_std = one_f / (var + eps).sqrt();
+
+    for c in range_stepped(tid, n, stride) {
+        let ln_g = next_tm_and_lora_params[c];
+        let ln_b = next_tm_and_lora_params[n + c];
+        let mr = next_tm_and_lora_params[2usize * n + c];
+        let mk = next_tm_and_lora_params[3usize * n + c];
+        let mv = next_tm_and_lora_params[4usize * n + c];
+
+        let h1 = (x[c] - mean) * inv_std * ln_g + ln_b;
+        let prev = state_buf[tpx_off + c];
+
+        x_rkv_and_dw[c] = h1 * mr + prev * (one_f - mr);
+        x_rkv_and_dw[n + c] = h1 * mk + prev * (one_f - mk);
+        x_rkv_and_dw[2usize * n + c] = h1 * mv + prev * (one_f - mv);
+        if comptime!(has_dynamic_decay) {
+            let mw = next_tm_and_lora_params[5usize * n + c];
+            s_xw[c] = h1 * mw + prev * (one_f - mw);
+        }
+        state_buf[tpx_off + c] = h1;
+    }
+
+    if comptime!(has_dynamic_decay) {
+        sync_cube();
+        let n_r = rank as usize;
+        let w1_off = 6usize * n;
+        let b1_off = w1_off + n * n_r;
+        let w2_off = b1_off + n_r;
+        let b2_off = w2_off + n_r * n;
+
+        for r in range_stepped(tid, n_r, stride) {
+            let mut acc = if comptime!(has_b1) {
+                next_tm_and_lora_params[b1_off + r]
+            } else {
+                zero_f
+            };
+            for i in 0..n {
+                acc += s_xw[i] * next_tm_and_lora_params[w1_off + i * n_r + r];
+            }
+            s_h[r] = acc.tanh();
+        }
+        sync_cube();
+
+        for c in range_stepped(tid, n, stride) {
+            let mut acc = if comptime!(has_b2) {
+                next_tm_and_lora_params[b2_off + c]
+            } else {
+                zero_f
+            };
+            for r in 0..n_r {
+                acc += s_h[r] * next_tm_and_lora_params[w2_off + r * n + c];
+            }
+            x_rkv_and_dw[3usize * n + c] = acc;
+        }
+    }
+}
+
+/// Launches [`spike_bitlinear_gated_residual_and_ln_tmix_shift_lora_kernel`].
+#[allow(clippy::too_many_arguments)]
+pub fn launch_spike_bitlinear_gated_residual_and_ln_tmix_shift_lora_into(
+    client: &GpuFastClient,
+    active_idx_and_counts: GpuFastHandle,
+    idx_buf_len: usize,
+    active_val: GpuFastHandle,
+    val_buf_len: usize,
+    packed_weights: GpuFastHandle,
+    r_raw: GpuFastHandle,
+    x: GpuFastHandle,
+    next_tm_and_lora_params: GpuFastHandle,
+    next_tm_and_lora_params_len: usize,
+    state_buf: GpuFastHandle,
+    state_buf_len: usize,
+    x_rkv_and_dw: GpuFastHandle,
+    x_rkv_and_dw_len: usize,
+    d_in: usize,
+    d_model: usize,
+    rank: usize,
+    out_words_per_in: usize,
+    count_offset: usize,
+    idx_offset: usize,
+    next_time_prev_x_offset: usize,
+    gamma_proj: f32,
+    eps: f32,
+    has_dynamic_decay: bool,
+    has_b1: bool,
+    has_b2: bool,
+) {
+    assert_eq!(out_words_per_in, d_model.div_ceil(16));
+    assert!(
+        can_fuse_vproj_tmix_shift_lora(d_model, has_dynamic_decay, rank),
+        "fused v_proj + next_ln1_shift_lora requires can_fuse_vproj_tmix_shift_lora(d={d_model}, dyn={has_dynamic_decay}, r={rank})"
+    );
+    if d_model == 0 {
+        return;
+    }
+    let spike_shared_cap = if has_dynamic_decay {
+        FUSED_LORA_SHARED_ACTIVE_SPIKES
+    } else {
+        MAX_SHARED_ACTIVE_SPIKES
+    };
+    let shared_d_cap = if has_dynamic_decay {
+        shared_fast_bucket(d_model)
+    } else {
+        1
+    };
+    let shared_r_cap = if has_dynamic_decay {
+        shared_rank_bucket(rank)
+    } else {
+        1
+    };
+    let num_quads = fused_quads_per_thread(d_model);
+
+    spike_bitlinear_gated_residual_and_ln_tmix_shift_lora_kernel::launch(
+        client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new_1d(FAST_CUBE_DIM),
+        unsafe { BufferArg::from_raw_parts(active_idx_and_counts, idx_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(active_val, val_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(packed_weights, (d_in * out_words_per_in).max(1)) },
+        unsafe { BufferArg::from_raw_parts(r_raw, d_model) },
+        unsafe { BufferArg::from_raw_parts(x, d_model) },
+        unsafe {
+            BufferArg::from_raw_parts(
+                next_tm_and_lora_params,
+                next_tm_and_lora_params_len.max(1),
+            )
+        },
+        unsafe { BufferArg::from_raw_parts(state_buf, state_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(x_rkv_and_dw, x_rkv_and_dw_len.max(3 * d_model)) },
+        d_model as u32,
+        rank as u32,
+        out_words_per_in as u32,
+        count_offset as u32,
+        idx_offset as u32,
+        next_time_prev_x_offset as u32,
+        gamma_proj,
+        eps,
+        has_dynamic_decay,
+        has_b1,
+        has_b2,
+        spike_shared_cap,
+        shared_d_cap,
+        shared_r_cap,
+        num_quads,
+    );
+}
+
+/// Fused final-layer ChannelMix `v_proj` (`SpikeBitLinear` + receptance sigmoid gate + residual
+/// add `x`) + final `ln_out(x) -> h_norm` in ONE 1-cube GPU launch (`7` bindings, `9 KiB` shared
+/// memory), eliminating standalone `layer_norm_1d_kernel`.
+#[cube(launch)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::manual_div_ceil,
+    clippy::collapsible_if,
+    clippy::assign_op_pattern
+)]
+pub fn spike_bitlinear_gated_residual_and_ln_out_kernel(
+    active_idx_and_counts: &[u32],
+    active_val: &[i32],
+    packed_weights: &[u32],
+    r_raw: &[f32],
+    x: &mut [f32],
+    ln_out_params_1d: &[f32],
+    h_norm_out: &mut [f32],
+    d_model: u32,
+    out_words_per_in: u32,
+    count_offset: u32,
+    idx_offset: u32,
+    gamma_proj: f32,
+    eps: f32,
+    #[comptime] shared_cap: usize,
+    #[comptime] num_quads_per_thread: usize,
+) {
+    let mut s_idx = Shared::<[u32]>::new_slice(shared_cap);
+    let mut s_val = Shared::<[i32]>::new_slice(shared_cap);
+    let mut shared = Shared::<[f32]>::new_slice(256usize);
+
+    let tid = UNIT_POS as usize;
+    let stride = CUBE_DIM as usize;
+    let n = d_model as usize;
+    let out_words = out_words_per_in as usize;
+
+    let quad0 = tid;
+    let j0 = quad0 * 4usize;
+    let valid0 = j0 < n;
+    let ow0 = quad0 >> 2usize;
+    let byte_shift = u32::cast_from((quad0 & 3usize) * 8usize);
+
+    let j1 = (tid + 256usize) * 4usize;
+    let valid1 = j1 < n;
+    let ow1 = ow0 + 64usize;
+
+    let j2 = (tid + 512usize) * 4usize;
+    let valid2 = j2 < n;
+    let ow2 = ow0 + 128usize;
+
+    let k_total = active_idx_and_counts[count_offset as usize] as usize;
+    let num_tiles = (k_total + shared_cap - 1usize) / shared_cap;
+
+    let mut a0_0 = i32::new(0);
+    let mut a0_1 = i32::new(0);
+    let mut a0_2 = i32::new(0);
+    let mut a0_3 = i32::new(0);
+
+    let mut a1_0 = i32::new(0);
+    let mut a1_1 = i32::new(0);
+    let mut a1_2 = i32::new(0);
+    let mut a1_3 = i32::new(0);
+
+    let mut a2_0 = i32::new(0);
+    let mut a2_1 = i32::new(0);
+    let mut a2_2 = i32::new(0);
+    let mut a2_3 = i32::new(0);
+
+    for tile in 0..num_tiles {
+        let tile_start = tile * shared_cap;
+        let rem = k_total - tile_start;
+        let tile_len = select(rem < shared_cap, rem, shared_cap);
+
+        for local in range_stepped(tid, tile_len, stride) {
+            s_idx[local] = active_idx_and_counts[idx_offset as usize + tile_start + local];
+            s_val[local] = active_val[tile_start + local];
+        }
+        sync_cube();
+
+        for local in 0..tile_len {
+            let col = s_idx[local] as usize;
+            let val = s_val[local];
+            let col_base = col * out_words;
+
+            if valid0 {
+                let pb = (packed_weights[col_base + ow0] >> byte_shift) & 0xFFu32;
+                if pb != 0u32 {
+                    let c0 = pb & 3u32;
+                    let c1 = (pb >> 2u32) & 3u32;
+                    let c2 = (pb >> 4u32) & 3u32;
+                    let c3 = (pb >> 6u32) & 3u32;
+                    a0_0 += select((c0 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c0 & 2u32) != 0u32, val, i32::new(0));
+                    a0_1 += select((c1 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c1 & 2u32) != 0u32, val, i32::new(0));
+                    a0_2 += select((c2 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c2 & 2u32) != 0u32, val, i32::new(0));
+                    a0_3 += select((c3 & 1u32) != 0u32, val, i32::new(0))
+                        - select((c3 & 2u32) != 0u32, val, i32::new(0));
+                }
+            }
+            if comptime!(num_quads_per_thread >= 2) {
+                if valid1 {
+                    let pb = (packed_weights[col_base + ow1] >> byte_shift) & 0xFFu32;
+                    if pb != 0u32 {
+                        let c0 = pb & 3u32;
+                        let c1 = (pb >> 2u32) & 3u32;
+                        let c2 = (pb >> 4u32) & 3u32;
+                        let c3 = (pb >> 6u32) & 3u32;
+                        a1_0 += select((c0 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c0 & 2u32) != 0u32, val, i32::new(0));
+                        a1_1 += select((c1 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c1 & 2u32) != 0u32, val, i32::new(0));
+                        a1_2 += select((c2 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c2 & 2u32) != 0u32, val, i32::new(0));
+                        a1_3 += select((c3 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c3 & 2u32) != 0u32, val, i32::new(0));
+                    }
+                }
+            }
+            if comptime!(num_quads_per_thread >= 3) {
+                if valid2 {
+                    let pb = (packed_weights[col_base + ow2] >> byte_shift) & 0xFFu32;
+                    if pb != 0u32 {
+                        let c0 = pb & 3u32;
+                        let c1 = (pb >> 2u32) & 3u32;
+                        let c2 = (pb >> 4u32) & 3u32;
+                        let c3 = (pb >> 6u32) & 3u32;
+                        a2_0 += select((c0 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c0 & 2u32) != 0u32, val, i32::new(0));
+                        a2_1 += select((c1 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c1 & 2u32) != 0u32, val, i32::new(0));
+                        a2_2 += select((c2 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c2 & 2u32) != 0u32, val, i32::new(0));
+                        a2_3 += select((c3 & 1u32) != 0u32, val, i32::new(0))
+                            - select((c3 & 2u32) != 0u32, val, i32::new(0));
+                    }
+                }
+            }
+        }
+        sync_cube();
+    }
+
+    let one_f = f32::new(1.0_f32);
+    let zero_f = f32::new(0.0_f32);
+
+    if valid0 {
+        x[j0] += (one_f / (one_f + (zero_f - r_raw[j0]).exp()))
+            * (f32::cast_from(a0_0) * gamma_proj);
+        if j0 + 1usize < n {
+            x[j0 + 1usize] += (one_f / (one_f + (zero_f - r_raw[j0 + 1usize]).exp()))
+                * (f32::cast_from(a0_1) * gamma_proj);
+        }
+        if j0 + 2usize < n {
+            x[j0 + 2usize] += (one_f / (one_f + (zero_f - r_raw[j0 + 2usize]).exp()))
+                * (f32::cast_from(a0_2) * gamma_proj);
+        }
+        if j0 + 3usize < n {
+            x[j0 + 3usize] += (one_f / (one_f + (zero_f - r_raw[j0 + 3usize]).exp()))
+                * (f32::cast_from(a0_3) * gamma_proj);
+        }
+    }
+    if comptime!(num_quads_per_thread >= 2) {
+        if valid1 {
+            x[j1] += (one_f / (one_f + (zero_f - r_raw[j1]).exp()))
+                * (f32::cast_from(a1_0) * gamma_proj);
+            if j1 + 1usize < n {
+                x[j1 + 1usize] += (one_f / (one_f + (zero_f - r_raw[j1 + 1usize]).exp()))
+                    * (f32::cast_from(a1_1) * gamma_proj);
+            }
+            if j1 + 2usize < n {
+                x[j1 + 2usize] += (one_f / (one_f + (zero_f - r_raw[j1 + 2usize]).exp()))
+                    * (f32::cast_from(a1_2) * gamma_proj);
+            }
+            if j1 + 3usize < n {
+                x[j1 + 3usize] += (one_f / (one_f + (zero_f - r_raw[j1 + 3usize]).exp()))
+                    * (f32::cast_from(a1_3) * gamma_proj);
+            }
+        }
+    }
+    if comptime!(num_quads_per_thread >= 3) {
+        if valid2 {
+            x[j2] += (one_f / (one_f + (zero_f - r_raw[j2]).exp()))
+                * (f32::cast_from(a2_0) * gamma_proj);
+            if j2 + 1usize < n {
+                x[j2 + 1usize] += (one_f / (one_f + (zero_f - r_raw[j2 + 1usize]).exp()))
+                    * (f32::cast_from(a2_1) * gamma_proj);
+            }
+            if j2 + 2usize < n {
+                x[j2 + 2usize] += (one_f / (one_f + (zero_f - r_raw[j2 + 2usize]).exp()))
+                    * (f32::cast_from(a2_2) * gamma_proj);
+            }
+            if j2 + 3usize < n {
+                x[j2 + 3usize] += (one_f / (one_f + (zero_f - r_raw[j2 + 3usize]).exp()))
+                    * (f32::cast_from(a2_3) * gamma_proj);
+            }
+        }
+    }
+    sync_cube();
+
+    // Phase 2: Exact FP32 final ln_out(x) -> h_norm_out
+    let inv_n = one_f / f32::cast_from(d_model);
+
+    let mut local_sum = zero_f;
+    for c in range_stepped(tid, n, stride) {
+        local_sum += x[c];
+    }
+    shared[tid] = local_sum;
+    sync_cube();
+    if tid < 128usize { shared[tid] = shared[tid] + shared[tid + 128usize]; }
+    sync_cube();
+    if tid < 64usize { shared[tid] = shared[tid] + shared[tid + 64usize]; }
+    sync_cube();
+    if tid < 32usize { shared[tid] = shared[tid] + shared[tid + 32usize]; }
+    sync_cube();
+    if tid < 16usize { shared[tid] = shared[tid] + shared[tid + 16usize]; }
+    sync_cube();
+    if tid < 8usize { shared[tid] = shared[tid] + shared[tid + 8usize]; }
+    sync_cube();
+    if tid < 4usize { shared[tid] = shared[tid] + shared[tid + 4usize]; }
+    sync_cube();
+    if tid < 2usize { shared[tid] = shared[tid] + shared[tid + 2usize]; }
+    sync_cube();
+    if tid < 1usize { shared[tid] = shared[tid] + shared[tid + 1usize]; }
+    sync_cube();
+
+    let mean = shared[0usize] * inv_n;
+
+    let mut local_sq = zero_f;
+    for c in range_stepped(tid, n, stride) {
+        let diff = x[c] - mean;
+        local_sq += diff * diff;
+    }
+    shared[tid] = local_sq;
+    sync_cube();
+    if tid < 128usize { shared[tid] = shared[tid] + shared[tid + 128usize]; }
+    sync_cube();
+    if tid < 64usize { shared[tid] = shared[tid] + shared[tid + 64usize]; }
+    sync_cube();
+    if tid < 32usize { shared[tid] = shared[tid] + shared[tid + 32usize]; }
+    sync_cube();
+    if tid < 16usize { shared[tid] = shared[tid] + shared[tid + 16usize]; }
+    sync_cube();
+    if tid < 8usize { shared[tid] = shared[tid] + shared[tid + 8usize]; }
+    sync_cube();
+    if tid < 4usize { shared[tid] = shared[tid] + shared[tid + 4usize]; }
+    sync_cube();
+    if tid < 2usize { shared[tid] = shared[tid] + shared[tid + 2usize]; }
+    sync_cube();
+    if tid < 1usize { shared[tid] = shared[tid] + shared[tid + 1usize]; }
+    sync_cube();
+
+    let var = shared[0usize] * inv_n;
+    let inv_std = one_f / (var + eps).sqrt();
+
+    for c in range_stepped(tid, n, stride) {
+        h_norm_out[c] = (x[c] - mean) * inv_std * ln_out_params_1d[c] + ln_out_params_1d[n + c];
+    }
+}
+
+/// Launches [`spike_bitlinear_gated_residual_and_ln_out_kernel`] (`d_model <= 3072`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_spike_bitlinear_gated_residual_and_ln_out_into(
+    client: &GpuFastClient,
+    active_idx_and_counts: GpuFastHandle,
+    idx_buf_len: usize,
+    active_val: GpuFastHandle,
+    val_buf_len: usize,
+    packed_weights: GpuFastHandle,
+    r_raw: GpuFastHandle,
+    x: GpuFastHandle,
+    ln_out_params_1d: GpuFastHandle,
+    h_norm_out: GpuFastHandle,
+    d_in: usize,
+    d_model: usize,
+    out_words_per_in: usize,
+    count_offset: usize,
+    idx_offset: usize,
+    gamma_proj: f32,
+    eps: f32,
+) {
+    assert_eq!(out_words_per_in, d_model.div_ceil(16));
+    assert!(
+        d_model <= MAX_SHARED_FAST_DIM,
+        "fused v_proj + ln_out requires d_model ({d_model}) <= {MAX_SHARED_FAST_DIM}"
+    );
+    if d_model == 0 {
+        return;
+    }
+    let num_quads = fused_quads_per_thread(d_model);
+    spike_bitlinear_gated_residual_and_ln_out_kernel::launch(
+        client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new_1d(FAST_CUBE_DIM),
+        unsafe { BufferArg::from_raw_parts(active_idx_and_counts, idx_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(active_val, val_buf_len.max(1)) },
+        unsafe { BufferArg::from_raw_parts(packed_weights, (d_in * out_words_per_in).max(1)) },
+        unsafe { BufferArg::from_raw_parts(r_raw, d_model) },
+        unsafe { BufferArg::from_raw_parts(x, d_model) },
+        unsafe { BufferArg::from_raw_parts(ln_out_params_1d, (2 * d_model).max(1)) },
+        unsafe { BufferArg::from_raw_parts(h_norm_out, d_model) },
+        d_model as u32,
+        out_words_per_in as u32,
+        count_offset as u32,
+        idx_offset as u32,
+        gamma_proj,
+        eps,
+        MAX_SHARED_ACTIVE_SPIKES,
+        num_quads,
     );
 }
 
@@ -5881,5 +8053,100 @@ mod tests {
             let expected = x / (1.0_f32 + (-x).exp());
             assert!((got - expected).abs() < 1e-6, "x={x} got={got} expected={expected}");
         }
+    }
+
+    #[test]
+    fn phase2_int8_bitlinear_kr_fused_parity_across_variable_dffn_and_pruned_xk() {
+        for (idx, &(d_model, d_ffn)) in [
+            (17usize, 29usize),
+            (50, 153),
+            (64, 256),
+            (128, 384),
+            (1280, 5120),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (_, k_pos, k_neg, wpc) =
+                gen_ternary_weights(d_model, d_ffn, 0xF100_0000 + idx as u64);
+            let (_, r_pos, r_neg, _) =
+                gen_ternary_weights(d_model, d_model, 0xF200_0000 + idx as u64);
+            let (k_pack, in_w) =
+                repack_row_major_2bit_from_bitplanes(&k_pos, &k_neg, d_model, d_ffn, wpc);
+            let (r_pack, in_w_r) =
+                repack_row_major_2bit_from_bitplanes(&r_pos, &r_neg, d_model, d_model, wpc);
+            assert_eq!(in_w, in_w_r);
+
+            let mut packed_kr = Vec::with_capacity(k_pack.len() + r_pack.len());
+            packed_kr.extend_from_slice(&k_pack);
+            packed_kr.extend_from_slice(&r_pack);
+
+            let mut rng = 0xF300_0000 + idx as u64;
+            let mut xk: Vec<f32> = (0..d_model)
+                .map(|_| {
+                    let u = (splitmix64(&mut rng) >> 40) as f32 / ((1u32 << 24) as f32);
+                    (u * 2.0 - 1.0) * 3.1
+                })
+                .collect();
+            let xr: Vec<f32> = (0..d_model)
+                .map(|_| {
+                    let u = (splitmix64(&mut rng) >> 40) as f32 / ((1u32 << 24) as f32);
+                    (u * 2.0 - 1.0) * 2.7
+                })
+                .collect();
+
+            // Simulate CmixKPruneConfig zeroing half of xk while keeping xr untouched
+            for (i, v) in xk.iter_mut().enumerate() {
+                if i % 2 == 0 {
+                    *v = 0.0;
+                }
+            }
+            let mut x_kr = Vec::with_capacity(2 * d_model);
+            x_kr.extend_from_slice(&xk);
+            x_kr.extend_from_slice(&xr);
+
+            let gamma_k = 0.1875_f32;
+            let gamma_r = 0.25_f32;
+            let exp_k = int8_bitlinear_2bit_gemv_cpu(&xk, &k_pack, d_model, d_ffn, in_w, gamma_k);
+            let exp_r =
+                int8_bitlinear_2bit_gemv_cpu(&xr, &r_pack, d_model, d_model, in_w, gamma_r);
+
+            let mut got_k = vec![0.0_f32; d_ffn];
+            let mut got_r = vec![0.0_f32; d_model];
+            let mut scratch = vec![0i32; in_w * 16];
+            int8_bitlinear_kr_fused_into_cpu(
+                &x_kr,
+                &packed_kr,
+                d_model,
+                d_ffn,
+                in_w,
+                gamma_k,
+                gamma_r,
+                &mut got_k,
+                &mut got_r,
+                &mut scratch,
+            );
+
+            assert_eq!(max_abs_diff(&got_k, &exp_k), 0.0);
+            assert_eq!(max_abs_diff(&got_r, &exp_r), 0.0);
+        }
+    }
+
+    #[test]
+    fn phase2_shared_memory_fusion_guards_cover_125m_500m_1p5b_and_3b_safely() {
+        // 125M, 500M, 1.5B, 3B with dynamic decay rank 64 all fit strictly under 16 KiB cap
+        for &(d_model, rank) in &[(768usize, 64usize), (1280, 64), (2048, 64), (2560, 64)] {
+            assert!(can_fuse_ln_tmix_shift_lora(d_model, true, rank));
+            assert!(can_fuse_vproj_tmix_shift_lora(d_model, true, rank));
+        }
+        // Static decay fits up to MAX_SHARED_FAST_DIM (3072)
+        assert!(can_fuse_vproj_tmix_shift_lora(3072, false, 0));
+        assert!(!can_fuse_vproj_tmix_shift_lora(4096, false, 0));
+        // 7B (d=4096) cleanly falls back
+        assert!(!can_fuse_ln_tmix_shift_lora(4096, true, 64));
+        assert!(!can_fuse_vproj_tmix_shift_lora(4096, true, 64));
+        // Oversized rank (> 256) cleanly falls back
+        assert!(!can_fuse_ln_tmix_shift_lora(1280, true, 512));
+        assert!(!can_fuse_vproj_tmix_shift_lora(1280, true, 512));
     }
 }

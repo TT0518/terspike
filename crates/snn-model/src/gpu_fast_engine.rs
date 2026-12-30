@@ -29,22 +29,29 @@ use serde::{Deserialize, Serialize};
 use snn_kernels::default_gpu_client_with_name;
 use snn_kernels::gpu_fast::{
     CMIX_ACT_LIF, CMIX_ACT_RELU_SQ, CMIX_ACT_SILU, GpuFastClient, GpuFastHandle,
-    MAX_SHARED_FAST_DIM, channel_mix_lif_step_fused_cpu_with_act, gpu_alloc_f32, gpu_alloc_i32,
-    gpu_read_f32, gpu_stream_sync, gpu_upload_f32, gpu_upload_u32,
-    int8_bitlinear_2bit_gemv_into_cpu, launch_append_layer_spike_meta,
-    launch_channel_mix_lif_step_fused_act_into, launch_cmix_k_prune_int8_zero_into,
-    launch_cmix_k_prune_topk_into, launch_copy_f32_buffer, launch_dynamic_decay_lora_fused_into,
+    MAX_SHARED_FAST_DIM, can_fuse_ln_tmix_shift_lora, can_fuse_vproj_tmix_shift_lora,
+    channel_mix_lif_step_fused_cpu_with_act, gpu_alloc_f32, gpu_alloc_i32, gpu_read_f32,
+    gpu_stream_sync, gpu_upload_f32, gpu_upload_u32, int8_bitlinear_2bit_gemv_into_cpu,
+    launch_channel_mix_lif_step_fused_act_into, launch_cmix_k_prune_int8_zero_buf_into,
+    launch_cmix_k_prune_topk_buf_into, launch_copy_f32_buffer,
+    launch_dynamic_decay_lora_fused_into, launch_embed_ln_time_mix_shift_rkv_and_lora_into,
     launch_embed_lookup_and_reset_layer_spikes, launch_int8_bitlinear_gemv_into,
-    launch_int8_bitlinear_rkv_fused_into, launch_layer_norm_1d_into,
-    launch_lm_head_fp32_gemv_into, launch_lm_head_int8_gemv_into,
-    launch_ln_and_chan_mix_shift_into, launch_ln_and_time_mix_shift_into,
-    launch_ln_and_time_mix_shift_rkv_into, launch_rwkv_lif_step_fused_into,
-    launch_rwkv_lif_step_fused_packed_into, launch_sigmoid_gate_residual_add_into,
-    launch_spike_bitlinear_gated_residual_into, launch_zero_f32_buffer, lm_head_fp32_gemv_into_cpu, lm_head_int8_gemv_into_cpu,
-    pack_int8_rows_warp_coalesced_u32, quantize_col_major_linear_rows_int8,
-    quantize_lm_head_rows_int8, repack_col_major_2bit_from_bitplanes,
-    repack_row_major_2bit_from_bitplanes, rwkv_lif_step_fused_cpu,
-    spike_bitlinear_event_driven_into_cpu,
+    launch_int8_bitlinear_kr_fused_into, launch_int8_bitlinear_rkv_fused_buf_into,
+    launch_layer_norm_1d_into, launch_lm_head_fp32_gemv_into,
+    launch_lm_head_fp32_gemv_with_meta_into, launch_lm_head_int8_gemv_with_meta_into,
+    launch_ln_and_chan_mix_shift_into, launch_ln_and_chan_mix_shift_kr_into,
+    launch_ln_and_time_mix_shift_into, launch_ln_and_time_mix_shift_rkv_into,
+    launch_ln_time_mix_shift_rkv_and_lora_into, launch_rwkv_lif_step_fused_into,
+    launch_rwkv_lif_step_fused_packed_with_dw_offset_into,
+    launch_sigmoid_gate_residual_add_into,
+    launch_spike_bitlinear_gated_residual_and_ln_cmix_shift_into,
+    launch_spike_bitlinear_gated_residual_and_ln_out_into,
+    launch_spike_bitlinear_gated_residual_and_ln_tmix_shift_lora_into,
+    launch_spike_bitlinear_gated_residual_into, launch_zero_f32_buffer, lm_head_fp32_gemv_into_cpu,
+    lm_head_int8_gemv_into_cpu, pack_int8_rows_warp_coalesced_u32,
+    quantize_col_major_linear_rows_int8, quantize_lm_head_rows_int8,
+    repack_col_major_2bit_from_bitplanes, repack_row_major_2bit_from_bitplanes,
+    rwkv_lif_step_fused_cpu, spike_bitlinear_event_driven_into_cpu,
 };
 
 use crate::{
@@ -100,6 +107,9 @@ pub struct GpuStepProfile {
     pub effective_vram_read_mb_per_tok: f64,
     /// Effective inference throughput in tokens per second (`1e6 / total_us`).
     pub tok_per_sec: f64,
+    /// Exact number of GPU kernel launches dispatched per token step.
+    #[serde(default)]
+    pub kernel_launches: usize,
 }
 
 impl GpuStepProfile {
@@ -143,6 +153,8 @@ pub struct GpuProfileAccumulator {
     sum_host_sync_us: f64,
     #[serde(default)]
     sum_layer_fire_rates: Vec<f64>,
+    #[serde(default)]
+    sum_kernel_launches: u128,
 }
 
 impl GpuProfileAccumulator {
@@ -163,6 +175,7 @@ impl GpuProfileAccumulator {
             lm_head_is_int8: false,
             sum_host_sync_us: 0.0,
             sum_layer_fire_rates: Vec::new(),
+            sum_kernel_launches: 0,
         }
     }
 
@@ -229,6 +242,42 @@ impl GpuProfileAccumulator {
         step_vram_read_bytes: u64,
         layer_fire_rates: &[f32],
     ) {
+        self.record_step_with_launches(
+            dispatch_us,
+            spike_bitlinear_us,
+            int8_bitlinear_us,
+            cmix_k_proj_us,
+            rwkv_decay_lif_us,
+            lm_head_us,
+            lm_head_is_int8,
+            d2h_sync_us,
+            step_vram_bytes,
+            step_vram_read_bytes,
+            layer_fire_rates,
+            0,
+        );
+    }
+
+    /// Records one token step's full 6-bucket timings, `ChannelMix.k_proj` sub-timing,
+    /// `lm_head_is_int8` flag, VRAM Read/Total byte estimates, per-layer firing rates, and exact
+    /// GPU `kernel_launches` count.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn record_step_with_launches(
+        &mut self,
+        dispatch_us: f64,
+        spike_bitlinear_us: f64,
+        int8_bitlinear_us: f64,
+        cmix_k_proj_us: f64,
+        rwkv_decay_lif_us: f64,
+        lm_head_us: f64,
+        lm_head_is_int8: bool,
+        d2h_sync_us: f64,
+        step_vram_bytes: u64,
+        step_vram_read_bytes: u64,
+        layer_fire_rates: &[f32],
+        kernel_launches: usize,
+    ) {
         self.steps += 1;
         self.sum_dispatch_us += dispatch_us.max(0.0);
         self.sum_spike_bitlinear_us += spike_bitlinear_us.max(0.0);
@@ -240,6 +289,7 @@ impl GpuProfileAccumulator {
         self.sum_host_sync_us += d2h_sync_us.max(0.0);
         self.sum_dynamic_vram_bytes += step_vram_bytes as u128;
         self.sum_dynamic_vram_read_bytes += step_vram_read_bytes as u128;
+        self.sum_kernel_launches += kernel_launches as u128;
         if !layer_fire_rates.is_empty() {
             if self.sum_layer_fire_rates.len() != layer_fire_rates.len() {
                 self.sum_layer_fire_rates.resize(layer_fire_rates.len(), 0.0);
@@ -314,6 +364,7 @@ impl GpuProfileAccumulator {
             .iter()
             .map(|&s| (s * inv) as f32)
             .collect();
+        let kernel_launches = ((self.sum_kernel_launches as f64) * inv).round() as usize;
 
         GpuStepProfile {
             dispatch_us,
@@ -329,6 +380,7 @@ impl GpuProfileAccumulator {
             effective_vram_mb_per_tok,
             effective_vram_read_mb_per_tok,
             tok_per_sec,
+            kernel_launches,
         }
     }
 
@@ -397,6 +449,23 @@ impl GpuProfileAccumulator {
             mean.effective_vram_mb_per_tok, mib_per_tok, mean.effective_vram_read_mb_per_tok
         );
         let _ = writeln!(out, "Effective Bandwidth: {:.2} GB/s", bw_gb_s);
+        if mean.kernel_launches > 0 {
+            if !mean.layer_fire_rates.is_empty() {
+                let per_layer =
+                    (mean.kernel_launches as f64) / (mean.layer_fire_rates.len() as f64);
+                let _ = writeln!(
+                    out,
+                    "Kernel Launches    : {} launches/tok ({:.2} launches/layer)",
+                    mean.kernel_launches, per_layer
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "Kernel Launches    : {} launches/tok",
+                    mean.kernel_launches
+                );
+            }
+        }
         if !mean.layer_fire_rates.is_empty() {
             let avg_fr: f64 = mean.layer_fire_rates.iter().map(|&r| r as f64).sum::<f64>()
                 / (mean.layer_fire_rates.len() as f64);
@@ -678,6 +747,163 @@ pub fn estimate_gpu_fast_vram_read_bytes_per_token(
         .saturating_add(state_read_bytes)
         .saturating_add(ln_out_bytes)
         .saturating_add(lm_head_bytes)
+}
+
+#[inline]
+fn int8_bitlinear_launch_count(d_in: usize) -> usize {
+    if d_in.div_ceil(16) * 16 <= MAX_SHARED_FAST_DIM {
+        1
+    } else {
+        2
+    }
+}
+
+/// Computes the exact number of CubeCL GPU kernel launches dispatched per token step by
+/// [`FastGpuSpikingRwkv`] for `config`, `lm_head_int8`, and `cmix_k_prune` with zero allocations.
+pub fn estimate_gpu_fast_kernel_launches_per_token(
+    config: &SpikingRwkvConfig,
+    lm_head_int8: bool,
+    cmix_k_prune: CmixKPruneConfig,
+) -> usize {
+    config.validate();
+
+    let d = config.d_model;
+    let n_layers = config.n_layers;
+    let has_dyn = config.use_dynamic_decay;
+    let rank = if has_dyn { config.decay_lora_rank } else { 0 };
+    let is_cont_bit = !config.use_dense_baseline && config.use_bitlinear_all;
+    let rkv_fused = is_cont_bit && d.div_ceil(16) * 16 <= MAX_SHARED_FAST_DIM;
+    let kr_fused = is_cont_bit && d.div_ceil(16) * 16 <= MAX_SHARED_FAST_DIM;
+    let tm_lora_packed = can_fuse_ln_tmix_shift_lora(d, has_dyn, rank);
+    let can_fuse_after_vproj =
+        rkv_fused && tm_lora_packed && can_fuse_vproj_tmix_shift_lora(d, has_dyn, rank);
+    let o_is_bit2 =
+        !config.use_dense_baseline && config.use_bitlinear_o_proj && !config.no_spike_ternary;
+    let o_is_int8 =
+        !config.use_dense_baseline && config.use_bitlinear_o_proj && config.no_spike_ternary;
+    let v_is_bit2 =
+        !config.use_dense_baseline && config.use_bitlinear_v_proj && !config.no_spike_ternary;
+    let v_is_int8 =
+        !config.use_dense_baseline && config.use_bitlinear_v_proj && config.no_spike_ternary;
+
+    let mut launches = 0usize;
+    let mut tm_shift_prepared = false;
+    let mut ln_out_prepared = false;
+
+    // 0. Embedding + layer-spike reset (+ optional Layer 0 ln1/shift/LoRA fusion)
+    if n_layers > 0 && rkv_fused && tm_lora_packed {
+        launches += 1;
+        tm_shift_prepared = true;
+    } else {
+        launches += 1;
+    }
+
+    // 1. All residual blocks
+    for layer_idx in 0..n_layers {
+        let d_ffn = config.d_ffn_for_layer(layer_idx);
+        if !tm_shift_prepared {
+            if rkv_fused && tm_lora_packed {
+                launches += 1;
+            } else {
+                launches += 1;
+                if has_dyn {
+                    launches += if d <= MAX_SHARED_FAST_DIM && rank <= 256 {
+                        1
+                    } else {
+                        2
+                    };
+                }
+            }
+        }
+        tm_shift_prepared = false;
+
+        // TimeMix r, k, v
+        if rkv_fused {
+            launches += 1;
+        } else if is_cont_bit {
+            launches += 3 * int8_bitlinear_launch_count(d);
+        } else {
+            launches += 3;
+        }
+
+        // TimeMix RWKV + LIF + spike compaction
+        launches += 1;
+
+        // TimeMix o_proj (+ optional fused ln2 + cmix_shift_kr)
+        let mut cm_shift_prepared = false;
+        if o_is_bit2 && d <= MAX_SHARED_FAST_DIM && kr_fused {
+            launches += 1;
+            cm_shift_prepared = true;
+        } else if o_is_bit2 {
+            launches += 1;
+        } else if o_is_int8 {
+            launches += int8_bitlinear_launch_count(d) + 1;
+        } else {
+            launches += 2;
+        }
+
+        // ChannelMix ln2 + shift (if not fused into o_proj)
+        if !cm_shift_prepared {
+            launches += 1;
+        }
+
+        // Optional ChannelMix k_proj input pruning mask
+        if cmix_k_prune.is_enabled() {
+            match cmix_k_prune.mode {
+                CmixKPruneMode::None => {}
+                CmixKPruneMode::Int8Zero => {
+                    launches += 1;
+                }
+                CmixKPruneMode::Teal | CmixKPruneMode::Wina => {
+                    let n_zero = ((cmix_k_prune.sparsity as f64) * (d as f64)).floor() as usize;
+                    if n_zero > 0 {
+                        launches += 1;
+                    }
+                }
+            }
+        }
+
+        // ChannelMix k_proj + r_proj
+        if kr_fused {
+            launches += 1;
+        } else if is_cont_bit {
+            launches += 2 * int8_bitlinear_launch_count(d);
+        } else {
+            launches += 2;
+        }
+
+        // ChannelMix LIF/SiLU/ReLU^2 + spike compaction
+        launches += 1;
+
+        // ChannelMix v_proj (+ optional fused next_ln1_shift_lora or ln_out)
+        if v_is_bit2 {
+            if layer_idx + 1 < n_layers && can_fuse_after_vproj {
+                launches += 1;
+                tm_shift_prepared = true;
+            } else if layer_idx + 1 == n_layers && d <= MAX_SHARED_FAST_DIM {
+                launches += 1;
+                ln_out_prepared = true;
+            } else {
+                launches += 1;
+            }
+        } else if v_is_int8 {
+            launches += int8_bitlinear_launch_count(d_ffn) + 1;
+        } else {
+            launches += 2;
+        }
+    }
+
+    // 2. Final ln_out (if not fused into last layer's v_proj) + lm_head (with inline spike_meta copy)
+    if !ln_out_prepared {
+        launches += 1;
+    }
+    launches += if lm_head_int8 && d.div_ceil(4) * 4 > MAX_SHARED_FAST_DIM {
+        2
+    } else {
+        1
+    };
+
+    launches
 }
 
 // ============================================================================
@@ -1298,6 +1524,28 @@ struct HwFusedRkv {
     packed_weights_rkv: GpuFastHandle,
 }
 
+/// Fused `[ln1, mix_{r,k,v,(w)}, decay_w1, b1, decay_w2, b2]` parameter buffer enabling single-launch
+/// `ln_time_mix_shift_rkv_and_lora_kernel`, `embed_ln_time_mix_shift_rkv_and_lora_kernel`, and
+/// `spike_bitlinear_gated_residual_and_ln_tmix_shift_lora_kernel`.
+struct HwFusedTmLora {
+    tm_and_lora_params: GpuFastHandle,
+    tm_and_lora_params_len: usize,
+    rank: usize,
+    has_b1: bool,
+    has_b2: bool,
+    can_fuse_after_vproj: bool,
+}
+
+/// Fused ChannelMix `[k_proj, r_proj]` packed 2-bit weight buffer enabling 1 single GPU launch
+/// (`int8_bitlinear_kr_fused_kernel`) for arbitrary per-layer `d_ffn`.
+struct HwFusedCmKr {
+    d_ffn: usize,
+    in_words_per_out: usize,
+    gamma_k: f32,
+    gamma_r: f32,
+    packed_weights_kr: GpuFastHandle,
+}
+
 struct HwTimeMix {
     /// `[ln1_gamma (d), ln1_beta (d), mix_r (d), mix_k (d), mix_v (d) (, mix_w (d))]`
     tm_params_1d: GpuFastHandle,
@@ -1307,6 +1555,7 @@ struct HwTimeMix {
     decay_params: GpuFastHandle,
     decay_params_len: usize,
     dynamic_decay: Option<HwDynamicDecay>,
+    tm_lora_packed: Option<HwFusedTmLora>,
     rkv_fused: Option<HwFusedRkv>,
     r_proj: HwContProj,
     k_proj: HwContProj,
@@ -1320,6 +1569,7 @@ struct HwChannelMix {
     ln2_eps: f32,
     /// Precomputed per-input-channel L2 norms `[d_model]` of `k_proj` for WINA masking on GPU.
     k_col_norms: GpuFastHandle,
+    kr_fused: Option<HwFusedCmKr>,
     k_proj: HwContProj,
     r_proj: HwContProj,
     v_proj: HwSpikeProj,
@@ -1356,10 +1606,13 @@ struct HwScratch {
     xr: GpuFastHandle,
     xk: GpuFastHandle,
     xv: GpuFastHandle,
-    /// Packed `[xr (d), xk (d), xv (d)]` for fused 3-way `Int8BitLinear` RKV launch.
-    x_rkv: GpuFastHandle,
+    /// Packed `[xr (d), xk (d), xv (d), delta_w (d)]` for fused RKV + LoRA pipeline.
+    x_rkv_and_dw: GpuFastHandle,
+    x_rkv_and_dw_len: usize,
     /// Packed `[r_raw (d), k_raw (d), v_buf (d)]` output of fused 3-way `Int8BitLinear` RKV launch.
     y_rkv: GpuFastHandle,
+    /// Packed `[xk (d), xr (d)]` for fused ChannelMix `k_proj + r_proj` launch.
+    x_kr: GpuFastHandle,
     xw: GpuFastHandle,
     xw_len: usize,
     h_lora: GpuFastHandle,
@@ -1378,6 +1631,7 @@ struct HwScratch {
     val_buf_len: usize,
     o_out: GpuFastHandle,
     k_ffn: GpuFastHandle,
+    max_d_ffn: usize,
     r_ch: GpuFastHandle,
     kv_out: GpuFastHandle,
     /// `[0..vocab_size] = FP32 logits`, `[vocab_size..vocab_size+n_layers] = per-layer active spikes as f32`!
@@ -1626,7 +1880,7 @@ impl FastGpuSpikingRwkv {
                 tm_1d.extend_from_slice(&tm.time_mix_k);
                 tm_1d.extend_from_slice(&tm.time_mix_v);
 
-                let (decay_vec, dyn_decay) = match &tm.dynamic_decay {
+                let (decay_vec, dyn_decay, tm_lora_packed) = match &tm.dynamic_decay {
                     Some(PackedDynamicDecay {
                         time_decay_raw,
                         time_mix_w,
@@ -1634,19 +1888,61 @@ impl FastGpuSpikingRwkv {
                         decay_w2,
                     }) => {
                         tm_1d.extend_from_slice(time_mix_w);
+                        let rank = decay_w1.d_out;
+                        let packed_lora = if can_fuse_ln_tmix_shift_lora(d, true, rank) {
+                            let mut combined = Vec::with_capacity(
+                                tm_1d.len() + d * rank + rank + rank * d + d,
+                            );
+                            combined.extend_from_slice(&tm_1d);
+                            combined.extend_from_slice(&decay_w1.weight);
+                            match &decay_w1.bias {
+                                Some(b1) => combined.extend_from_slice(b1),
+                                None => combined.resize(combined.len() + rank, 0.0_f32),
+                            }
+                            combined.extend_from_slice(&decay_w2.weight);
+                            match &decay_w2.bias {
+                                Some(b2) => combined.extend_from_slice(b2),
+                                None => combined.resize(combined.len() + d, 0.0_f32),
+                            }
+                            let len = combined.len();
+                            Some(HwFusedTmLora {
+                                tm_and_lora_params: gpu_upload_f32(&client, &combined),
+                                tm_and_lora_params_len: len,
+                                rank,
+                                has_b1: decay_w1.bias.is_some(),
+                                has_b2: decay_w2.bias.is_some(),
+                                can_fuse_after_vproj: can_fuse_vproj_tmix_shift_lora(d, true, rank),
+                            })
+                        } else {
+                            None
+                        };
                         (
                             time_decay_raw.clone(),
                             Some(HwDynamicDecay {
                                 decay_w1: GpuDenseLinear::upload(&client, decay_w1, &dummy_ro_f32),
                                 decay_w2: GpuDenseLinear::upload(&client, decay_w2, &dummy_ro_f32),
                             }),
+                            packed_lora,
                         )
                     }
                     None => {
                         let mut ds = Vec::with_capacity(2 * d);
                         ds.extend_from_slice(&tm.time_decay);
                         ds.extend_from_slice(&tm.state_norm_scale);
-                        (ds, None)
+                        let packed_static = if can_fuse_ln_tmix_shift_lora(d, false, 0) {
+                            let len = tm_1d.len();
+                            Some(HwFusedTmLora {
+                                tm_and_lora_params: gpu_upload_f32(&client, &tm_1d),
+                                tm_and_lora_params_len: len,
+                                rank: 0,
+                                has_b1: false,
+                                has_b2: false,
+                                can_fuse_after_vproj: can_fuse_vproj_tmix_shift_lora(d, false, 0),
+                            })
+                        } else {
+                            None
+                        };
+                        (ds, None, packed_static)
                     }
                 };
 
@@ -1701,6 +1997,7 @@ impl FastGpuSpikingRwkv {
                     decay_params: gpu_upload_f32(&client, &decay_vec),
                     decay_params_len,
                     dynamic_decay: dyn_decay,
+                    tm_lora_packed,
                     rkv_fused,
                     r_proj: HwContProj::upload(&client, &tm.r_proj, &dummy_ro_f32),
                     k_proj: HwContProj::upload(&client, &tm.k_proj, &dummy_ro_f32),
@@ -1713,12 +2010,45 @@ impl FastGpuSpikingRwkv {
                 cm_1d.extend_from_slice(&b.channel_mix.time_mix_r);
                 let k_col_norms = gpu_upload_f32(&client, &packed.cmix_k_col_norms[layer_idx]);
 
+                let kr_fused = match (&b.channel_mix.k_proj, &b.channel_mix.r_proj) {
+                    (PackedContProj::Int8Bit(kb), PackedContProj::Int8Bit(rb))
+                        if d.div_ceil(16) * 16 <= MAX_SHARED_FAST_DIM && kb.d_out() > 0 =>
+                    {
+                        let (k_pack, in_w) = repack_row_major_2bit_from_bitplanes(
+                            kb.pos_masks(),
+                            kb.neg_masks(),
+                            kb.d_in(),
+                            kb.d_out(),
+                            kb.words_per_col(),
+                        );
+                        let (r_pack, _) = repack_row_major_2bit_from_bitplanes(
+                            rb.pos_masks(),
+                            rb.neg_masks(),
+                            rb.d_in(),
+                            rb.d_out(),
+                            rb.words_per_col(),
+                        );
+                        let mut concat = Vec::with_capacity(k_pack.len() + r_pack.len());
+                        concat.extend_from_slice(&k_pack);
+                        concat.extend_from_slice(&r_pack);
+                        Some(HwFusedCmKr {
+                            d_ffn: kb.d_out(),
+                            in_words_per_out: in_w,
+                            gamma_k: kb.gamma(),
+                            gamma_r: rb.gamma(),
+                            packed_weights_kr: gpu_upload_u32(&client, &concat),
+                        })
+                    }
+                    _ => None,
+                };
+
                 HwRwkvBlock {
                     time_mix,
                     channel_mix: HwChannelMix {
                         cm_params_1d: gpu_upload_f32(&client, &cm_1d),
                         ln2_eps: b.ln2.eps,
                         k_col_norms,
+                        kr_fused,
                         k_proj: HwContProj::upload(&client, &b.channel_mix.k_proj, &dummy_ro_f32),
                         r_proj: HwContProj::upload(&client, &b.channel_mix.r_proj, &dummy_ro_f32),
                         v_proj: HwSpikeProj::upload(&client, &b.channel_mix.v_proj, &dummy_ro_f32),
@@ -1797,14 +2127,17 @@ impl FastGpuSpikingRwkv {
         let logits_and_meta_len = vocab_size + n_layers;
 
         let zero_idx = vec![0u32; idx_buf_len];
+        let x_rkv_and_dw_len = (4 * d).max(1);
         let scratch = HwScratch {
             x: gpu_alloc_f32(&client, d),
             h_norm: gpu_alloc_f32(&client, d),
             xr: gpu_alloc_f32(&client, d),
             xk: gpu_alloc_f32(&client, d),
             xv: gpu_alloc_f32(&client, d),
-            x_rkv: gpu_alloc_f32(&client, 3 * d),
+            x_rkv_and_dw: gpu_alloc_f32(&client, x_rkv_and_dw_len),
+            x_rkv_and_dw_len,
             y_rkv: gpu_alloc_f32(&client, 3 * d),
+            x_kr: gpu_alloc_f32(&client, 2 * d),
             xw: gpu_alloc_f32(&client, xw_len),
             xw_len,
             h_lora: gpu_alloc_f32(&client, rank_len),
@@ -1821,6 +2154,7 @@ impl FastGpuSpikingRwkv {
             val_buf_len: max_dim,
             o_out: gpu_alloc_f32(&client, d),
             k_ffn: gpu_alloc_f32(&client, max_d_ffn),
+            max_d_ffn,
             r_ch: gpu_alloc_f32(&client, d),
             kv_out: gpu_alloc_f32(&client, d),
             logits_and_meta: gpu_alloc_f32(&client, logits_and_meta_len),
@@ -1962,6 +2296,17 @@ impl FastGpuSpikingRwkv {
         estimate_gpu_fast_vram_bytes_per_token(&self.config, avg_fire_rate, self.lm_head_int8)
     }
 
+    /// Exact number of CubeCL GPU kernel launches dispatched per token step for this model's
+    /// active configuration (`lm_head_int8`, `cmix_k_prune`, dynamic decay, variable `d_ffn`, etc.).
+    #[inline]
+    pub fn estimated_kernel_launches_per_token(&self) -> usize {
+        estimate_gpu_fast_kernel_launches_per_token(
+            &self.config,
+            self.lm_head_int8,
+            self.cmix_k_prune,
+        )
+    }
+
     /// Executes a single-token `O(1)` forward step with **zero intermediate host synchronizations**
     /// on pure Spiking-RWKV × BitNet models, syncing once at the end to return
     /// `(logits [vocab_size], avg_fire_rate)`.
@@ -2056,6 +2401,7 @@ impl FastGpuSpikingRwkv {
         let mut int8_bitlinear_us = 0.0_f64;
         let mut cmix_k_proj_us = 0.0_f64;
         let mut rwkv_decay_lif_us = 0.0_f64;
+        let mut kernel_launches: usize = 0;
 
         let sync_and_split =
             |t_launch: Option<Instant>, dispatch_acc: &mut f64, exec_acc: &mut f64| {
@@ -2072,7 +2418,8 @@ impl FastGpuSpikingRwkv {
                            out_h: GpuFastHandle,
                            xq_i32: &GpuFastHandle,
                            xsc_f32: &GpuFastHandle,
-                           dummy_u32: &GpuFastHandle| {
+                           dummy_u32: &GpuFastHandle,
+                           launches: &mut usize| {
             match proj {
                 HwContProj::Int8Bit2 {
                     d_in,
@@ -2092,6 +2439,7 @@ impl FastGpuSpikingRwkv {
                         *in_words_per_out,
                         *gamma,
                     );
+                    *launches += int8_bitlinear_launch_count(*d_in);
                 }
                 HwContProj::Dense(lin) => {
                     launch_lm_head_fp32_gemv_into(
@@ -2112,97 +2460,170 @@ impl FastGpuSpikingRwkv {
                         true,
                         false,
                     );
+                    *launches += 1;
                 }
             }
         };
 
         let idx_offset = sc.idx_offset;
+        let mut tm_shift_prepared = false;
+        let mut tm_dw_in_packed = false;
+        let mut ln_out_prepared = false;
 
-        // 0. Embedding lookup + reset per-layer active spike counters (`active_idx_and_counts[1..1+n_layers] = 0`)
+        // 0. Embedding lookup + reset per-layer spike counters (+ fused Layer 0 ln1/shift/LoRA!)
         let t0 = PROFILED.then(Instant::now);
-        launch_embed_lookup_and_reset_layer_spikes(
-            client,
-            hw.embed_weight.clone(),
-            vocab_size,
-            sc.x.clone(),
-            sc.active_idx_and_counts.clone(),
-            sc.idx_buf_len,
-            token_id,
-            d,
-            1,
-            n_layers,
-        );
+        if let Some((block0, lay0)) = hw.blocks.first().zip(self.state_layouts.first())
+            && block0.time_mix.rkv_fused.is_some()
+            && let Some(tm_lora) = &block0.time_mix.tm_lora_packed
+        {
+            launch_embed_ln_time_mix_shift_rkv_and_lora_into(
+                client,
+                hw.embed_weight.clone(),
+                vocab_size,
+                sc.x.clone(),
+                sc.active_idx_and_counts.clone(),
+                sc.idx_buf_len,
+                tm_lora.tm_and_lora_params.clone(),
+                tm_lora.tm_and_lora_params_len,
+                state_handle.clone(),
+                self.state_flat_len,
+                sc.x_rkv_and_dw.clone(),
+                sc.x_rkv_and_dw_len,
+                token_id,
+                d,
+                tm_lora.rank,
+                1,
+                n_layers,
+                lay0.time_prev_x_off,
+                block0.time_mix.ln1_eps,
+                block0.time_mix.dynamic_decay.is_some(),
+                tm_lora.has_b1,
+                tm_lora.has_b2,
+            );
+            kernel_launches += 1;
+            tm_shift_prepared = true;
+            tm_dw_in_packed = true;
+        } else {
+            launch_embed_lookup_and_reset_layer_spikes(
+                client,
+                hw.embed_weight.clone(),
+                vocab_size,
+                sc.x.clone(),
+                sc.active_idx_and_counts.clone(),
+                sc.idx_buf_len,
+                token_id,
+                d,
+                1,
+                n_layers,
+            );
+            kernel_launches += 1;
+        }
         sync_and_split(t0, &mut dispatch_us, &mut rwkv_decay_lif_us);
 
-        // 1. All residual blocks on GPU (ZERO intermediate host syncs; fused RKV + LoRA + Gated Spike!)
-        for (layer_idx, (block, lay)) in hw.blocks.iter().zip(self.state_layouts.iter()).enumerate() {
+        // 1. All residual blocks on GPU (ZERO intermediate host syncs; Phase 2 <= 6 launches/layer!)
+        for (layer_idx, (block, lay)) in hw.blocks.iter().zip(self.state_layouts.iter()).enumerate()
+        {
             let layer_spike_off = 1 + layer_idx;
             let tm = &block.time_mix;
             let has_dyn = tm.dynamic_decay.is_some();
             let use_fused_rkv = tm.rkv_fused.is_some();
 
-            let t_shift = PROFILED.then(Instant::now);
-            if use_fused_rkv {
-                launch_ln_and_time_mix_shift_rkv_into(
-                    client,
-                    sc.x.clone(),
-                    tm.tm_params_1d.clone(),
-                    tm.tm_params_len,
-                    state_handle.clone(),
-                    self.state_flat_len,
-                    sc.x_rkv.clone(),
-                    sc.xw.clone(),
-                    sc.xw_len,
-                    d,
-                    lay.time_prev_x_off,
-                    tm.ln1_eps,
-                    has_dyn,
-                );
-            } else {
-                launch_ln_and_time_mix_shift_into(
-                    client,
-                    sc.x.clone(),
-                    tm.tm_params_1d.clone(),
-                    tm.tm_params_len,
-                    state_handle.clone(),
-                    self.state_flat_len,
-                    sc.xr.clone(),
-                    sc.xk.clone(),
-                    sc.xv.clone(),
-                    sc.xw.clone(),
-                    sc.xw_len,
-                    d,
-                    lay.time_prev_x_off,
-                    tm.ln1_eps,
-                    has_dyn,
-                );
+            if !tm_shift_prepared {
+                let t_shift = PROFILED.then(Instant::now);
+                if use_fused_rkv && let Some(tm_lora) = &tm.tm_lora_packed {
+                    launch_ln_time_mix_shift_rkv_and_lora_into(
+                        client,
+                        sc.x.clone(),
+                        tm_lora.tm_and_lora_params.clone(),
+                        tm_lora.tm_and_lora_params_len,
+                        state_handle.clone(),
+                        self.state_flat_len,
+                        sc.x_rkv_and_dw.clone(),
+                        sc.x_rkv_and_dw_len,
+                        d,
+                        tm_lora.rank,
+                        lay.time_prev_x_off,
+                        tm.ln1_eps,
+                        has_dyn,
+                        tm_lora.has_b1,
+                        tm_lora.has_b2,
+                    );
+                    kernel_launches += 1;
+                    tm_dw_in_packed = true;
+                } else {
+                    if use_fused_rkv {
+                        launch_ln_and_time_mix_shift_rkv_into(
+                            client,
+                            sc.x.clone(),
+                            tm.tm_params_1d.clone(),
+                            tm.tm_params_len,
+                            state_handle.clone(),
+                            self.state_flat_len,
+                            sc.x_rkv_and_dw.clone(),
+                            sc.xw.clone(),
+                            sc.xw_len,
+                            d,
+                            lay.time_prev_x_off,
+                            tm.ln1_eps,
+                            has_dyn,
+                        );
+                    } else {
+                        launch_ln_and_time_mix_shift_into(
+                            client,
+                            sc.x.clone(),
+                            tm.tm_params_1d.clone(),
+                            tm.tm_params_len,
+                            state_handle.clone(),
+                            self.state_flat_len,
+                            sc.xr.clone(),
+                            sc.xk.clone(),
+                            sc.xv.clone(),
+                            sc.xw.clone(),
+                            sc.xw_len,
+                            d,
+                            lay.time_prev_x_off,
+                            tm.ln1_eps,
+                            has_dyn,
+                        );
+                    }
+                    kernel_launches += 1;
+                    if let Some(dd) = &tm.dynamic_decay {
+                        let rank = dd.decay_w1.d_out;
+                        launch_dynamic_decay_lora_fused_into(
+                            client,
+                            sc.xw.clone(),
+                            dd.decay_w1.weights.clone(),
+                            dd.decay_w1.bias.clone(),
+                            dd.decay_w1.bias_len,
+                            dd.decay_w1.has_bias,
+                            dd.decay_w2.weights.clone(),
+                            dd.decay_w2.bias.clone(),
+                            dd.decay_w2.bias_len,
+                            dd.decay_w2.has_bias,
+                            sc.h_lora.clone(),
+                            sc.delta_w.clone(),
+                            sc.dummy_ro_u32.clone(),
+                            d,
+                            rank,
+                        );
+                        kernel_launches += if d <= MAX_SHARED_FAST_DIM && rank <= 256 {
+                            1
+                        } else {
+                            2
+                        };
+                    }
+                    tm_dw_in_packed = false;
+                }
+                sync_and_split(t_shift, &mut dispatch_us, &mut rwkv_decay_lif_us);
             }
-            if let Some(dd) = &tm.dynamic_decay {
-                launch_dynamic_decay_lora_fused_into(
-                    client,
-                    sc.xw.clone(),
-                    dd.decay_w1.weights.clone(),
-                    dd.decay_w1.bias.clone(),
-                    dd.decay_w1.bias_len,
-                    dd.decay_w1.has_bias,
-                    dd.decay_w2.weights.clone(),
-                    dd.decay_w2.bias.clone(),
-                    dd.decay_w2.bias_len,
-                    dd.decay_w2.has_bias,
-                    sc.h_lora.clone(),
-                    sc.delta_w.clone(),
-                    sc.dummy_ro_u32.clone(),
-                    d,
-                    dd.decay_w1.d_out,
-                );
-            }
-            sync_and_split(t_shift, &mut dispatch_us, &mut rwkv_decay_lif_us);
+            tm_shift_prepared = false;
 
             let t_int8 = PROFILED.then(Instant::now);
             if let Some(rkv) = &tm.rkv_fused {
-                launch_int8_bitlinear_rkv_fused_into(
+                launch_int8_bitlinear_rkv_fused_buf_into(
                     client,
-                    sc.x_rkv.clone(),
+                    sc.x_rkv_and_dw.clone(),
+                    sc.x_rkv_and_dw_len,
                     rkv.packed_weights_rkv.clone(),
                     sc.y_rkv.clone(),
                     d,
@@ -2211,6 +2632,7 @@ impl FastGpuSpikingRwkv {
                     rkv.gamma_k,
                     rkv.gamma_v,
                 );
+                kernel_launches += 1;
             } else {
                 launch_cont(
                     &tm.r_proj,
@@ -2219,6 +2641,7 @@ impl FastGpuSpikingRwkv {
                     &sc.global_xq_i32,
                     &sc.global_xscale_f32,
                     &sc.dummy_ro_u32,
+                    &mut kernel_launches,
                 );
                 launch_cont(
                     &tm.k_proj,
@@ -2227,6 +2650,7 @@ impl FastGpuSpikingRwkv {
                     &sc.global_xq_i32,
                     &sc.global_xscale_f32,
                     &sc.dummy_ro_u32,
+                    &mut kernel_launches,
                 );
                 launch_cont(
                     &tm.v_proj,
@@ -2235,24 +2659,30 @@ impl FastGpuSpikingRwkv {
                     &sc.global_xq_i32,
                     &sc.global_xscale_f32,
                     &sc.dummy_ro_u32,
+                    &mut kernel_launches,
                 );
             }
             sync_and_split(t_int8, &mut dispatch_us, &mut int8_bitlinear_us);
 
             let t_lif = PROFILED.then(Instant::now);
-            let (dw_h, dw_len) = if has_dyn {
-                (sc.delta_w.clone(), sc.delta_w_len)
+            let (dw_h, dw_len, dw_off) = if has_dyn {
+                if tm_dw_in_packed {
+                    (sc.x_rkv_and_dw.clone(), sc.x_rkv_and_dw_len, 3 * d)
+                } else {
+                    (sc.delta_w.clone(), sc.delta_w_len, 0)
+                }
             } else {
-                (sc.dummy_ro_f32.clone(), 1)
+                (sc.dummy_ro_f32.clone(), 1, 0)
             };
             if use_fused_rkv {
-                launch_rwkv_lif_step_fused_packed_into(
+                launch_rwkv_lif_step_fused_packed_with_dw_offset_into(
                     client,
                     sc.y_rkv.clone(),
                     tm.decay_params.clone(),
                     tm.decay_params_len,
                     dw_h,
                     dw_len,
+                    dw_off,
                     state_handle.clone(),
                     self.state_flat_len,
                     sc.spikes_f32.clone(),
@@ -2299,6 +2729,7 @@ impl FastGpuSpikingRwkv {
                     true,
                 );
             }
+            kernel_launches += 1;
             sync_and_split(t_lif, &mut dispatch_us, &mut rwkv_decay_lif_us);
 
             let (r_gate_handle, r_gate_len) = if use_fused_rkv {
@@ -2306,6 +2737,9 @@ impl FastGpuSpikingRwkv {
             } else {
                 (sc.r_raw.clone(), d)
             };
+            let use_fused_kr = block.channel_mix.kr_fused.is_some();
+            let mut cm_shift_prepared = false;
+
             match &tm.o_proj {
                 HwSpikeProj::Bit2 {
                     d_in,
@@ -2314,26 +2748,55 @@ impl FastGpuSpikingRwkv {
                     gamma,
                     packed_col_major,
                 } => {
-                    // Fused SpikeBitLinear + Sigmoid Gate + Residual Add (saves 1 launch/layer!)
                     let t_spk = PROFILED.then(Instant::now);
-                    launch_spike_bitlinear_gated_residual_into(
-                        client,
-                        sc.active_idx_and_counts.clone(),
-                        sc.idx_buf_len,
-                        sc.active_val.clone(),
-                        sc.val_buf_len,
-                        packed_col_major.clone(),
-                        r_gate_handle,
-                        r_gate_len,
-                        sc.x.clone(),
-                        *d_in,
-                        *d_out,
-                        *out_words_per_in,
-                        0,
-                        idx_offset,
-                        0,
-                        *gamma,
-                    );
+                    if d <= MAX_SHARED_FAST_DIM && use_fused_kr {
+                        // Phase 2 Fusion: SpikeBitLinear o_proj + Gate + Residual + ln2 + ChannelMix Shift!
+                        launch_spike_bitlinear_gated_residual_and_ln_cmix_shift_into(
+                            client,
+                            sc.active_idx_and_counts.clone(),
+                            sc.idx_buf_len,
+                            sc.active_val.clone(),
+                            sc.val_buf_len,
+                            packed_col_major.clone(),
+                            r_gate_handle,
+                            r_gate_len,
+                            sc.x.clone(),
+                            block.channel_mix.cm_params_1d.clone(),
+                            state_handle.clone(),
+                            self.state_flat_len,
+                            sc.x_kr.clone(),
+                            *d_in,
+                            *d_out,
+                            *out_words_per_in,
+                            0,
+                            idx_offset,
+                            0,
+                            lay.chan_prev_x_off,
+                            *gamma,
+                            block.channel_mix.ln2_eps,
+                        );
+                        cm_shift_prepared = true;
+                    } else {
+                        launch_spike_bitlinear_gated_residual_into(
+                            client,
+                            sc.active_idx_and_counts.clone(),
+                            sc.idx_buf_len,
+                            sc.active_val.clone(),
+                            sc.val_buf_len,
+                            packed_col_major.clone(),
+                            r_gate_handle,
+                            r_gate_len,
+                            sc.x.clone(),
+                            *d_in,
+                            *d_out,
+                            *out_words_per_in,
+                            0,
+                            idx_offset,
+                            0,
+                            *gamma,
+                        );
+                    }
+                    kernel_launches += 1;
                     sync_and_split(t_spk, &mut dispatch_us, &mut spike_bitlinear_us);
                 }
                 HwSpikeProj::Int8Bit2 {
@@ -2355,6 +2818,7 @@ impl FastGpuSpikingRwkv {
                         *in_words_per_out,
                         *gamma,
                     );
+                    kernel_launches += int8_bitlinear_launch_count(*d_in);
                     sync_and_split(t_o, &mut dispatch_us, &mut int8_bitlinear_us);
 
                     let t_gate = PROFILED.then(Instant::now);
@@ -2365,6 +2829,7 @@ impl FastGpuSpikingRwkv {
                         sc.x.clone(),
                         d,
                     );
+                    kernel_launches += 1;
                     sync_and_split(t_gate, &mut dispatch_us, &mut rwkv_decay_lif_us);
                 }
                 HwSpikeProj::Dense(lin) => {
@@ -2387,6 +2852,7 @@ impl FastGpuSpikingRwkv {
                         true,
                         false,
                     );
+                    kernel_launches += 1;
                     sync_and_split(t_spk, &mut dispatch_us, &mut spike_bitlinear_us);
 
                     let t_gate = PROFILED.then(Instant::now);
@@ -2397,88 +2863,154 @@ impl FastGpuSpikingRwkv {
                         sc.x.clone(),
                         d,
                     );
+                    kernel_launches += 1;
                     sync_and_split(t_gate, &mut dispatch_us, &mut rwkv_decay_lif_us);
                 }
             }
 
             // ChannelMix (100% on GPU!)
-            let t_cm_shift = PROFILED.then(Instant::now);
-            launch_ln_and_chan_mix_shift_into(
-                client,
-                sc.x.clone(),
-                block.channel_mix.cm_params_1d.clone(),
-                state_handle.clone(),
-                self.state_flat_len,
-                sc.xk.clone(),
-                sc.xr.clone(),
-                d,
-                lay.chan_prev_x_off,
-                block.channel_mix.ln2_eps,
-            );
-            if self.cmix_k_prune.is_enabled() {
-                match self.cmix_k_prune.mode {
-                    CmixKPruneMode::None => {}
-                    CmixKPruneMode::Int8Zero => {
-                        launch_cmix_k_prune_int8_zero_into(client, sc.xk.clone(), d);
-                    }
-                    CmixKPruneMode::Teal => {
-                        let n_zero =
-                            ((self.cmix_k_prune.sparsity as f64) * (d as f64)).floor() as usize;
-                        launch_cmix_k_prune_topk_into(
+            if !cm_shift_prepared || self.cmix_k_prune.is_enabled() {
+                let t_cm_shift = PROFILED.then(Instant::now);
+                if !cm_shift_prepared {
+                    if use_fused_kr {
+                        launch_ln_and_chan_mix_shift_kr_into(
                             client,
-                            sc.xk.clone(),
-                            sc.dummy_ro_f32.clone(),
-                            1,
+                            sc.x.clone(),
+                            block.channel_mix.cm_params_1d.clone(),
+                            state_handle.clone(),
+                            self.state_flat_len,
+                            sc.x_kr.clone(),
                             d,
-                            n_zero,
-                            false,
+                            lay.chan_prev_x_off,
+                            block.channel_mix.ln2_eps,
+                        );
+                    } else {
+                        launch_ln_and_chan_mix_shift_into(
+                            client,
+                            sc.x.clone(),
+                            block.channel_mix.cm_params_1d.clone(),
+                            state_handle.clone(),
+                            self.state_flat_len,
+                            sc.xk.clone(),
+                            sc.xr.clone(),
+                            d,
+                            lay.chan_prev_x_off,
+                            block.channel_mix.ln2_eps,
                         );
                     }
-                    CmixKPruneMode::Wina => {
-                        let n_zero =
-                            ((self.cmix_k_prune.sparsity as f64) * (d as f64)).floor() as usize;
-                        launch_cmix_k_prune_topk_into(
-                            client,
-                            sc.xk.clone(),
-                            block.channel_mix.k_col_norms.clone(),
-                            d,
-                            d,
-                            n_zero,
-                            true,
-                        );
+                    kernel_launches += 1;
+                }
+                if self.cmix_k_prune.is_enabled() {
+                    let (xk_target, xk_buf_len) = if use_fused_kr {
+                        (sc.x_kr.clone(), 2 * d)
+                    } else {
+                        (sc.xk.clone(), d)
+                    };
+                    match self.cmix_k_prune.mode {
+                        CmixKPruneMode::None => {}
+                        CmixKPruneMode::Int8Zero => {
+                            launch_cmix_k_prune_int8_zero_buf_into(
+                                client, xk_target, xk_buf_len, d,
+                            );
+                            kernel_launches += 1;
+                        }
+                        CmixKPruneMode::Teal => {
+                            let n_zero =
+                                ((self.cmix_k_prune.sparsity as f64) * (d as f64)).floor() as usize;
+                            if n_zero > 0 {
+                                launch_cmix_k_prune_topk_buf_into(
+                                    client,
+                                    xk_target,
+                                    xk_buf_len,
+                                    sc.dummy_ro_f32.clone(),
+                                    1,
+                                    d,
+                                    n_zero,
+                                    false,
+                                );
+                                kernel_launches += 1;
+                            }
+                        }
+                        CmixKPruneMode::Wina => {
+                            let n_zero =
+                                ((self.cmix_k_prune.sparsity as f64) * (d as f64)).floor() as usize;
+                            if n_zero > 0 {
+                                launch_cmix_k_prune_topk_buf_into(
+                                    client,
+                                    xk_target,
+                                    xk_buf_len,
+                                    block.channel_mix.k_col_norms.clone(),
+                                    d,
+                                    d,
+                                    n_zero,
+                                    true,
+                                );
+                                kernel_launches += 1;
+                            }
+                        }
                     }
                 }
-            }
-            sync_and_split(t_cm_shift, &mut dispatch_us, &mut rwkv_decay_lif_us);
-
-            let t_cm_k = PROFILED.then(Instant::now);
-            launch_cont(
-                &block.channel_mix.k_proj,
-                sc.xk.clone(),
-                sc.k_ffn.clone(),
-                &sc.global_xq_i32,
-                &sc.global_xscale_f32,
-                &sc.dummy_ro_u32,
-            );
-            if let Some(t) = t_cm_k {
-                dispatch_us += t.elapsed().as_secs_f64() * 1e6;
-                let t_exec = Instant::now();
-                gpu_stream_sync(client, sc.dummy_ro_u32.clone());
-                let k_exec = t_exec.elapsed().as_secs_f64() * 1e6;
-                cmix_k_proj_us += k_exec;
-                int8_bitlinear_us += k_exec;
+                sync_and_split(t_cm_shift, &mut dispatch_us, &mut rwkv_decay_lif_us);
             }
 
-            let t_cm_r = PROFILED.then(Instant::now);
-            launch_cont(
-                &block.channel_mix.r_proj,
-                sc.xr.clone(),
-                sc.r_ch.clone(),
-                &sc.global_xq_i32,
-                &sc.global_xscale_f32,
-                &sc.dummy_ro_u32,
-            );
-            sync_and_split(t_cm_r, &mut dispatch_us, &mut int8_bitlinear_us);
+            if let Some(kr) = &block.channel_mix.kr_fused {
+                // Phase 2 Fusion B: Fused ChannelMix k_proj + r_proj in 1 launch (0 idle cubes!)
+                let t_cm_kr = PROFILED.then(Instant::now);
+                launch_int8_bitlinear_kr_fused_into(
+                    client,
+                    sc.x_kr.clone(),
+                    kr.packed_weights_kr.clone(),
+                    sc.k_ffn.clone(),
+                    sc.max_d_ffn,
+                    sc.r_ch.clone(),
+                    d,
+                    kr.d_ffn,
+                    kr.in_words_per_out,
+                    kr.gamma_k,
+                    kr.gamma_r,
+                );
+                kernel_launches += 1;
+                if let Some(t) = t_cm_kr {
+                    dispatch_us += t.elapsed().as_secs_f64() * 1e6;
+                    let t_exec = Instant::now();
+                    gpu_stream_sync(client, sc.dummy_ro_u32.clone());
+                    let kr_exec = t_exec.elapsed().as_secs_f64() * 1e6;
+                    int8_bitlinear_us += kr_exec;
+                    let k_share = (kr.d_ffn as f64) / ((kr.d_ffn + d) as f64);
+                    cmix_k_proj_us += kr_exec * k_share;
+                }
+            } else {
+                let t_cm_k = PROFILED.then(Instant::now);
+                launch_cont(
+                    &block.channel_mix.k_proj,
+                    sc.xk.clone(),
+                    sc.k_ffn.clone(),
+                    &sc.global_xq_i32,
+                    &sc.global_xscale_f32,
+                    &sc.dummy_ro_u32,
+                    &mut kernel_launches,
+                );
+                if let Some(t) = t_cm_k {
+                    dispatch_us += t.elapsed().as_secs_f64() * 1e6;
+                    let t_exec = Instant::now();
+                    gpu_stream_sync(client, sc.dummy_ro_u32.clone());
+                    let k_exec = t_exec.elapsed().as_secs_f64() * 1e6;
+                    cmix_k_proj_us += k_exec;
+                    int8_bitlinear_us += k_exec;
+                }
+
+                let t_cm_r = PROFILED.then(Instant::now);
+                launch_cont(
+                    &block.channel_mix.r_proj,
+                    sc.xr.clone(),
+                    sc.r_ch.clone(),
+                    &sc.global_xq_i32,
+                    &sc.global_xscale_f32,
+                    &sc.dummy_ro_u32,
+                    &mut kernel_launches,
+                );
+                sync_and_split(t_cm_r, &mut dispatch_us, &mut int8_bitlinear_us);
+            }
 
             let t_cm_lif = PROFILED.then(Instant::now);
             let d_ffn = lay.chan_d_ffn;
@@ -2501,6 +3033,7 @@ impl FastGpuSpikingRwkv {
                 cm_act_mode,
                 true,
             );
+            kernel_launches += 1;
             sync_and_split(t_cm_lif, &mut dispatch_us, &mut rwkv_decay_lif_us);
 
             match &block.channel_mix.v_proj {
@@ -2511,26 +3044,88 @@ impl FastGpuSpikingRwkv {
                     gamma,
                     packed_col_major,
                 } => {
-                    // Fused SpikeBitLinear + Sigmoid Gate + Residual Add (saves 1 launch/layer!)
                     let t_cm_spk = PROFILED.then(Instant::now);
-                    launch_spike_bitlinear_gated_residual_into(
-                        client,
-                        sc.active_idx_and_counts.clone(),
-                        sc.idx_buf_len,
-                        sc.active_val.clone(),
-                        sc.val_buf_len,
-                        packed_col_major.clone(),
-                        sc.r_ch.clone(),
-                        d,
-                        sc.x.clone(),
-                        *d_in,
-                        *d_out,
-                        *out_words_per_in,
-                        0,
-                        idx_offset,
-                        0,
-                        *gamma,
-                    );
+                    if layer_idx + 1 < n_layers
+                        && let Some(next_block) = hw.blocks.get(layer_idx + 1)
+                        && let Some(next_lay) = self.state_layouts.get(layer_idx + 1)
+                        && next_block.time_mix.rkv_fused.is_some()
+                        && let Some(next_tm_lora) = &next_block.time_mix.tm_lora_packed
+                        && next_tm_lora.can_fuse_after_vproj
+                    {
+                        // Phase 2 Fusion: ChannelMix v_proj + Gate + Residual + NEXT ln1/shift/LoRA!
+                        launch_spike_bitlinear_gated_residual_and_ln_tmix_shift_lora_into(
+                            client,
+                            sc.active_idx_and_counts.clone(),
+                            sc.idx_buf_len,
+                            sc.active_val.clone(),
+                            sc.val_buf_len,
+                            packed_col_major.clone(),
+                            sc.r_ch.clone(),
+                            sc.x.clone(),
+                            next_tm_lora.tm_and_lora_params.clone(),
+                            next_tm_lora.tm_and_lora_params_len,
+                            state_handle.clone(),
+                            self.state_flat_len,
+                            sc.x_rkv_and_dw.clone(),
+                            sc.x_rkv_and_dw_len,
+                            *d_in,
+                            *d_out,
+                            next_tm_lora.rank,
+                            *out_words_per_in,
+                            0,
+                            idx_offset,
+                            next_lay.time_prev_x_off,
+                            *gamma,
+                            next_block.time_mix.ln1_eps,
+                            next_block.time_mix.dynamic_decay.is_some(),
+                            next_tm_lora.has_b1,
+                            next_tm_lora.has_b2,
+                        );
+                        tm_shift_prepared = true;
+                        tm_dw_in_packed = true;
+                    } else if layer_idx + 1 == n_layers && d <= MAX_SHARED_FAST_DIM {
+                        // Phase 2 Fusion: Last-layer ChannelMix v_proj + Gate + Residual + final ln_out!
+                        launch_spike_bitlinear_gated_residual_and_ln_out_into(
+                            client,
+                            sc.active_idx_and_counts.clone(),
+                            sc.idx_buf_len,
+                            sc.active_val.clone(),
+                            sc.val_buf_len,
+                            packed_col_major.clone(),
+                            sc.r_ch.clone(),
+                            sc.x.clone(),
+                            hw.ln_out_params_1d.clone(),
+                            sc.h_norm.clone(),
+                            *d_in,
+                            *d_out,
+                            *out_words_per_in,
+                            0,
+                            idx_offset,
+                            *gamma,
+                            hw.ln_out_eps,
+                        );
+                        ln_out_prepared = true;
+                    } else {
+                        launch_spike_bitlinear_gated_residual_into(
+                            client,
+                            sc.active_idx_and_counts.clone(),
+                            sc.idx_buf_len,
+                            sc.active_val.clone(),
+                            sc.val_buf_len,
+                            packed_col_major.clone(),
+                            sc.r_ch.clone(),
+                            d,
+                            sc.x.clone(),
+                            *d_in,
+                            *d_out,
+                            *out_words_per_in,
+                            0,
+                            idx_offset,
+                            0,
+                            *gamma,
+                        );
+                    }
+                    kernel_launches += 1;
                     sync_and_split(t_cm_spk, &mut dispatch_us, &mut spike_bitlinear_us);
                 }
                 HwSpikeProj::Int8Bit2 {
@@ -2552,6 +3147,7 @@ impl FastGpuSpikingRwkv {
                         *in_words_per_out,
                         *gamma,
                     );
+                    kernel_launches += int8_bitlinear_launch_count(*d_in);
                     sync_and_split(t_cm_v, &mut dispatch_us, &mut int8_bitlinear_us);
 
                     let t_cm_gate = PROFILED.then(Instant::now);
@@ -2562,6 +3158,7 @@ impl FastGpuSpikingRwkv {
                         sc.x.clone(),
                         d,
                     );
+                    kernel_launches += 1;
                     sync_and_split(t_cm_gate, &mut dispatch_us, &mut rwkv_decay_lif_us);
                 }
                 HwSpikeProj::Dense(lin) => {
@@ -2584,6 +3181,7 @@ impl FastGpuSpikingRwkv {
                         true,
                         false,
                     );
+                    kernel_launches += 1;
                     sync_and_split(t_cm_spk, &mut dispatch_us, &mut spike_bitlinear_us);
 
                     let t_cm_gate = PROFILED.then(Instant::now);
@@ -2594,21 +3192,25 @@ impl FastGpuSpikingRwkv {
                         sc.x.clone(),
                         d,
                     );
+                    kernel_launches += 1;
                     sync_and_split(t_cm_gate, &mut dispatch_us, &mut rwkv_decay_lif_us);
                 }
             }
         }
 
-        // 2. Final LayerNorm + LM Head + append per-layer spike counters into `logits_and_meta[vocab_size..]`
+        // 2. Final LayerNorm (if not fused into final v_proj) + LM Head (with inline per-layer spike meta!)
         let t_lm = PROFILED.then(Instant::now);
-        launch_layer_norm_1d_into(
-            client,
-            sc.x.clone(),
-            hw.ln_out_params_1d.clone(),
-            sc.h_norm.clone(),
-            d,
-            hw.ln_out_eps,
-        );
+        if !ln_out_prepared {
+            launch_layer_norm_1d_into(
+                client,
+                sc.x.clone(),
+                hw.ln_out_params_1d.clone(),
+                sc.h_norm.clone(),
+                d,
+                hw.ln_out_eps,
+            );
+            kernel_launches += 1;
+        }
         match &hw.lm_head {
             HwLmHead::Fp32 {
                 weights,
@@ -2617,7 +3219,7 @@ impl FastGpuSpikingRwkv {
                 has_bias,
                 col_major_by_in,
             } => {
-                launch_lm_head_fp32_gemv_into(
+                launch_lm_head_fp32_gemv_with_meta_into(
                     client,
                     sc.h_norm.clone(),
                     weights.clone(),
@@ -2627,7 +3229,8 @@ impl FastGpuSpikingRwkv {
                     sc.active_idx_and_counts.clone(),
                     sc.idx_buf_len,
                     1,
-                    false,
+                    n_layers,
+                    true,
                     sc.logits_and_meta.clone(),
                     sc.logits_and_meta_len,
                     d,
@@ -2635,6 +3238,7 @@ impl FastGpuSpikingRwkv {
                     *col_major_by_in,
                     false,
                 );
+                kernel_launches += 1;
             }
             HwLmHead::Int8 {
                 weights_packed_col,
@@ -2644,7 +3248,7 @@ impl FastGpuSpikingRwkv {
                 has_bias,
                 d_words4,
             } => {
-                launch_lm_head_int8_gemv_into(
+                launch_lm_head_int8_gemv_with_meta_into(
                     client,
                     sc.h_norm.clone(),
                     weights_packed_col.clone(),
@@ -2655,7 +3259,8 @@ impl FastGpuSpikingRwkv {
                     sc.active_idx_and_counts.clone(),
                     sc.idx_buf_len,
                     1,
-                    false,
+                    n_layers,
+                    true,
                     sc.logits_and_meta.clone(),
                     sc.logits_and_meta_len,
                     Some((sc.global_xq_i32.clone(), sc.global_xscale_f32.clone())),
@@ -2663,20 +3268,16 @@ impl FastGpuSpikingRwkv {
                     d,
                     *d_words4,
                 );
+                kernel_launches += if d_words4 * 4 <= MAX_SHARED_FAST_DIM {
+                    1
+                } else {
+                    2
+                };
             }
         }
-        launch_append_layer_spike_meta(
-            client,
-            sc.active_idx_and_counts.clone(),
-            sc.idx_buf_len,
-            sc.logits_and_meta.clone(),
-            sc.logits_and_meta_len,
-            1,
-            vocab_size,
-            n_layers,
-        );
         let mut lm_head_us = 0.0_f64;
         sync_and_split(t_lm, &mut dispatch_us, &mut lm_head_us);
+        debug_assert_eq!(kernel_launches, self.estimated_kernel_launches_per_token());
 
         // 3. ONE single host readback of `[vocab_size + n_layers]` floats (logits + per-layer active spikes)
         let t_sync = PROFILED.then(Instant::now);
@@ -2718,7 +3319,7 @@ impl FastGpuSpikingRwkv {
                 avg_fire_rate,
                 self.lm_head_int8,
             );
-            acc.record_step_detailed(
+            acc.record_step_with_launches(
                 dispatch_us,
                 spike_bitlinear_us,
                 int8_bitlinear_us,
@@ -2730,6 +3331,7 @@ impl FastGpuSpikingRwkv {
                 step_bytes,
                 step_read_bytes,
                 &layer_fire_rates,
+                kernel_launches,
             );
         }
 
@@ -3142,7 +3744,7 @@ impl FastGpuSpikingRwkv {
                 avg_fire_rate,
                 self.lm_head_int8,
             );
-            acc.record_step_detailed(
+            acc.record_step_with_launches(
                 0.0,
                 spike_bitlinear_us,
                 int8_bitlinear_us,
@@ -3154,6 +3756,7 @@ impl FastGpuSpikingRwkv {
                 step_bytes,
                 step_read_bytes,
                 &layer_fire_rates,
+                self.estimated_kernel_launches_per_token(),
             );
         }
 
@@ -3629,6 +4232,158 @@ mod tests {
             assert_eq!(parsed.d2h_sync_us, 0.0);
             assert!(!parsed.lm_head_is_int8);
             assert!(parsed.layer_fire_rates.is_empty());
+            assert_eq!(parsed.kernel_launches, 0);
+        }
+    }
+
+    #[test]
+    fn phase2_kernel_launch_reduction_500m_3b_and_all_modes() {
+        let no_prune = CmixKPruneConfig::default();
+
+        // 1. 500M TerSpike v2 (22 layers, d=1280, d_ffn=5120, dynamic decay rank 64)
+        //    Original: 334/tok (15/layer) -> Phase 1: 224/tok (10/layer) -> Phase 2: 134/tok (6/layer)!
+        let cfg_500m = ModelPreset::P500m.to_config();
+        let launches_500m_fp32 =
+            estimate_gpu_fast_kernel_launches_per_token(&cfg_500m, false, no_prune);
+        let launches_500m_int8 =
+            estimate_gpu_fast_kernel_launches_per_token(&cfg_500m, true, no_prune);
+        assert_eq!(launches_500m_fp32, 1 + 22 * 6 + 1);
+        assert_eq!(launches_500m_int8, 1 + 22 * 6 + 1);
+        assert_eq!(launches_500m_int8, 134);
+        assert!(launches_500m_int8 < 160, "500M launches {launches_500m_int8} must drop well below 223 baseline");
+        let per_layer_500m = (launches_500m_int8 as f64) / (cfg_500m.n_layers as f64);
+        assert!(
+            per_layer_500m <= 7.0,
+            "500M amortized launches/layer {per_layer_500m:.2} > 7.0"
+        );
+
+        // Static decay 500M also achieves exact 6 launches/layer (134/tok)
+        let cfg_500m_static = cfg_500m.clone().with_dynamic_decay(false);
+        assert_eq!(
+            estimate_gpu_fast_kernel_launches_per_token(&cfg_500m_static, true, no_prune),
+            134
+        );
+
+        // With CmixKPruneConfig enabled (+1 mask launch/layer -> 7/layer = 156/tok)
+        let prune_teal = CmixKPruneConfig {
+            mode: CmixKPruneMode::Teal,
+            sparsity: 0.5,
+        };
+        assert_eq!(
+            estimate_gpu_fast_kernel_launches_per_token(&cfg_500m, true, prune_teal),
+            134 + cfg_500m.n_layers
+        );
+
+        // 2. 3B TerSpike v2 (n_layers=34, d=2560, dynamic decay rank 64) -> 1 + 34*6 + 1 = 206/tok!
+        let cfg_3b = ModelPreset::P3b.to_config();
+        let launches_3b = estimate_gpu_fast_kernel_launches_per_token(&cfg_3b, true, no_prune);
+        assert_eq!(launches_3b, 1 + cfg_3b.n_layers * 6 + 1);
+        assert!((launches_3b as f64) / (cfg_3b.n_layers as f64) <= 7.0);
+
+        // 3. Small dynamic-decay model profiled end-to-end verifies GpuStepProfile.kernel_launches
+        //    + format_table() output + serde roundtrip!
+        let small_cfg = SpikingRwkvConfig::new(128, 64, 4)
+            .with_ffn_mult(4)
+            .with_lif(LifConfig::default().with_max_spike_level(2))
+            .with_bitlinear_all(true)
+            .with_dynamic_decay(true)
+            .with_decay_lora_rank(16)
+            .with_tie_embeddings(true);
+        let model = deterministic_model(&small_cfg, 0x7701);
+        let packed = model.into_packed_inference();
+        let engine = FastGpuSpikingRwkv::from_packed_cpu_sim(&packed, true);
+        let expected_small = 1 + 4 * 6 + 1;
+        assert_eq!(engine.estimated_kernel_launches_per_token(), expected_small);
+
+        let mut st = engine.init_state();
+        let mut acc = GpuProfileAccumulator::new(0);
+        for step in 0..4 {
+            let _ = engine.forward_step_profiled((step * 7 + 1) % 128, &mut st, Some(&mut acc));
+        }
+        let mean = acc.mean_profile();
+        assert_eq!(mean.kernel_launches, expected_small);
+        assert!((mean.kernel_launches as f64) / (small_cfg.n_layers as f64) <= 7.0);
+        let table = acc.format_table(engine.backend_label(), engine.mode_label());
+        assert!(table.contains("Kernel Launches"));
+        assert!(table.contains(&format!("{expected_small} launches/tok")));
+        let json = serde_json::to_string(&mean).expect("serialize profile with kernel_launches");
+        let parsed: GpuStepProfile =
+            serde_json::from_str(&json).expect("deserialize profile with kernel_launches");
+        assert_eq!(parsed.kernel_launches, expected_small);
+    }
+
+    #[test]
+    fn phase2_parity_no_spike_ternary_variable_dffn_and_cmix_k_prune() {
+        // 1. --no-spike-ternary with variable d_ffn_per_layer
+        let cfg_nst = SpikingRwkvConfig::new(128, 64, 3)
+            .with_ffn_mult(4)
+            .with_d_ffn_per_layer(vec![192, 128, 256])
+            .with_bitlinear_all(true)
+            .with_no_spike_ternary(true)
+            .with_dynamic_decay(true)
+            .with_decay_lora_rank(16)
+            .with_tie_embeddings(true);
+        let model_nst = deterministic_model(&cfg_nst, 0x8801);
+        let packed_nst = model_nst.into_packed_inference();
+        let gpu_nst = FastGpuSpikingRwkv::from_packed(&packed_nst, false);
+        let mut st_ref = packed_nst.init_packed_state();
+        let mut st_gpu = gpu_nst.init_state();
+        let mut max_diff = 0.0_f32;
+        for step in 0..16 {
+            let tok = (step * 13 + 3) % cfg_nst.vocab_size;
+            let (l_ref, _) = packed_nst.forward_step_packed(tok, &mut st_ref);
+            let (l_gpu, _) = gpu_nst.forward_step(tok, &mut st_gpu);
+            max_diff = max_diff.max(max_abs_diff(&l_ref, &l_gpu));
+            assert_eq!(argmax(&l_ref), argmax(&l_gpu));
+        }
+        assert!(max_diff < 1e-4, "no_spike_ternary max_diff={max_diff:.6e}");
+
+        // 2. Variable d_ffn_per_layer + ISN D=2 + CmixKPruneConfig (Int8Zero, Teal, Wina)
+        let cfg_var = SpikingRwkvConfig::new(128, 64, 3)
+            .with_ffn_mult(4)
+            .with_d_ffn_per_layer(vec![160, 224, 128])
+            .with_lif(LifConfig::default().with_max_spike_level(2))
+            .with_bitlinear_all(true)
+            .with_dynamic_decay(true)
+            .with_decay_lora_rank(16)
+            .with_tie_embeddings(true);
+        let model_var = deterministic_model(&cfg_var, 0x8802);
+        let mut packed_var = model_var.into_packed_inference();
+
+        for prune_cfg in [
+            CmixKPruneConfig {
+                mode: CmixKPruneMode::Int8Zero,
+                sparsity: 0.0,
+            },
+            CmixKPruneConfig {
+                mode: CmixKPruneMode::Teal,
+                sparsity: 0.5,
+            },
+            CmixKPruneConfig {
+                mode: CmixKPruneMode::Wina,
+                sparsity: 0.5,
+            },
+        ] {
+            packed_var.set_cmix_k_prune_config(prune_cfg);
+            let gpu_var = FastGpuSpikingRwkv::from_packed(&packed_var, false);
+            assert_eq!(gpu_var.cmix_k_prune_config(), prune_cfg);
+            assert_eq!(
+                gpu_var.estimated_kernel_launches_per_token(),
+                1 + 3 * 7 + 1
+            );
+
+            let mut st_r = packed_var.init_packed_state();
+            let mut st_g = gpu_var.init_state();
+            let mut md = 0.0_f32;
+            for step in 0..16 {
+                let tok = (step * 11 + 5) % cfg_var.vocab_size;
+                let (lr, fr) = packed_var.forward_step_packed(tok, &mut st_r);
+                let (lg, fg) = gpu_var.forward_step(tok, &mut st_g);
+                assert!((fr - fg).abs() <= 1e-6);
+                md = md.max(max_abs_diff(&lr, &lg));
+                assert_eq!(argmax(&lr), argmax(&lg));
+            }
+            assert!(md < 1e-4, "prune {:?} max_diff={md:.6e}", prune_cfg.mode);
         }
     }
 }
