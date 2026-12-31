@@ -11,6 +11,7 @@ End-to-end production runbooks for **Zero-From-Scratch Pretraining**, **Spot-Res
 | `colab/eval_scaled_model.sh` | Single-command post-training pipeline (`best.safetensors` → `.snnp` size verification → `--verify-packed` numerical parity → `--diagnose-decay` → 3 deterministic `--auto-salience --show-salience` probes) + `--dry-run` |
 | `colab/terspike_browser_smoke.ipynb` | **1-Click Browser Colab Auto-Smoke & Auto-Disconnect**: auto-detects GPU (`A100/H100/G4 -> 3b`, `L4/A100-40G -> 500m`), downloads private HF source & 5B corpus in parallel with CUDA build (with Drive SHA-256 binary cache), runs `--dry-run-vram` + smoke benchmark + 2s VRAM trace + OOM fallback, syncs checkpoints & logs to HF Private, verifies roundtrip `--resume --bf16`, and calls `google.colab.runtime.unassign()` for **zero idle CU burn** |
 | `colab/terspike_p0_ablation_105m.ipynb` | **Lane B-1 P0 105.9M 3-Way Ablation (L4 / A100)**: turnkey 8-cell notebook executing [`scripts/run_p0_ablation_105m.sh`](../scripts/run_p0_ablation_105m.sh) (`--dense-rwkv` vs `--no-spike-ternary` vs standard TerSpike, anchored to commit `7c64369`) with VRAM-tier auto-tuning (`32,768 tok/step`), `--dry-run-vram` pre-flight, `nvidia-smi` wattage telemetry, automated P0 Go/No-Go gate evaluation, Private HF / Drive artifact upload, and CU-safe runtime disconnect |
+| `colab/terspike_rwkv7_convert.ipynb` | **High-RAM CPU 1-Click RWKV-7 2.9B → `SNNP0003` Stage 1 / Stage 2 Converter**: zero-GPU-CU Colab High-RAM CPU notebook that builds `snn-cli` (`--features cpu`), fetches the latest official `BlinkDL/rwkv7-g1` 2.9B `.pth` & World vocabulary (`rwkv_vocab_v20230424.txt`), converts `.pth` → `.safetensors` via [`scripts/rwkv7_pth_to_safetensors.py`](../scripts/rwkv7_pth_to_safetensors.py), runs streaming PTQ Stage 1 (`ffn-ternary`) and Stage 2 (`full-ternary --fallback-cos-sim 0.96`), benchmarks Japanese/Rust `infer-rwkv7` generation, optionally uploads artifacts to Private HF, and disconnects cleanly |
 | `colab/terspike_colab_train.ipynb` | 7-stage Colab notebook integrating GPU auto-detect, Drive binary cache, `--dry-run-vram` sweep, `v3_pretrain_5b_u16.bin` / `v3_val_u16.bin` staging, `run_500m.sh` / `run_3b_a100_80g.sh`, `sync_ckpt.sh`, and `eval_scaled_model.sh` |
 | `colab/prepare_corpus_v3.py` | Anti-Wikipedia-Bias streaming corpus builder emitting sharded `SNNT0002` (`u16` LE, 2 B/tok) `.bin` files with `manifest.json` resume and constant-RAM `--merge-shards` |
 | `colab/sync_ckpt.sh` | Crash-safe background checkpoint & log synchronizer (`cp -> .tmp -> mv`) mirroring local SSD checkpoints (`config.json`, `latest.safetensors`, `best.safetensors`, `trainer_state.json`, `metrics.jsonl`, logs) to Google Drive |
@@ -51,6 +52,21 @@ Turnkey Google Colab **L4 (24 GB)** / **A100 (40/80 GB)** notebook executing [`s
 - **VRAM-Tier Auto-Tuning** (constant `32,768 tok/step` across tiers): L4 24GB (`bs=8, ga=4`), A100 40GB (`bs=16, ga=2`), A100 80GB (`bs=32, ga=1`); set `QUICK_SMOKE = True` in Cell 2 for a fast `200`-step smoke check before the full `2000`-step run.
 - **Automated P0 Go/No-Go Gate Evaluator (Cell 7)**: Parses `p0_ablation_105m_summary.json` and evaluates `PPL <= +5.0%` vs `1_dense_rwkv`, pure-model `task success >= -2.0 pt` vs `2_no_spike_ternary`, and energy advantage (`J/tok` ratio + `eff_ops < 10%`).
 - **Safe Artifact Upload & CU Protection (Cell 8)**: Uploads `p0_ablation_105m_summary.md`, `p0_ablation_105m_summary.json`, `p0_gate_verdict.json`, per-arm metrics, and `.snnp` files to Private HF (`<your-org>/terspike-v2-p0-ablation-105m`) or Google Drive, with a built-in `disconnect_colab_runtime()` helper (and optional `AUTO_UNASSIGN_ON_FINISH = True`). Record completed runs using [EXPERIMENT_LOG_TEMPLATE.md](../docs/reports/EXPERIMENT_LOG_TEMPLATE.md).
+
+---
+
+## High-RAM CPU 1-Click RWKV-7 2.9B → `SNNP0003` Conversion (`colab/terspike_rwkv7_convert.ipynb`)
+
+Zero-GPU-CU Google Colab **High-RAM CPU** (`~51 GB RAM`) notebook for converting an official pretrained **RWKV-7 2.9B** (`L=32, D=2560`) checkpoint into TerSpike **`SNNP0003`** and comparing **Stage 1 vs Stage 2** live on CPU:
+
+1. **Runtime**: Select **Runtime → Change runtime type → CPU** with **High-RAM ON** (no GPU needed; `convert-rwkv7` and `infer-rwkv7` use multi-threaded pure Rust CPU execution).
+2. **Pipeline**:
+   - **Cell 2**: Configuration (`HF_NAMESPACE`, `SPIKE_MODE = "isn2"`, `FALLBACK_COS_SIM = 0.96`, `CALIB_SAMPLES = 8`, `CALIB_SEQ_LEN = 128`, `RUN_STAGE1`, `RUN_STAGE2`) + `disconnect_colab_runtime()` CU-safety helper.
+   - **Cell 3**: Installs Rust toolchain, clones `TT0518/terspike`, and builds `snn-cli` (`--no-default-features --features cpu --release`).
+   - **Cell 4**: Auto-discovers the latest `2.9b` `.pth` in `BlinkDL/rwkv7-g1`, downloads the official World vocabulary (`rwkv_vocab_v20230424.txt`), and generates a mixed Japanese / Rust / Math calibration JSONL.
+   - **Cell 5**: Streams `.pth` → `.safetensors` via [`scripts/rwkv7_pth_to_safetensors.py`](../scripts/rwkv7_pth_to_safetensors.py) and deletes the raw `.pth` to reclaim disk space.
+   - **Cell 6**: Runs **Stage 1 (`--quant-scope ffn-ternary`)** and **Stage 2 (`--quant-scope full-ternary --fallback-cos-sim 0.96`)**, prints a side-by-side summary (`.snnp` size, `O(1)` state bytes, layer cosine similarity, INT8 fallback count, decode `tok/s`), and generates Japanese + Rust samples via `infer-rwkv7`.
+   - **Cell 7**: Optional Private HF upload (`<your-org>/terspike-v2-rwkv7-2.9b-snnp`) + `disconnect_colab_runtime()`.
 
 ---
 
