@@ -1,0 +1,1167 @@
+//! CLI subcommands for RWKV-7 Ternary-Spike PTQ conversion (`convert-rwkv7`) and
+//! `SNNP0003` CPU inference (`infer-rwkv7`).
+//!
+//! Invoked via top-level subcommand dispatch in `main.rs` before `CliArgs::parse()` so
+//! all existing flat-flag `snn-cli` invocations remain 100% backward-compatible:
+//! - `snn-cli convert-rwkv7 --input <safetensors> --output <snnp> [options]`
+//! - `snn-cli infer-rwkv7 --snnp <snnp> [options]`
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::Parser;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use serde::{Deserialize, Serialize};
+use snn_kernels::cpu_fast::default_cpu_threads;
+use snn_model::rwkv7_engine::{Rwkv7InferenceEngine, Rwkv7StepMetrics};
+use snn_model::rwkv7_format::{Rwkv7QuantScope, Rwkv7SpikeMode};
+use snn_model::rwkv7_ptq::{
+    LazySafetensorsReader, Rwkv7ConvertConfig, Rwkv7ConvertReport, Rwkv7Converter,
+};
+
+use crate::CliArgs;
+
+/// CLI arguments for `snn-cli convert-rwkv7`.
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "snn-cli convert-rwkv7",
+    about = "Convert an RWKV-7 .safetensors checkpoint into an SNNP0003 Ternary-Spike .snnp file"
+)]
+pub struct ConvertRwkv7Args {
+    /// Input RWKV-7 `.safetensors` checkpoint path.
+    #[arg(long)]
+    pub input: PathBuf,
+
+    /// Calibration dataset path (`.jsonl` with `text`/`prompt`/`content` keys, or plain `.txt`).
+    /// When omitted, uses deterministic synthetic calibration sequences.
+    #[arg(long)]
+    pub calib_data: Option<PathBuf>,
+
+    /// Number of calibration sequences to sample (default `128`).
+    #[arg(long, default_value_t = 128)]
+    pub calib_samples: usize,
+
+    /// Maximum sequence length in tokens per calibration sequence (default `512`).
+    #[arg(long, default_value_t = 512)]
+    pub calib_seq_len: usize,
+
+    /// Quantization scope: `ffn-ternary` (Stage 1), `full-ternary` (Stage 2), or `hybrid`.
+    #[arg(long, default_value = "ffn-ternary")]
+    pub quant_scope: String,
+
+    /// Optional half-open layer range `<start>..<end>` (e.g. `2..30`) for `hybrid` scope
+    /// specifying which layers attempt Attention ternary quantization.
+    #[arg(long)]
+    pub att_ternary_layers: Option<String>,
+
+    /// Minimum Attention output cosine similarity threshold before auto-falling back to INT8
+    /// in `full-ternary` / `hybrid` mode (default `0.96`; `0.0` disables fallback).
+    #[arg(long, default_value_t = 0.96)]
+    pub fallback_cos_sim: f32,
+
+    /// FFN spike activation mode: `isn2`, `bipolar`, or `relu2` (default `isn2`).
+    #[arg(long, default_value = "isn2")]
+    pub spike_mode: String,
+
+    /// SmoothQuant channel-scaling migration strength `alpha` in `[0.0, 1.0]` (default `0.5`).
+    #[arg(long, default_value_t = 0.5)]
+    pub smooth_alpha: f32,
+
+    /// Block-wise Walsh-Hadamard rotation size (`0` = disabled, `64`, or `128`).
+    #[arg(long, default_value_t = 0)]
+    pub hadamard_block_size: usize,
+
+    /// Quantize `head.weight` (LM head) to symmetric per-row INT8 (default `true`;
+    /// pass `--no-lm-head-int8` or `--lm-head-int8=false` to keep FP32).
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        overrides_with = "no_lm_head_int8"
+    )]
+    pub lm_head_int8: bool,
+
+    /// Disable per-row INT8 quantization for `head.weight` (keep FP32).
+    #[arg(long, default_value_t = false, overrides_with = "lm_head_int8")]
+    pub no_lm_head_int8: bool,
+
+    /// Worker thread count (default: auto-detected CPU threads).
+    #[arg(long)]
+    pub threads: Option<usize>,
+
+    /// Output `SNNP0003` `.snnp` path.
+    #[arg(long)]
+    pub output: PathBuf,
+
+    /// Optional JSON output path for pretty-printed `Rwkv7ConvertReport`.
+    #[arg(long)]
+    pub report: Option<PathBuf>,
+
+    /// Optional directory to export calibrated FP32 latent weights for QAT/fine-tuning.
+    #[arg(long)]
+    pub export_latent_ckpt: Option<PathBuf>,
+
+    /// Optional RWKV World vocabulary file (`rwkv_vocab_v20230424.json` or `.txt`).
+    /// Falls back cleanly to UTF-8 byte / modulo-`vocab_size` tokenization when omitted.
+    #[arg(long)]
+    pub vocab: Option<PathBuf>,
+}
+
+impl ConvertRwkv7Args {
+    /// Effective `--lm-head-int8` boolean taking `--no-lm-head-int8` into account.
+    pub fn lm_head_int8_enabled(&self) -> bool {
+        self.lm_head_int8 && !self.no_lm_head_int8
+    }
+
+    /// Effective CPU worker thread count.
+    pub fn resolved_threads(&self) -> usize {
+        self.threads.unwrap_or_else(default_cpu_threads).max(1)
+    }
+}
+
+/// CLI arguments for `snn-cli infer-rwkv7`.
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "snn-cli infer-rwkv7",
+    about = "Run O(1)-state CPU inference on an SNNP0003 RWKV-7 Ternary-Spike checkpoint"
+)]
+pub struct InferRwkv7Args {
+    /// Path to `SNNP0003` `.snnp` checkpoint.
+    #[arg(long)]
+    pub snnp: PathBuf,
+
+    /// Optional RWKV World vocabulary file (`rwkv_vocab_v20230424.json` or `.txt`).
+    #[arg(long)]
+    pub vocab: Option<PathBuf>,
+
+    /// Prompt text to condition generation on (default `"Hello"`).
+    #[arg(long, default_value = "Hello")]
+    pub prompt: String,
+
+    /// Maximum number of tokens to generate (default `64`).
+    #[arg(long, default_value_t = 64)]
+    pub max_tokens: usize,
+
+    /// Sampling temperature (`0.0` = deterministic greedy argmax).
+    #[arg(long, default_value_t = 0.0)]
+    pub temperature: f32,
+
+    /// Top-k cutoff when `temperature > 0.0` (`0` = disabled, default `40`).
+    #[arg(long, default_value_t = 40)]
+    pub top_k: usize,
+
+    /// Deterministic RNG seed (default `42`).
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+
+    /// Worker thread count (default: auto-detected CPU threads).
+    #[arg(long)]
+    pub threads: Option<usize>,
+}
+
+impl InferRwkv7Args {
+    /// Effective CPU worker thread count.
+    pub fn resolved_threads(&self) -> usize {
+        self.threads.unwrap_or_else(default_cpu_threads).max(1)
+    }
+}
+
+/// Summary returned by [`run_infer_rwkv7`] for programmatic callers & tests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InferRwkv7Result {
+    pub prompt_tokens: Vec<usize>,
+    pub generated_tokens: Vec<usize>,
+    pub generated_text: String,
+    pub tok_per_sec: f64,
+    pub fire_rate: f32,
+    pub w_zero: f32,
+    pub eff_ops: f32,
+    pub state_bytes_fp32: usize,
+    pub state_bytes_fp16: usize,
+    pub nan_count: usize,
+}
+
+/// Parse `<start>..<end>` layer range (e.g. `2..30`).
+pub fn parse_layer_range(spec: &str) -> Result<(usize, usize)> {
+    let trimmed = spec.trim();
+    let (start_s, end_s) = trimmed
+        .split_once("..")
+        .ok_or_else(|| anyhow!("invalid --att-ternary-layers '{spec}': expected '<start>..<end>' (e.g. '2..30')"))?;
+    let start: usize = start_s
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid start layer in --att-ternary-layers '{spec}'"))?;
+    let end: usize = end_s
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid end layer in --att-ternary-layers '{spec}'"))?;
+    if start >= end {
+        bail!(
+            "invalid --att-ternary-layers '{spec}': start ({start}) must be < end ({end})"
+        );
+    }
+    Ok((start, end))
+}
+
+/// Minimal byte-trie node for greedy longest-match RWKV World tokenization.
+#[derive(Default)]
+struct ByteTrieNode {
+    children: HashMap<u8, usize>,
+    token_id: Option<usize>,
+}
+
+/// RWKV World vocabulary tokenizer with clean UTF-8 byte fallback.
+pub struct RwkvWorldTokenizer {
+    vocab_size: usize,
+    id_to_bytes: HashMap<usize, Vec<u8>>,
+    trie: Vec<ByteTrieNode>,
+    is_byte_fallback: bool,
+    tokenizer_id: String,
+}
+
+impl RwkvWorldTokenizer {
+    /// Construct a UTF-8 byte / modulo-`vocab_size` fallback tokenizer.
+    pub fn byte_fallback(vocab_size: usize) -> Self {
+        Self {
+            vocab_size: vocab_size.max(1),
+            id_to_bytes: HashMap::new(),
+            trie: Vec::new(),
+            is_byte_fallback: true,
+            tokenizer_id: format!("utf8-byte-fallback(v={})", vocab_size.max(1)),
+        }
+    }
+
+    /// Load an RWKV World vocabulary from `.json` or `.txt`, or return byte fallback if `None`.
+    pub fn from_optional_path(path: Option<&Path>, vocab_size: usize) -> Result<Self> {
+        let Some(p) = path else {
+            return Ok(Self::byte_fallback(vocab_size));
+        };
+        let raw = fs::read_to_string(p)
+            .with_context(|| format!("failed to read vocab file '{}'", p.display()))?;
+        let mut id_to_bytes: HashMap<usize, Vec<u8>> = HashMap::new();
+
+        let is_json = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            || raw.trim_start().starts_with('{');
+
+        if is_json {
+            let val: serde_json::Value = serde_json::from_str(&raw)
+                .with_context(|| format!("failed to parse JSON vocab '{}'", p.display()))?;
+            // Support:
+            // 1) { "1": "a", "2": "b", ... } (id -> token)
+            // 2) { "a": 1, "b": 2, ... } (token -> id)
+            // 3) HuggingFace tokenizer.json { "model": { "vocab": { "tok": id } } }
+            if let Some(hf_vocab) = val
+                .get("model")
+                .and_then(|m| m.get("vocab"))
+                .and_then(|v| v.as_object())
+            {
+                for (tok, id_v) in hf_vocab {
+                    if let Some(id) = id_v.as_u64() {
+                        id_to_bytes.insert(id as usize, tok.as_bytes().to_vec());
+                    }
+                }
+            } else if let Some(obj) = val.as_object() {
+                for (k, v) in obj {
+                    if let (Ok(id), Some(tok_str)) = (k.parse::<usize>(), v.as_str()) {
+                        id_to_bytes.insert(id, tok_str.as_bytes().to_vec());
+                    } else if let Some(id) = v.as_u64() {
+                        id_to_bytes.insert(id as usize, k.as_bytes().to_vec());
+                    }
+                }
+            }
+        } else {
+            // Standard `rwkv_vocab_v20230424.txt` line format:
+            // `<id> <python-literal> <byte_len>`
+            for line in raw.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Some((id_str, rest)) = line.split_once(' ') else {
+                    continue;
+                };
+                let Ok(id) = id_str.parse::<usize>() else {
+                    continue;
+                };
+                let Some((lit_part, _len_part)) = rest.rsplit_once(' ') else {
+                    continue;
+                };
+                if let Some(bytes) = parse_python_vocab_literal(lit_part.trim()) {
+                    id_to_bytes.insert(id, bytes);
+                }
+            }
+        }
+
+        if id_to_bytes.is_empty() {
+            bail!(
+                "vocab file '{}' contained 0 parseable entries",
+                p.display()
+            );
+        }
+
+        let mut trie = vec![ByteTrieNode::default()];
+        for (&id, bytes) in &id_to_bytes {
+            if id >= vocab_size || bytes.is_empty() {
+                continue;
+            }
+            let mut node = 0usize;
+            for &b in bytes {
+                let next = if let Some(&existing) = trie[node].children.get(&b) {
+                    existing
+                } else {
+                    let new_idx = trie.len();
+                    trie.push(ByteTrieNode::default());
+                    trie[node].children.insert(b, new_idx);
+                    new_idx
+                };
+                node = next;
+            }
+            trie[node].token_id = Some(id);
+        }
+
+        let file_name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rwkv_world_vocab")
+            .to_string();
+
+        Ok(Self {
+            vocab_size: vocab_size.max(1),
+            id_to_bytes,
+            trie,
+            is_byte_fallback: false,
+            tokenizer_id: file_name,
+        })
+    }
+
+    pub fn tokenizer_id(&self) -> &str {
+        &self.tokenizer_id
+    }
+
+    pub fn encode(&self, text: &str) -> Vec<usize> {
+        let bytes = text.as_bytes();
+        if self.is_byte_fallback || self.trie.is_empty() {
+            return bytes
+                .iter()
+                .map(|&b| (b as usize) % self.vocab_size)
+                .collect();
+        }
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let mut node = 0usize;
+            let mut best_id: Option<usize> = None;
+            let mut best_end = i;
+            let mut j = i;
+            while j < bytes.len() {
+                if let Some(&next) = self.trie[node].children.get(&bytes[j]) {
+                    node = next;
+                    j += 1;
+                    if let Some(tid) = self.trie[node].token_id {
+                        best_id = Some(tid);
+                        best_end = j;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if let Some(tid) = best_id {
+                out.push(tid);
+                i = best_end;
+            } else {
+                out.push((bytes[i] as usize) % self.vocab_size);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    pub fn decode(&self, tokens: &[usize]) -> String {
+        if self.is_byte_fallback {
+            let bytes: Vec<u8> = tokens.iter().map(|&t| (t % 256) as u8).collect();
+            return String::from_utf8_lossy(&bytes).into_owned();
+        }
+        let mut buf = Vec::new();
+        for &t in tokens {
+            if let Some(bs) = self.id_to_bytes.get(&t) {
+                buf.extend_from_slice(bs);
+            } else {
+                buf.push((t % 256) as u8);
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+}
+
+/// Parse a simple Python string/bytes literal as found in `rwkv_vocab_v20230424.txt`.
+fn parse_python_vocab_literal(lit: &str) -> Option<Vec<u8>> {
+    let (is_bytes, inner_with_quotes) = if let Some(rest) = lit.strip_prefix('b') {
+        (true, rest)
+    } else {
+        (false, lit)
+    };
+    let quote = inner_with_quotes.chars().next()?;
+    if (quote != '\'' && quote != '"') || !inner_with_quotes.ends_with(quote) || inner_with_quotes.len() < 2 {
+        return None;
+    }
+    let body = &inner_with_quotes[1..inner_with_quotes.len() - 1];
+    let mut out = Vec::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            if is_bytes {
+                out.push(c as u8);
+            } else {
+                let mut utf8 = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
+            }
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push(b'\n'),
+            'r' => out.push(b'\r'),
+            't' => out.push(b'\t'),
+            '\\' => out.push(b'\\'),
+            '\'' => out.push(b'\''),
+            '"' => out.push(b'"'),
+            '0' => out.push(0),
+            'x' => {
+                let h1 = chars.next()?;
+                let h2 = chars.next()?;
+                let hex = format!("{h1}{h2}");
+                let val = u8::from_str_radix(&hex, 16).ok()?;
+                out.push(val);
+            }
+            'u' => {
+                let mut hex = String::with_capacity(4);
+                for _ in 0..4 {
+                    hex.push(chars.next()?);
+                }
+                let cp = u32::from_str_radix(&hex, 16).ok()?;
+                let ch = char::from_u32(cp)?;
+                let mut utf8 = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+            }
+            other => {
+                let mut utf8 = [0u8; 4];
+                out.extend_from_slice(other.encode_utf8(&mut utf8).as_bytes());
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Extract text from a JSONL line (supports `text`, `prompt`, `content` keys).
+fn extract_jsonl_text(line: &str) -> Result<Option<String>> {
+    let val: serde_json::Value = serde_json::from_str(line)
+        .with_context(|| "invalid JSON object in calibration .jsonl")?;
+    let Some(obj) = val.as_object() else {
+        return Ok(None);
+    };
+    for key in ["text", "prompt", "content"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str())
+            && !s.trim().is_empty()
+        {
+            return Ok(Some(s.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// Load calibration token sequences from `.jsonl` / `.txt` (or synthetic fallback when omitted).
+pub fn load_calib_sequences(
+    calib_path: Option<&Path>,
+    tokenizer: &RwkvWorldTokenizer,
+    calib_samples: usize,
+    calib_seq_len: usize,
+    vocab_size: usize,
+) -> Result<Vec<Vec<usize>>> {
+    if calib_samples == 0 {
+        bail!("--calib-samples must be >= 1");
+    }
+    if calib_seq_len < 2 {
+        bail!("--calib-seq-len must be >= 2");
+    }
+
+    let Some(path) = calib_path else {
+        let n_seqs = calib_samples.clamp(2, 16);
+        let seq_len = calib_seq_len.clamp(4, 32);
+        let mut seqs = Vec::with_capacity(n_seqs);
+        for s in 0..n_seqs {
+            let mut seq = Vec::with_capacity(seq_len);
+            for t in 0..seq_len {
+                let tok = (s * 31 + t * 7 + 32) % vocab_size.max(1);
+                seq.push(tok);
+            }
+            seqs.push(seq);
+        }
+        return Ok(seqs);
+    };
+
+    let file = File::open(path)
+        .with_context(|| format!("failed to open calibration file '{}'", path.display()))?;
+    let reader = BufReader::new(file);
+    let is_jsonl = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+
+    let mut sequences: Vec<Vec<usize>> = Vec::new();
+    let mut all_tokens_fallback: Vec<usize> = Vec::new();
+
+    for line_res in reader.lines() {
+        let line = line_res
+            .with_context(|| format!("failed reading calibration file '{}'", path.display()))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let text = if is_jsonl || trimmed.starts_with('{') {
+            match extract_jsonl_text(trimmed) {
+                Ok(Some(t)) => t,
+                Ok(None) => continue,
+                Err(_) if !is_jsonl => trimmed.to_string(),
+                Err(e) => return Err(e),
+            }
+        } else {
+            trimmed.to_string()
+        };
+
+        let mut toks = tokenizer.encode(&text);
+        if toks.len() >= 2 {
+            if toks.len() > calib_seq_len {
+                toks.truncate(calib_seq_len);
+            }
+            all_tokens_fallback.extend_from_slice(&toks);
+            sequences.push(toks);
+            if sequences.len() >= calib_samples {
+                break;
+            }
+        } else {
+            all_tokens_fallback.extend_from_slice(&toks);
+        }
+    }
+
+    // If a plain text file had very few long lines, chunk the token stream cleanly
+    if sequences.is_empty() && all_tokens_fallback.len() >= 2 {
+        for chunk in all_tokens_fallback.chunks(calib_seq_len) {
+            if chunk.len() >= 2 {
+                sequences.push(chunk.to_vec());
+                if sequences.len() >= calib_samples {
+                    break;
+                }
+            }
+        }
+    }
+
+    if sequences.is_empty() {
+        bail!(
+            "calibration file '{}' yielded 0 valid sequences (need at least 2 tokens)",
+            path.display()
+        );
+    }
+
+    Ok(sequences)
+}
+
+/// Sample next token from logits (`temperature <= 0.0` = deterministic greedy argmax).
+fn sample_token_from_logits(
+    logits: &[f32],
+    temperature: f32,
+    top_k: usize,
+    rng: &mut StdRng,
+) -> Result<(usize, usize)> {
+    if logits.is_empty() {
+        bail!("model produced empty logits vector");
+    }
+    let nan_count = logits.iter().filter(|x| !x.is_finite()).count();
+    if nan_count > 0 {
+        bail!("detected {nan_count} non-finite logits during RWKV-7 inference");
+    }
+
+    if temperature <= 0.0 {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (idx, &v) in logits.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_idx = idx;
+            }
+        }
+        return Ok((best_idx, 0));
+    }
+
+    let inv_temp = 1.0 / temperature;
+    let mut pairs: Vec<(usize, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (i, v * inv_temp))
+        .collect();
+    if top_k > 0 && top_k < pairs.len() {
+        pairs.select_nth_unstable_by(top_k, |a, b| b.1.total_cmp(&a.1));
+        pairs.truncate(top_k);
+    }
+    let max_logit = pairs
+        .iter()
+        .map(|&(_, v)| v)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<f64> = Vec::with_capacity(pairs.len());
+    let mut sum = 0.0f64;
+    for &(_, v) in &pairs {
+        let p = ((v - max_logit) as f64).exp();
+        probs.push(p);
+        sum += p;
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        return Ok((pairs[0].0, 0));
+    }
+    let r: f64 = rng.random::<f64>() * sum;
+    let mut acc = 0.0f64;
+    for (i, &p) in probs.iter().enumerate() {
+        acc += p;
+        if r <= acc {
+            return Ok((pairs[i].0, 0));
+        }
+    }
+    Ok((pairs.last().map(|p| p.0).unwrap_or(0), 0))
+}
+
+/// Core implementation of `snn-cli convert-rwkv7`.
+pub fn run_convert_rwkv7(args: &ConvertRwkv7Args) -> Result<Rwkv7ConvertReport> {
+    let quant_scope = Rwkv7QuantScope::from_str_opt(&args.quant_scope).ok_or_else(|| {
+        anyhow!(
+            "invalid --quant-scope '{}' (expected ffn-ternary | full-ternary | hybrid)",
+            args.quant_scope
+        )
+    })?;
+    let spike_mode = Rwkv7SpikeMode::from_str_opt(&args.spike_mode).ok_or_else(|| {
+        anyhow!(
+            "invalid --spike-mode '{}' (expected isn2 | bipolar | relu2)",
+            args.spike_mode
+        )
+    })?;
+    if !matches!(args.hadamard_block_size, 0 | 64 | 128) {
+        bail!(
+            "invalid --hadamard-block-size {} (expected 0, 64, or 128)",
+            args.hadamard_block_size
+        );
+    }
+    if !(0.0..=1.0).contains(&args.smooth_alpha) || !args.smooth_alpha.is_finite() {
+        bail!(
+            "invalid --smooth-alpha {} (expected finite value in [0.0, 1.0])",
+            args.smooth_alpha
+        );
+    }
+    if !args.fallback_cos_sim.is_finite() || !(0.0..=1.0).contains(&args.fallback_cos_sim) {
+        bail!(
+            "invalid --fallback-cos-sim {} (expected finite value in [0.0, 1.0])",
+            args.fallback_cos_sim
+        );
+    }
+    let att_ternary_layers = match args.att_ternary_layers.as_deref() {
+        Some(spec) => Some(parse_layer_range(spec)?),
+        None => None,
+    };
+    if let Some(0) = args.threads {
+        bail!("--threads must be >= 1");
+    }
+
+    // Peek architecture metadata from the input `.safetensors` header (zero tensor load)
+    let reader = LazySafetensorsReader::open(&args.input)
+        .map_err(|e| anyhow!("failed to open input safetensors '{}': {e}", args.input.display()))?;
+    let detected_cfg = reader
+        .detect_rwkv7_config()
+        .map_err(|e| anyhow!("failed to detect RWKV-7 config from '{}': {e}", args.input.display()))?;
+
+    let tokenizer =
+        RwkvWorldTokenizer::from_optional_path(args.vocab.as_deref(), detected_cfg.vocab_size)?;
+    let calib_sequences = load_calib_sequences(
+        args.calib_data.as_deref(),
+        &tokenizer,
+        args.calib_samples,
+        args.calib_seq_len,
+        detected_cfg.vocab_size,
+    )?;
+
+    let cfg = Rwkv7ConvertConfig {
+        input_path: args.input.clone(),
+        output_path: args.output.clone(),
+        report_path: args.report.clone(),
+        quant_scope,
+        att_ternary_layers,
+        fallback_cos_sim: args.fallback_cos_sim,
+        spike_mode,
+        smooth_alpha: args.smooth_alpha,
+        hadamard_block_size: args.hadamard_block_size,
+        lm_head_int8: args.lm_head_int8_enabled(),
+        threads: args.resolved_threads(),
+        tokenizer_id: tokenizer.tokenizer_id().to_string(),
+        export_latent_ckpt: args.export_latent_ckpt.clone(),
+        ..Rwkv7ConvertConfig::default()
+    };
+
+    if let Some(parent) = args.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create output directory '{}'", parent.display()))?;
+    }
+    if let Some(report_path) = args.report.as_deref()
+        && let Some(parent) = report_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create report directory '{}'", parent.display()))?;
+    }
+
+    let report = Rwkv7Converter::convert_streaming(&cfg, &calib_sequences)
+        .map_err(|e| anyhow!("RWKV-7 PTQ conversion failed: {e}"))?;
+
+    println!(
+        "[convert-rwkv7] output={} | scope={} spike={} lm_head_int8={} hadamard={} | \
+         L={} D={} D_ffn={} H={}x{} V={} | snnp={:.2} MiB ({:.2}x) | \
+         fp_ppl={:.3} quant_ppl={:.3} delta_ppl={:+.3} ({:+.2}%) | fallback_layers={:?} | eff_ops={:.4}",
+        args.output.display(),
+        quant_scope.as_str(),
+        spike_mode.as_str(),
+        cfg.lm_head_int8,
+        cfg.hadamard_block_size,
+        detected_cfg.n_layers,
+        detected_cfg.d_model,
+        detected_cfg.d_ffn,
+        detected_cfg.n_heads,
+        detected_cfg.head_size,
+        detected_cfg.vocab_size,
+        report.output_bytes as f64 / (1024.0 * 1024.0),
+        report.compression_ratio,
+        report.fp_ppl,
+        report.quant_ppl,
+        report.delta_ppl,
+        report.rel_delta_ppl_pct,
+        report.fallback_layers,
+        report.avg_eff_ops,
+    );
+
+    Ok(report)
+}
+
+/// Core implementation of `snn-cli infer-rwkv7`.
+pub fn run_infer_rwkv7(args: &InferRwkv7Args) -> Result<InferRwkv7Result> {
+    if let Some(0) = args.threads {
+        bail!("--threads must be >= 1");
+    }
+    if !args.temperature.is_finite() || args.temperature < 0.0 {
+        bail!("--temperature must be finite and >= 0.0");
+    }
+
+    let threads = args.resolved_threads();
+    let engine = Rwkv7InferenceEngine::load(&args.snnp, threads)
+        .map_err(|e| anyhow!("failed to load SNNP0003 '{}': {e}", args.snnp.display()))?;
+    let hdr = engine.header().clone();
+    let tokenizer = RwkvWorldTokenizer::from_optional_path(args.vocab.as_deref(), hdr.vocab_size)?;
+
+    let mut prompt_tokens = tokenizer.encode(&args.prompt);
+    if prompt_tokens.is_empty() {
+        prompt_tokens.push(0);
+    }
+
+    let mut state = engine.init_state();
+    let state_bytes_fp32 = state.state_bytes();
+    let state_bytes_fp16 = state.state_bytes_fp16();
+
+    let mut last_logits = Vec::new();
+    let mut fire_sum = 0.0f64;
+    let mut w_zero_sum = 0.0f64;
+    let mut eff_ops_sum = 0.0f64;
+    let mut metric_steps = 0usize;
+    let mut total_nans = 0usize;
+
+    let mut record_metrics = |m: Rwkv7StepMetrics| {
+        fire_sum += m.fire_rate as f64;
+        w_zero_sum += m.w_zero as f64;
+        eff_ops_sum += m.eff_ops as f64;
+        metric_steps += 1;
+    };
+
+    // Prefill prompt tokens
+    for &tok in &prompt_tokens {
+        let (logits, m) = engine.forward_step(tok, &mut state);
+        total_nans += logits.iter().filter(|x| !x.is_finite()).count();
+        record_metrics(m);
+        last_logits = logits;
+    }
+
+    // Autoregressive decode
+    let mut rng = StdRng::seed_from_u64(args.seed);
+    let mut generated_tokens = Vec::with_capacity(args.max_tokens);
+    let decode_start = Instant::now();
+    for _ in 0..args.max_tokens {
+        let (next_tok, nans) =
+            sample_token_from_logits(&last_logits, args.temperature, args.top_k, &mut rng)?;
+        total_nans += nans;
+        generated_tokens.push(next_tok);
+        let (logits, m) = engine.forward_step(next_tok, &mut state);
+        total_nans += logits.iter().filter(|x| !x.is_finite()).count();
+        record_metrics(m);
+        last_logits = logits;
+    }
+    let decode_secs = decode_start.elapsed().as_secs_f64();
+    let tok_per_sec = if generated_tokens.is_empty() || decode_secs <= 0.0 {
+        0.0
+    } else {
+        generated_tokens.len() as f64 / decode_secs
+    };
+
+    let denom = metric_steps.max(1) as f64;
+    let fire_rate = (fire_sum / denom) as f32;
+    let w_zero = (w_zero_sum / denom) as f32;
+    let eff_ops = (eff_ops_sum / denom) as f32;
+    let generated_text = tokenizer.decode(&generated_tokens);
+
+    println!(
+        "[infer-rwkv7] arch={} L={} D={} D_ffn={} H={}x{} V={} | quant_scope={} spike_mode={} \
+         lm_head_int8={} hadamard={} | O(1)_state={} B (fp16={} B)",
+        hdr.arch_kind,
+        hdr.n_layers,
+        hdr.d_model,
+        hdr.d_ffn,
+        hdr.n_heads,
+        hdr.head_size,
+        hdr.vocab_size,
+        hdr.quant_scope.as_str(),
+        hdr.spike_mode.as_str(),
+        hdr.lm_head_int8,
+        hdr.hadamard_block_size,
+        state_bytes_fp32,
+        state_bytes_fp16,
+    );
+    println!("generated: {generated_text}");
+    println!(
+        "metrics: tok/s={tok_per_sec:.2} fire_rate={fire_rate:.4} w_zero={w_zero:.4} eff_ops={eff_ops:.4}"
+    );
+
+    Ok(InferRwkv7Result {
+        prompt_tokens,
+        generated_tokens,
+        generated_text,
+        tok_per_sec,
+        fire_rate,
+        w_zero,
+        eff_ops,
+        state_bytes_fp32,
+        state_bytes_fp16,
+        nan_count: total_nans,
+    })
+}
+
+/// Strip the subcommand token at index 1 while preserving `argv[0]` for `clap::Parser`.
+fn strip_subcommand_arg<I, T>(args_iter: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let mut raw: Vec<OsString> = args_iter.into_iter().map(Into::into).collect();
+    if raw.len() >= 2 {
+        raw.remove(1);
+    }
+    raw
+}
+
+/// Entry point called from `main.rs` when `argv[1] == "convert-rwkv7"`.
+pub fn run_convert_rwkv7_cli<I, T>(args_iter: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let args = ConvertRwkv7Args::parse_from(strip_subcommand_arg(args_iter));
+    let _ = run_convert_rwkv7(&args)?;
+    Ok(())
+}
+
+/// Entry point called from `main.rs` when `argv[1] == "infer-rwkv7"`.
+pub fn run_infer_rwkv7_cli<I, T>(args_iter: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let args = InferRwkv7Args::parse_from(strip_subcommand_arg(args_iter));
+    let _ = run_infer_rwkv7(&args)?;
+    Ok(())
+}
+
+/// Direct `SNNP0003` dispatch helper when a user runs `snn-cli --generate --load-packed <v3.snnp>`.
+pub fn run_infer_rwkv7_from_load_packed(args: &CliArgs, snnp_path: &Path) -> Result<()> {
+    let infer_args = InferRwkv7Args {
+        snnp: snnp_path.to_path_buf(),
+        vocab: args.tokenizer.clone(),
+        prompt: if args.prompt.is_empty() {
+            "Hello".to_string()
+        } else {
+            args.prompt.clone()
+        },
+        max_tokens: args.max_tokens,
+        temperature: args.temperature,
+        top_k: args.top_k,
+        seed: args.seed,
+        threads: args.threads,
+    };
+    let _ = run_infer_rwkv7(&infer_args)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snn_model::rwkv7_format::{SNNP_MAGIC_V3, is_snnp_v3_file};
+    use snn_model::rwkv7_ptq::write_synthetic_mini_rwkv7_safetensors;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "snn_cli_rwkv7_{tag}_{}_{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn convert_rwkv7_stage1_and_stage2_e2e_and_infer_deterministic() {
+        let tmp = unique_tmp_dir("e2e");
+        let st_path = tmp.join("mini_rwkv7.safetensors");
+        let calib_path = tmp.join("calib.jsonl");
+
+        let cfg = write_synthetic_mini_rwkv7_safetensors(&st_path, 42)
+            .expect("write synthetic mini rwkv7 safetensors");
+        assert_eq!(cfg.n_layers, 2);
+        assert_eq!(cfg.d_model, 64);
+
+        let calib_lines = [
+            r#"{"text": "Hello neuromorphic RWKV-7 ternary spiking language model."}"#,
+            r#"{"prompt": "Spiking neural networks achieve constant O(1) recurrent memory."}"#,
+            r#"{"content": "Stage 1 quantizes FFN to 2-bit ternary while keeping attention INT8."}"#,
+            r#"{"text": "Stage 2 enables full ternary attention with automatic cosine fallback."}"#,
+        ]
+        .join("\n");
+        fs::write(&calib_path, calib_lines).expect("write calib.jsonl");
+
+        // 1) Stage 1: ffn-ternary
+        let stage1_snnp = tmp.join("stage1.snnp");
+        let stage1_report_path = tmp.join("stage1_report.json");
+        let stage1_args = ConvertRwkv7Args::parse_from([
+            "snn-cli",
+            "--input",
+            st_path.to_str().unwrap(),
+            "--calib-data",
+            calib_path.to_str().unwrap(),
+            "--calib-samples",
+            "4",
+            "--calib-seq-len",
+            "32",
+            "--quant-scope",
+            "ffn-ternary",
+            "--spike-mode",
+            "isn2",
+            "--smooth-alpha",
+            "0.5",
+            "--hadamard-block-size",
+            "0",
+            "--lm-head-int8",
+            "--threads",
+            "2",
+            "--output",
+            stage1_snnp.to_str().unwrap(),
+            "--report",
+            stage1_report_path.to_str().unwrap(),
+        ]);
+        let r1 = run_convert_rwkv7(&stage1_args).expect("Stage 1 convert-rwkv7 must succeed");
+        assert!(is_snnp_v3_file(&stage1_snnp), "Stage 1 output must have SNNP0003 magic");
+        let raw_magic1 = fs::read(&stage1_snnp).expect("read stage1 snnp");
+        assert_eq!(&raw_magic1[..8], SNNP_MAGIC_V3);
+        let parsed_r1: Rwkv7ConvertReport = serde_json::from_str(
+            &fs::read_to_string(&stage1_report_path).expect("read stage1 report json"),
+        )
+        .expect("parse stage1 report json");
+        assert_eq!(parsed_r1.layers.len(), 2);
+        assert!(r1.fallback_layers.is_empty());
+
+        // 2) Stage 2: full-ternary --fallback-cos-sim 0.96
+        let stage2_snnp = tmp.join("stage2.snnp");
+        let stage2_report_path = tmp.join("stage2_report.json");
+        let stage2_args = ConvertRwkv7Args::parse_from([
+            "snn-cli",
+            "--input",
+            st_path.to_str().unwrap(),
+            "--calib-data",
+            calib_path.to_str().unwrap(),
+            "--calib-samples",
+            "4",
+            "--calib-seq-len",
+            "32",
+            "--quant-scope",
+            "full-ternary",
+            "--fallback-cos-sim",
+            "0.96",
+            "--spike-mode",
+            "isn2",
+            "--smooth-alpha",
+            "0.5",
+            "--lm-head-int8",
+            "--threads",
+            "2",
+            "--output",
+            stage2_snnp.to_str().unwrap(),
+            "--report",
+            stage2_report_path.to_str().unwrap(),
+        ]);
+        let _r2 = run_convert_rwkv7(&stage2_args).expect("Stage 2 convert-rwkv7 must succeed");
+        assert!(is_snnp_v3_file(&stage2_snnp), "Stage 2 output must have SNNP0003 magic");
+        let raw_magic2 = fs::read(&stage2_snnp).expect("read stage2 snnp");
+        assert_eq!(&raw_magic2[..8], SNNP_MAGIC_V3);
+        let parsed_r2: Rwkv7ConvertReport = serde_json::from_str(
+            &fs::read_to_string(&stage2_report_path).expect("read stage2 report json"),
+        )
+        .expect("parse stage2 report json");
+        assert_eq!(parsed_r2.layers.len(), 2);
+
+        // 3) Run infer-rwkv7 on BOTH .snnp files and verify non-empty deterministic output with 0 NaNs
+        for snnp_path in [&stage1_snnp, &stage2_snnp] {
+            let infer_args = InferRwkv7Args::parse_from([
+                "snn-cli",
+                "--snnp",
+                snnp_path.to_str().unwrap(),
+                "--prompt",
+                "Hello",
+                "--max-tokens",
+                "16",
+                "--temperature",
+                "0.0",
+                "--top-k",
+                "40",
+                "--seed",
+                "42",
+                "--threads",
+                "2",
+            ]);
+            let out_a = run_infer_rwkv7(&infer_args).expect("infer-rwkv7 run A must succeed");
+            let out_b = run_infer_rwkv7(&infer_args).expect("infer-rwkv7 run B must succeed");
+            assert_eq!(out_a.generated_tokens.len(), 16);
+            assert_eq!(out_a.nan_count, 0);
+            assert_eq!(out_b.nan_count, 0);
+            assert_eq!(
+                out_a.generated_tokens, out_b.generated_tokens,
+                "greedy infer-rwkv7 must be deterministic"
+            );
+            assert!(!out_a.generated_text.is_empty());
+            assert!(out_a.state_bytes_fp32 > 0);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn convert_rwkv7_cli_subcommand_dispatch_txt_and_synthetic_fallback() {
+        let tmp = unique_tmp_dir("cli_dispatch");
+        let st_path = tmp.join("mini_rwkv7.safetensors");
+        let txt_path = tmp.join("calib.txt");
+        let out_snnp = tmp.join("out_hybrid.snnp");
+        let report_path = tmp.join("out_hybrid.json");
+        let latent_dir = tmp.join("latent_ckpt");
+
+        write_synthetic_mini_rwkv7_safetensors(&st_path, 7)
+            .expect("write synthetic mini rwkv7 safetensors");
+        fs::write(
+            &txt_path,
+            "Spiking RWKV-7 plain text calibration line one.\nPlain text line two for hybrid quantization.\n",
+        )
+        .expect("write calib.txt");
+
+        run_convert_rwkv7_cli([
+            "snn-cli",
+            "convert-rwkv7",
+            "--input",
+            st_path.to_str().unwrap(),
+            "--calib-data",
+            txt_path.to_str().unwrap(),
+            "--calib-samples",
+            "2",
+            "--calib-seq-len",
+            "24",
+            "--quant-scope",
+            "hybrid",
+            "--att-ternary-layers",
+            "0..1",
+            "--fallback-cos-sim",
+            "0.96",
+            "--spike-mode",
+            "bipolar",
+            "--smooth-alpha",
+            "0.5",
+            "--hadamard-block-size",
+            "64",
+            "--no-lm-head-int8",
+            "--threads",
+            "2",
+            "--output",
+            out_snnp.to_str().unwrap(),
+            "--report",
+            report_path.to_str().unwrap(),
+            "--export-latent-ckpt",
+            latent_dir.to_str().unwrap(),
+        ])
+        .expect("run_convert_rwkv7_cli must succeed");
+
+        assert!(is_snnp_v3_file(&out_snnp));
+        assert!(report_path.is_file());
+        assert!(latent_dir.is_dir());
+
+        run_infer_rwkv7_cli([
+            "snn-cli",
+            "infer-rwkv7",
+            "--snnp",
+            out_snnp.to_str().unwrap(),
+            "--prompt",
+            "Hi",
+            "--max-tokens",
+            "8",
+            "--temperature",
+            "0.0",
+            "--threads",
+            "2",
+        ])
+        .expect("run_infer_rwkv7_cli must succeed");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn convert_rwkv7_arg_parsers_and_vocab_txt_work() {
+        assert_eq!(parse_layer_range("2..30").unwrap(), (2, 30));
+        assert!(parse_layer_range("30..2").is_err());
+        assert!(parse_layer_range("invalid").is_err());
+
+        let tmp = unique_tmp_dir("vocab");
+        let vocab_txt = tmp.join("rwkv_vocab.txt");
+        fs::write(&vocab_txt, "1 'a' 1\n2 'ab' 2\n3 '\\n' 1\n4 b'\\x41' 1\n")
+            .expect("write mini vocab");
+        let tok = RwkvWorldTokenizer::from_optional_path(Some(&vocab_txt), 256)
+            .expect("load mini vocab");
+        assert_eq!(tok.encode("ab\nA"), vec![2, 3, 4]);
+        assert_eq!(tok.decode(&[2, 3, 4]), "ab\nA");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

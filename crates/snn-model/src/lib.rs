@@ -12,6 +12,9 @@ pub mod bit_linear;
 pub mod cpu_fast_engine;
 pub mod gpu_fast_engine;
 pub mod presets;
+pub mod rwkv7_engine;
+pub mod rwkv7_format;
+pub mod rwkv7_ptq;
 pub mod topology;
 pub mod train_fast_ctx;
 

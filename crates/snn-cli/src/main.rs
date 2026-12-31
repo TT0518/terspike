@@ -10,6 +10,7 @@
 //!   `PackedSpikingRwkv::forward_step_packed` (`--packed`), plus `--verify-packed`
 //!   numerical parity checking.
 
+pub mod convert_rwkv7;
 pub mod data;
 pub mod ddp;
 pub mod fast_optim;
@@ -6731,7 +6732,27 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn run_main() -> Result<()> {
+    if let Some(sub) = std::env::args_os().nth(1) {
+        if sub == "convert-rwkv7" {
+            return convert_rwkv7::run_convert_rwkv7_cli(std::env::args_os());
+        } else if sub == "infer-rwkv7" {
+            return convert_rwkv7::run_infer_rwkv7_cli(std::env::args_os());
+        }
+    }
     let args = CliArgs::parse();
+    if let Some(snnp_path) = args.load_packed.as_deref()
+        && snn_model::rwkv7_format::is_snnp_v3_file(snnp_path)
+    {
+        if args.generate {
+            return convert_rwkv7::run_infer_rwkv7_from_load_packed(&args, snnp_path);
+        }
+        bail!(
+            "'{}' is an SNNP0003 (RWKV-7 Ternary-Spike) checkpoint; run `snn-cli infer-rwkv7 --snnp {}` (or `--generate --load-packed {}`)",
+            snnp_path.display(),
+            snnp_path.display(),
+            snnp_path.display()
+        );
+    }
     if args.dry_run_vram {
         run_dry_run_vram(&args)?;
     } else if args.diagnose_decay {
