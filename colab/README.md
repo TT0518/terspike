@@ -12,6 +12,7 @@ End-to-end production runbooks for **Zero-From-Scratch Pretraining**, **Spot-Res
 | `colab/terspike_browser_smoke.ipynb` | **1-Click Browser Colab Auto-Smoke & Auto-Disconnect**: auto-detects GPU (`A100/H100/G4 -> 3b`, `L4/A100-40G -> 500m`), downloads private HF source & 5B corpus in parallel with CUDA build (with Drive SHA-256 binary cache), runs `--dry-run-vram` + smoke benchmark + 2s VRAM trace + OOM fallback, syncs checkpoints & logs to HF Private, verifies roundtrip `--resume --bf16`, and calls `google.colab.runtime.unassign()` for **zero idle CU burn** |
 | `colab/terspike_p0_ablation_105m.ipynb` | **Lane B-1 P0 105.9M 3-Way Ablation (L4 / A100)**: turnkey 8-cell notebook executing [`scripts/run_p0_ablation_105m.sh`](../scripts/run_p0_ablation_105m.sh) (`--dense-rwkv` vs `--no-spike-ternary` vs standard TerSpike, anchored to commit `7c64369`) with VRAM-tier auto-tuning (`32,768 tok/step`), `--dry-run-vram` pre-flight, `nvidia-smi` wattage telemetry, automated P0 Go/No-Go gate evaluation, Private HF / Drive artifact upload, and CU-safe runtime disconnect |
 | `colab/terspike_rwkv7_convert.ipynb` | **High-RAM CPU 1-Click RWKV-7 2.9B → `SNNP0003` Stage 1 / Stage 2 Converter**: zero-GPU-CU Colab High-RAM CPU notebook that builds `snn-cli` (`--features cpu`), fetches the latest official `BlinkDL/rwkv7-g1` 2.9B `.pth` & World vocabulary (`rwkv_vocab_v20230424.txt`), converts `.pth` → `.safetensors` via [`scripts/rwkv7_pth_to_safetensors.py`](../scripts/rwkv7_pth_to_safetensors.py), runs streaming PTQ Stage 1 (`ffn-ternary`) and Stage 2 (`full-ternary --fallback-cos-sim 0.96`), benchmarks Japanese/Rust `infer-rwkv7` generation, optionally uploads artifacts to Private HF, and disconnects cleanly |
+| `colab/terspike_rwkv7_recovery_qat.ipynb` | **A100 / L4 GPU 1-Click RWKV-7 2.9B Recovery QAT + Logit-KD**: turnkey 8-cell GPU notebook running [`scripts/rwkv7_recovery_qat_kd.py`](../scripts/rwkv7_recovery_qat_kd.py) (`10M–100M` mixed JA/Rust/Math/EN tokens, shared frozen backbone, auto-tiered `online` A100 vs `layer-stream` L4 24GB Teacher, pure-PyTorch 8-bit blockwise AdamW with FP32 master weights, progressive per-row ternary STE `0 -> 1`, direct `SNNP0003` export, Rust `snn-cli infer-rwkv7` verification, Private HF upload, and CU-safe disconnect) |
 | `colab/terspike_colab_train.ipynb` | 7-stage Colab notebook integrating GPU auto-detect, Drive binary cache, `--dry-run-vram` sweep, `v3_pretrain_5b_u16.bin` / `v3_val_u16.bin` staging, `run_500m.sh` / `run_3b_a100_80g.sh`, `sync_ckpt.sh`, and `eval_scaled_model.sh` |
 | `colab/prepare_corpus_v3.py` | Anti-Wikipedia-Bias streaming corpus builder emitting sharded `SNNT0002` (`u16` LE, 2 B/tok) `.bin` files with `manifest.json` resume and constant-RAM `--merge-shards` |
 | `colab/sync_ckpt.sh` | Crash-safe background checkpoint & log synchronizer (`cp -> .tmp -> mv`) mirroring local SSD checkpoints (`config.json`, `latest.safetensors`, `best.safetensors`, `trainer_state.json`, `metrics.jsonl`, logs) to Google Drive |
@@ -67,6 +68,18 @@ Zero-GPU-CU Google Colab **High-RAM CPU** (`~51 GB RAM`) notebook for converting
    - **Cell 5**: Streams `.pth` → `.safetensors` via [`scripts/rwkv7_pth_to_safetensors.py`](../scripts/rwkv7_pth_to_safetensors.py) and deletes the raw `.pth` to reclaim disk space.
    - **Cell 6**: Runs **Stage 1 (`--quant-scope ffn-ternary`)** and **Stage 2 (`--quant-scope full-ternary --fallback-cos-sim 0.96`)**, prints a side-by-side summary (`.snnp` size, `O(1)` state bytes, layer cosine similarity, INT8 fallback count, decode `tok/s`), and generates Japanese + Rust samples via `infer-rwkv7`.
    - **Cell 7**: Optional Private HF upload (`<your-org>/terspike-v2-rwkv7-2.9b-snnp`) + `disconnect_colab_runtime()`.
+
+---
+
+## A100 / L4 GPU Recovery QAT + Logit-KD (`colab/terspike_rwkv7_recovery_qat.ipynb`)
+
+Turnkey Google Colab **A100 (40/80 GB)** or **L4 (24 GB)** notebook executing [`scripts/rwkv7_recovery_qat_kd.py`](../scripts/rwkv7_recovery_qat_kd.py) to recover full Japanese/Rust fluency after converting a pretrained BF16 **RWKV-7 2.9B** model into TerSpike **`SNNP0003`** (see [rwkv7_2.9b_ptq_diagnostic.md](../docs/reports/rwkv7_2.9b_ptq_diagnostic.md)):
+
+- **Auto VRAM Tiering**:
+  - **A100 80GB**: `teacher_mode=online`, `bs=4, ga=8, seq=512` (`16,384 tok/step`)
+  - **A100 40GB**: `teacher_mode=online`, `bs=2, ga=16, seq=512` (`16,384 tok/step`)
+  - **L4 24GB**: `teacher_mode=layer-stream` (pinned-RAM Teacher FFN streaming + pure-PyTorch 8-bit blockwise AdamW with FP32 master weights, `~15.5 GiB` peak VRAM)
+- **Progressive STE & Direct `SNNP0003` Export**: Supports `--init-latent-ckpt` (`USE_LATENT_INIT = True`) or direct Hadamard-128 rotated BF16 init, ramps ternary STE `lam: 0 -> 1`, exports bit-exact `best_student.snnp` / `final_student.snnp`, verifies live Japanese + Rust generation in Rust `snn-cli infer-rwkv7`, and uploads artifacts to `<your-org>/terspike-v2-rwkv7-2.9b-qat-snnp`.
 
 ---
 
