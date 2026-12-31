@@ -434,6 +434,12 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false)]
     pub grad_checkpoint: bool,
 
+    /// Explicitly disable gradient checkpointing (useful to turn off `grad_checkpoint`
+    /// saved in a checkpoint's `config.json` on `--resume`, `--finetune`, `--grpo`, or
+    /// `--dry-run-vram` without manually editing `config.json`).
+    #[arg(long, default_value_t = false, conflicts_with = "grad_checkpoint")]
+    pub no_grad_checkpoint: bool,
+
     /// Enable BF16 Mixed Precision (Autocast) during training/forward passes (shorthand for
     /// `--precision bf16`). Master weights, AdamW moments, LayerNorm, AbsMean/AbsMax scales,
     /// `time_decay_raw`/`exp(-exp(w))`, and CrossEntropy/GRPO/KD losses remain FP32.
@@ -1107,6 +1113,37 @@ impl CliArgs {
         }
     }
 
+    /// Resolves `--grad-checkpoint` / `--no-grad-checkpoint` for fresh model configs and `--dry-run-vram`.
+    pub fn resolved_grad_checkpoint(&self) -> bool {
+        let preset_default = false;
+        if self.grad_checkpoint {
+            true
+        } else if self.no_grad_checkpoint {
+            false
+        } else {
+            preset_default
+        }
+    }
+
+    /// Resolves optional `--grad-checkpoint` / `--no-grad-checkpoint` override for
+    /// `--resume`, `--finetune`, and `--grpo`.
+    ///
+    /// Returns `Ok(None)` when neither flag was passed (so checkpoints preserve their saved setting).
+    pub fn resolve_grad_checkpoint_override(&self) -> Result<Option<bool>> {
+        if self.grad_checkpoint && self.no_grad_checkpoint {
+            bail!(
+                "--grad-checkpoint and --no-grad-checkpoint are mutually exclusive; specify only one"
+            );
+        }
+        if self.grad_checkpoint {
+            Ok(Some(true))
+        } else if self.no_grad_checkpoint {
+            Ok(Some(false))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Builds a validated [`SpikingRwkvConfig`] applying `--preset` defaults and all explicit CLI overrides.
     pub fn build_model_config(
         &self,
@@ -1122,6 +1159,11 @@ impl CliArgs {
 
         if self.dense_rwkv && self.no_spike_ternary {
             bail!("--dense-rwkv and --no-spike-ternary are mutually exclusive; specify only one");
+        }
+        if self.grad_checkpoint && self.no_grad_checkpoint {
+            bail!(
+                "--grad-checkpoint and --no-grad-checkpoint are mutually exclusive; specify only one"
+            );
         }
         if vocab_size == 0 {
             bail!("--vocab-size must be >= 1");
@@ -1156,7 +1198,7 @@ impl CliArgs {
             .with_dynamic_decay(dynamic_decay)
             .with_decay_lora_rank(decay_lora_rank)
             .with_tie_embeddings(self.resolved_tie_embeddings())
-            .with_grad_checkpoint(self.grad_checkpoint)
+            .with_grad_checkpoint(self.resolved_grad_checkpoint())
             .with_dense_baseline(self.dense_rwkv)
             .with_no_spike_ternary(self.no_spike_ternary)
             .with_anchored_decay(self.resolved_anchored_decay())
@@ -2784,8 +2826,8 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
         };
         let tokenizer = resolve_generation_tokenizer(args.tokenizer.as_deref(), &prev_cfg)?;
         let mut model_cfg = prev_cfg.model;
-        if args.grad_checkpoint {
-            model_cfg.grad_checkpoint = true;
+        if let Some(gc) = args.resolve_grad_checkpoint_override()? {
+            model_cfg.grad_checkpoint = gc;
         }
         if let Some(mode) = precision_override {
             model_cfg.mixed_precision_bf16 = mode.is_bf16();
@@ -2839,8 +2881,8 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
         let src_cfg = load_checkpoint_config(src_dir)?;
         let tokenizer = resolve_generation_tokenizer(args.tokenizer.as_deref(), &src_cfg)?;
         let mut model_cfg = src_cfg.model;
-        if args.grad_checkpoint {
-            model_cfg.grad_checkpoint = true;
+        if let Some(gc) = args.resolve_grad_checkpoint_override()? {
+            model_cfg.grad_checkpoint = gc;
         }
         if let Some(mode) = precision_override {
             model_cfg.mixed_precision_bf16 = mode.is_bf16();
@@ -6199,8 +6241,8 @@ pub fn run_grpo(args: &CliArgs) -> Result<GrpoSummary> {
     })?;
     let tokenizer = resolve_generation_tokenizer(args.tokenizer.as_deref(), &ref_cfg)?;
     let mut model_cfg = ref_cfg.model.clone();
-    if args.grad_checkpoint {
-        model_cfg.grad_checkpoint = true;
+    if let Some(gc) = args.resolve_grad_checkpoint_override()? {
+        model_cfg.grad_checkpoint = gc;
     }
     if let Some(mode) = precision_override {
         model_cfg.mixed_precision_bf16 = mode.is_bf16();
@@ -6814,6 +6856,7 @@ mod tests {
             tie_embeddings: None,
             no_tie_embeddings: false,
             grad_checkpoint: false,
+            no_grad_checkpoint: false,
             bf16: false,
             precision: None,
             dense_rwkv: false,
@@ -10093,6 +10136,99 @@ mod tests {
         assert_eq!(gp["lm_head_is_int8"], serde_json::json!(true));
         assert!(gp["layer_fire_rates"].as_array().is_some_and(|a| !a.is_empty()));
         assert!(gp["effective_vram_read_mb_per_tok"].as_f64().is_some());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn no_grad_checkpoint_flag_conflicts_dry_run_vram_and_resume_override() {
+        // 1. `--grad-checkpoint` and `--no-grad-checkpoint` are mutually exclusive in clap (both orders)
+        assert!(
+            CliArgs::try_parse_from(["snn-cli", "--grad-checkpoint", "--no-grad-checkpoint"])
+                .is_err(),
+            "clap must reject --grad-checkpoint combined with --no-grad-checkpoint"
+        );
+        assert!(
+            CliArgs::try_parse_from(["snn-cli", "--no-grad-checkpoint", "--grad-checkpoint"])
+                .is_err(),
+            "clap must reject --no-grad-checkpoint combined with --grad-checkpoint"
+        );
+
+        // 2. `--preset 500m --bf16 --train-fast --optim-8bit --no-grad-checkpoint --dry-run-vram`
+        let dry_args = CliArgs::try_parse_from([
+            "snn-cli",
+            "--preset",
+            "500m",
+            "--bf16",
+            "--train-fast",
+            "--optim-8bit",
+            "--no-grad-checkpoint",
+            "--dry-run-vram",
+        ])
+        .expect("500m dry-run-vram with --no-grad-checkpoint must parse");
+        assert!(!dry_args.grad_checkpoint);
+        assert!(dry_args.no_grad_checkpoint);
+        assert!(!dry_args.resolved_grad_checkpoint());
+        let est = run_dry_run_vram(&dry_args).expect("dry-run-vram must succeed");
+        assert!(
+            !est.config.grad_checkpoint,
+            "dry-run-vram with --no-grad-checkpoint must set grad_checkpoint == false"
+        );
+
+        // 3. Checkpoint saved with `--grad-checkpoint` -> resumed with `--resume --no-grad-checkpoint`
+        //    switches `grad_checkpoint` to `false` and persists `grad_checkpoint: false` in `config.json`.
+        let tmp = unique_temp_dir("no_grad_ckpt_resume");
+        let corpus_path = tmp.join("corpus.txt");
+        let ckpt_dir = tmp.join("ckpt");
+        let ft_dir = tmp.join("ckpt_ft");
+        let corpus = "Testing --no-grad-checkpoint override on --resume and --finetune!\n"
+            .repeat(24);
+        fs::write(&corpus_path, &corpus).expect("write corpus");
+
+        let mut train_gc = base_args(ckpt_dir.clone());
+        train_gc.data = Some(corpus_path.clone());
+        train_gc.steps = 2;
+        train_gc.n_layers = Some(2);
+        train_gc.grad_checkpoint = true;
+        run_train(&train_gc).expect("initial --grad-checkpoint training must succeed");
+
+        let cfg_before = load_checkpoint_config(&ckpt_dir).expect("load initial config.json");
+        assert!(
+            cfg_before.model.grad_checkpoint,
+            "initial checkpoint config.json must record grad_checkpoint == true"
+        );
+
+        // Finetune from the grad_checkpoint=true checkpoint with `--no-grad-checkpoint`
+        let mut ft_no_gc = base_args(ft_dir.clone());
+        ft_no_gc.data = Some(corpus_path.clone());
+        ft_no_gc.finetune = Some(ckpt_dir.clone());
+        ft_no_gc.steps = 2;
+        ft_no_gc.no_grad_checkpoint = true;
+        let ft_sum = run_train(&ft_no_gc).expect("--finetune --no-grad-checkpoint must succeed");
+        assert_eq!(ft_sum.steps_completed, 2);
+        assert!(ft_sum.final_train_loss.is_finite());
+        let cfg_ft = load_checkpoint_config(&ft_dir).expect("load finetuned config.json");
+        assert!(
+            !cfg_ft.model.grad_checkpoint,
+            "--finetune --no-grad-checkpoint must persist grad_checkpoint == false"
+        );
+
+        // Resume the grad_checkpoint=true checkpoint with `--resume --no-grad-checkpoint`
+        let mut resume_no_gc = base_args(ckpt_dir.clone());
+        resume_no_gc.data = Some(corpus_path);
+        resume_no_gc.resume = true;
+        resume_no_gc.steps = 2;
+        resume_no_gc.no_grad_checkpoint = true;
+        let resume_sum =
+            run_train(&resume_no_gc).expect("--resume --no-grad-checkpoint must succeed");
+        assert_eq!(resume_sum.steps_completed, 4);
+        assert!(resume_sum.final_train_loss.is_finite());
+
+        let cfg_after = load_checkpoint_config(&ckpt_dir).expect("load resumed config.json");
+        assert!(
+            !cfg_after.model.grad_checkpoint,
+            "--resume --no-grad-checkpoint must switch and persist grad_checkpoint == false in config.json"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

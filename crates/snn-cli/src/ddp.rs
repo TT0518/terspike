@@ -2870,8 +2870,8 @@ pub(crate) fn run_train_ddp_on_devices(
         };
         let tokenizer = resolve_generation_tokenizer(args.tokenizer.as_deref(), &prev_cfg)?;
         let mut model_cfg = prev_cfg.model;
-        if args.grad_checkpoint {
-            model_cfg.grad_checkpoint = true;
+        if let Some(gc) = args.resolve_grad_checkpoint_override()? {
+            model_cfg.grad_checkpoint = gc;
         }
         if let Some(mode) = precision_override {
             model_cfg.mixed_precision_bf16 = mode.is_bf16();
@@ -2913,8 +2913,8 @@ pub(crate) fn run_train_ddp_on_devices(
         let src_cfg = load_checkpoint_config(src_dir)?;
         let tokenizer = resolve_generation_tokenizer(args.tokenizer.as_deref(), &src_cfg)?;
         let mut model_cfg = src_cfg.model;
-        if args.grad_checkpoint {
-            model_cfg.grad_checkpoint = true;
+        if let Some(gc) = args.resolve_grad_checkpoint_override()? {
+            model_cfg.grad_checkpoint = gc;
         }
         if let Some(mode) = precision_override {
             model_cfg.mixed_precision_bf16 = mode.is_bf16();
@@ -4464,6 +4464,161 @@ mod tests {
         assert_eq!(sum.steps_completed, 3);
         assert!(sum.final_train_loss.is_finite());
         assert!(sum.train_profile.is_some_and(|p| p.steps() == 3));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ddp_resume_and_finetune_no_grad_checkpoint_overrides_config() {
+        let tmp = unique_ddp_temp_dir("no_grad_ckpt_override");
+        let corpus_path = tmp.join("corpus.txt");
+        let ckpt_dir = tmp.join("ckpt");
+        let ft_dir = tmp.join("ckpt_ft");
+        let corpus = "DDP --resume --no-grad-checkpoint override verification corpus.\n".repeat(24);
+        fs::write(&corpus_path, &corpus).expect("write corpus");
+
+        let (base_device, backend_name) = select_inference_device_at(0);
+
+        // Phase 1: Train initial checkpoint with `--grad-checkpoint`
+        let init_args = CliArgs::parse_from([
+            "snn-cli",
+            "--data",
+            corpus_path.to_str().unwrap(),
+            "--ckpt-dir",
+            ckpt_dir.to_str().unwrap(),
+            "--devices",
+            "0,1",
+            "--grad-checkpoint",
+            "--d-model",
+            "32",
+            "--n-layers",
+            "2",
+            "--ffn-mult",
+            "2",
+            "--batch-size",
+            "2",
+            "--grad-accum",
+            "1",
+            "--seq-len",
+            "8",
+            "--steps",
+            "2",
+            "--eval-every",
+            "2",
+            "--eval-batches",
+            "1",
+            "--save-every",
+            "2",
+            "--seed",
+            "42",
+        ]);
+        let sum1 = run_train_ddp_on_devices(
+            &init_args,
+            &[0, 1],
+            vec![
+                (base_device.clone(), backend_name),
+                (base_device.clone(), backend_name),
+            ],
+        )
+        .expect("phase 1 DDP --grad-checkpoint train");
+        assert_eq!(sum1.steps_completed, 2);
+        let cfg1 = load_checkpoint_config(&ckpt_dir).expect("load phase 1 config.json");
+        assert!(
+            cfg1.model.grad_checkpoint,
+            "phase 1 checkpoint must have grad_checkpoint == true"
+        );
+
+        // Phase 2: DDP `--finetune` with `--no-grad-checkpoint` overrides to `false`
+        let ft_args = CliArgs::parse_from([
+            "snn-cli",
+            "--finetune",
+            ckpt_dir.to_str().unwrap(),
+            "--data",
+            corpus_path.to_str().unwrap(),
+            "--ckpt-dir",
+            ft_dir.to_str().unwrap(),
+            "--devices",
+            "0,1",
+            "--no-grad-checkpoint",
+            "--batch-size",
+            "2",
+            "--grad-accum",
+            "1",
+            "--seq-len",
+            "8",
+            "--steps",
+            "2",
+            "--eval-every",
+            "2",
+            "--eval-batches",
+            "1",
+            "--save-every",
+            "2",
+            "--seed",
+            "42",
+        ]);
+        let sum_ft = run_train_ddp_on_devices(
+            &ft_args,
+            &[0, 1],
+            vec![
+                (base_device.clone(), backend_name),
+                (base_device.clone(), backend_name),
+            ],
+        )
+        .expect("phase 2 DDP --finetune --no-grad-checkpoint");
+        assert_eq!(sum_ft.steps_completed, 2);
+        assert!(sum_ft.final_train_loss.is_finite());
+        let cfg_ft = load_checkpoint_config(&ft_dir).expect("load finetuned config.json");
+        assert!(
+            !cfg_ft.model.grad_checkpoint,
+            "DDP --finetune --no-grad-checkpoint must persist grad_checkpoint == false"
+        );
+
+        // Phase 3: DDP `--resume --no-grad-checkpoint` overrides `grad_checkpoint: true` -> `false`
+        let resume_args = CliArgs::parse_from([
+            "snn-cli",
+            "--resume",
+            "--data",
+            corpus_path.to_str().unwrap(),
+            "--ckpt-dir",
+            ckpt_dir.to_str().unwrap(),
+            "--devices",
+            "0,1",
+            "--no-grad-checkpoint",
+            "--batch-size",
+            "2",
+            "--grad-accum",
+            "1",
+            "--seq-len",
+            "8",
+            "--steps",
+            "2",
+            "--eval-every",
+            "2",
+            "--eval-batches",
+            "1",
+            "--save-every",
+            "2",
+            "--seed",
+            "42",
+        ]);
+        let sum2 = run_train_ddp_on_devices(
+            &resume_args,
+            &[0, 1],
+            vec![
+                (base_device.clone(), backend_name),
+                (base_device, backend_name),
+            ],
+        )
+        .expect("phase 3 DDP --resume --no-grad-checkpoint");
+        assert_eq!(sum2.steps_completed, 4);
+        assert!(sum2.final_train_loss.is_finite());
+
+        let cfg2 = load_checkpoint_config(&ckpt_dir).expect("load resumed config.json");
+        assert!(
+            !cfg2.model.grad_checkpoint,
+            "DDP --resume --no-grad-checkpoint must override and persist grad_checkpoint == false"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

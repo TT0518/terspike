@@ -2125,8 +2125,8 @@ pub fn run_sleep_cycle(args: &CliArgs) -> Result<SleepCycleReport> {
         if let Some(p) = precision_override {
             model_cfg.mixed_precision_bf16 = p.is_bf16();
         }
-        if args.grad_checkpoint {
-            model_cfg.grad_checkpoint = true;
+        if let Some(gc) = args.resolve_grad_checkpoint_override()? {
+            model_cfg.grad_checkpoint = gc;
         }
         let mut seed_model = model_cfg.init(&eval_device);
         load_weights_into_model(src_dir, &mut seed_model)?;

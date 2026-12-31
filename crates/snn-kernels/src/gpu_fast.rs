@@ -43,6 +43,11 @@ pub const LM_HEAD_SCALE_EPS: f32 = 1e-8_f32;
 /// Default workgroup size (`256` threads) for GEMV, reduction, and scan kernels.
 const FAST_CUBE_DIM: u32 = 256;
 
+/// Warp-sized workgroup (`32` threads, 1 output channel/thread) for event-driven 2-bit ternary
+/// `SpikeBitLinear` GEMV (`d_out / 32 = 40` parallel cubes on 500M `d_out = 1280`), saturating
+/// all GPU SMs at full GDDR7 memory bandwidth while keeping `8 KiB` shared spike-cache per cube.
+const SPIKE_GEMV_CUBE_DIM: u32 = 32;
+
 // ============================================================================
 // 0. Device Buffer & Copy/Zero Helpers (Zero Direct CubeCL Dep in snn-model)
 // ============================================================================
@@ -960,12 +965,11 @@ pub fn launch_spike_compaction_into(
 /// - Collaboratively caches `(active_idx, active_val)` in GPU shared memory in tiles of
 ///   `shared_cap` (`MAX_SHARED_ACTIVE_SPIKES = 1024`, covering 100% of typical `~8%` sparse layers
 ///   in a single tile and seamlessly handling up to 100% dense spikes via multi-tile streaming).
-/// - Each thread `quad_idx = ABSOLUTE_POS` owns 4 consecutive output channels
-///   `j_base = quad_idx * 4` (`1 byte = 4 x 2-bit weights` inside `packed_weights[col * out_words_per_in + (quad_idx >> 2)]`),
-///   giving 100% coalesced 32-byte L1 sector warp loads across active columns and 4x higher SM
-///   warp occupancy.
-/// - Accumulates `00 -> 0`, `01 -> +val`, `10 -> -val` into four `i32` registers with **ZERO
-///   multiplications**, applying a single final FP32 multiply by `gamma`.
+/// - Dispatched with `CubeDim = 32` (1 output channel per thread -> `d_out / 32 = 40` parallel
+///   cubes on 500M `d_out = 1280`), saturating all GPU SMs with 100% coalesced 8-byte (2x `u32`)
+///   warp loads per active column and minimal register pressure (1 `i32` accumulator/thread).
+/// - Accumulates `00 -> 0`, `01 -> +val`, `10 -> -val` into `i32` with **ZERO multiplications**,
+///   applying a single final FP32 multiply by `gamma`.
 #[cube(launch)]
 #[allow(
     clippy::too_many_arguments,
@@ -989,22 +993,18 @@ pub fn spike_bitlinear_event_driven_kernel(
 
     let tid = UNIT_POS as usize;
     let stride = CUBE_DIM as usize;
-    let quad_idx = ABSOLUTE_POS;
+    let j = ABSOLUTE_POS;
     let n_out = d_out as usize;
-    let j_base = quad_idx * 4usize;
-    let valid_thread = j_base < n_out;
+    let valid_thread = j < n_out;
 
-    let ow = quad_idx >> 2usize;
-    let byte_shift = u32::cast_from((quad_idx & 3usize) * 8usize);
+    let ow = j >> 4usize;
+    let bit_shift = u32::cast_from((j & 15usize) * 2usize);
     let out_words = out_words_per_in as usize;
 
     let k_total = active_idx_and_counts[count_offset as usize] as usize;
     let num_tiles = (k_total + shared_cap - 1usize) / shared_cap;
 
-    let mut acc0 = i32::new(0);
-    let mut acc1 = i32::new(0);
-    let mut acc2 = i32::new(0);
-    let mut acc3 = i32::new(0);
+    let mut acc = i32::new(0);
 
     for tile in 0..num_tiles {
         let tile_start = tile * shared_cap;
@@ -1021,22 +1021,9 @@ pub fn spike_bitlinear_event_driven_kernel(
             for local in 0..tile_len {
                 let col = s_idx[local] as usize;
                 let val = s_val[local];
-                let packed_byte = (packed_weights[col * out_words + ow] >> byte_shift) & 0xFFu32;
-                if packed_byte != 0u32 {
-                    let c0 = packed_byte & 3u32;
-                    let c1 = (packed_byte >> 2u32) & 3u32;
-                    let c2 = (packed_byte >> 4u32) & 3u32;
-                    let c3 = (packed_byte >> 6u32) & 3u32;
-
-                    acc0 += select((c0 & 1u32) != 0u32, val, i32::new(0))
-                        - select((c0 & 2u32) != 0u32, val, i32::new(0));
-                    acc1 += select((c1 & 1u32) != 0u32, val, i32::new(0))
-                        - select((c1 & 2u32) != 0u32, val, i32::new(0));
-                    acc2 += select((c2 & 1u32) != 0u32, val, i32::new(0))
-                        - select((c2 & 2u32) != 0u32, val, i32::new(0));
-                    acc3 += select((c3 & 1u32) != 0u32, val, i32::new(0))
-                        - select((c3 & 2u32) != 0u32, val, i32::new(0));
-                }
+                let code = (packed_weights[col * out_words + ow] >> bit_shift) & 3u32;
+                acc += select((code & 1u32) != 0u32, val, i32::new(0))
+                    - select((code & 2u32) != 0u32, val, i32::new(0));
             }
         }
         sync_cube();
@@ -1046,16 +1033,7 @@ pub fn spike_bitlinear_event_driven_kernel(
         terminate!();
     }
 
-    out[j_base] = f32::cast_from(acc0) * gamma;
-    if j_base + 1usize < n_out {
-        out[j_base + 1usize] = f32::cast_from(acc1) * gamma;
-    }
-    if j_base + 2usize < n_out {
-        out[j_base + 2usize] = f32::cast_from(acc2) * gamma;
-    }
-    if j_base + 3usize < n_out {
-        out[j_base + 3usize] = f32::cast_from(acc3) * gamma;
-    }
+    out[j] = f32::cast_from(acc) * gamma;
 }
 
 /// Launches [`spike_bitlinear_event_driven_kernel`] into pre-allocated `out` with zero host sync.
@@ -1079,9 +1057,8 @@ pub fn launch_spike_bitlinear_event_driven_into(
     if d_out == 0 {
         return;
     }
-    let total_quads = d_out.div_ceil(4);
-    let cube_dim = CubeDim::new_1d(FAST_CUBE_DIM);
-    let cube_count = cube_count_for_threads(total_quads, FAST_CUBE_DIM);
+    let cube_dim = CubeDim::new_1d(SPIKE_GEMV_CUBE_DIM);
+    let cube_count = cube_count_for_threads(d_out, SPIKE_GEMV_CUBE_DIM);
 
     spike_bitlinear_event_driven_kernel::launch(
         client,
@@ -3470,6 +3447,7 @@ pub fn ln_and_time_mix_shift_static_kernel(
     sync_cube();
 
     let mean = shared[0usize] * inv_n;
+    sync_cube();
 
     let mut local_sq = f32::new(0.0_f32);
     for c in range_stepped(tid, n, stride) {
@@ -3599,6 +3577,7 @@ pub fn ln_and_time_mix_shift_dynamic_kernel(
     sync_cube();
 
     let mean = shared[0usize] * inv_n;
+    sync_cube();
 
     let mut local_sq = f32::new(0.0_f32);
     for c in range_stepped(tid, n, stride) {
@@ -3784,6 +3763,7 @@ pub fn ln_and_chan_mix_shift_kernel(
     sync_cube();
 
     let mean = shared[0usize] * inv_n;
+    sync_cube();
 
     let mut local_sq = f32::new(0.0_f32);
     for c in range_stepped(tid, n, stride) {
@@ -3935,6 +3915,7 @@ pub fn layer_norm_1d_kernel(
     sync_cube();
 
     let mean = shared[0usize] * inv_n;
+    sync_cube();
 
     let mut local_sq = f32::new(0.0_f32);
     for c in range_stepped(tid, n, stride) {
@@ -4195,7 +4176,9 @@ pub fn launch_append_layer_spike_meta(
 /// (`x[j] += sigmoid(r_raw[j]) * (acc[j] * gamma)`), eliminating separate `o_out`/`kv_out` global
 /// memory writes and saving **2 kernel launches per layer** (`44` launches/token on 500M).
 ///
-/// Uses only `5` storage buffer bindings (`<= 8` Vulkan cap) and matches standalone
+/// Dispatched with `CubeDim = 32` (1 output channel per thread -> `d_out / 32 = 40` parallel cubes
+/// on 500M `d_out = 1280`), saturating all GPU SMs at full memory bandwidth (`5` storage buffer
+/// bindings `<= 8` Vulkan cap, `8 KiB` shared spike cache) while matching standalone
 /// `spike_bitlinear_event_driven_kernel` + `sigmoid_gate_residual_add_kernel` identically.
 #[cube(launch)]
 #[allow(
@@ -4222,22 +4205,18 @@ pub fn spike_bitlinear_gated_residual_kernel(
 
     let tid = UNIT_POS as usize;
     let stride = CUBE_DIM as usize;
-    let quad_idx = ABSOLUTE_POS;
+    let j = ABSOLUTE_POS;
     let n_out = d_out as usize;
-    let j_base = quad_idx * 4usize;
-    let valid_thread = j_base < n_out;
+    let valid_thread = j < n_out;
 
-    let ow = quad_idx >> 2usize;
-    let byte_shift = u32::cast_from((quad_idx & 3usize) * 8usize);
+    let ow = j >> 4usize;
+    let bit_shift = u32::cast_from((j & 15usize) * 2usize);
     let out_words = out_words_per_in as usize;
 
     let k_total = active_idx_and_counts[count_offset as usize] as usize;
     let num_tiles = (k_total + shared_cap - 1usize) / shared_cap;
 
-    let mut acc0 = i32::new(0);
-    let mut acc1 = i32::new(0);
-    let mut acc2 = i32::new(0);
-    let mut acc3 = i32::new(0);
+    let mut acc = i32::new(0);
 
     for tile in 0..num_tiles {
         let tile_start = tile * shared_cap;
@@ -4254,22 +4233,9 @@ pub fn spike_bitlinear_gated_residual_kernel(
             for local in 0..tile_len {
                 let col = s_idx[local] as usize;
                 let val = s_val[local];
-                let packed_byte = (packed_weights[col * out_words + ow] >> byte_shift) & 0xFFu32;
-                if packed_byte != 0u32 {
-                    let c0 = packed_byte & 3u32;
-                    let c1 = (packed_byte >> 2u32) & 3u32;
-                    let c2 = (packed_byte >> 4u32) & 3u32;
-                    let c3 = (packed_byte >> 6u32) & 3u32;
-
-                    acc0 += select((c0 & 1u32) != 0u32, val, i32::new(0))
-                        - select((c0 & 2u32) != 0u32, val, i32::new(0));
-                    acc1 += select((c1 & 1u32) != 0u32, val, i32::new(0))
-                        - select((c1 & 2u32) != 0u32, val, i32::new(0));
-                    acc2 += select((c2 & 1u32) != 0u32, val, i32::new(0))
-                        - select((c2 & 2u32) != 0u32, val, i32::new(0));
-                    acc3 += select((c3 & 1u32) != 0u32, val, i32::new(0))
-                        - select((c3 & 2u32) != 0u32, val, i32::new(0));
-                }
+                let code = (packed_weights[col * out_words + ow] >> bit_shift) & 3u32;
+                acc += select((code & 1u32) != 0u32, val, i32::new(0))
+                    - select((code & 2u32) != 0u32, val, i32::new(0));
             }
         }
         sync_cube();
@@ -4283,25 +4249,9 @@ pub fn spike_bitlinear_gated_residual_kernel(
     let zero_f = f32::new(0.0_f32);
     let r_off = r_offset as usize;
 
-    let o0 = f32::cast_from(acc0) * gamma;
-    let s0 = one_f / (one_f + (zero_f - r_raw[r_off + j_base]).exp());
-    x[j_base] += s0 * o0;
-
-    if j_base + 1usize < n_out {
-        let o1 = f32::cast_from(acc1) * gamma;
-        let s1 = one_f / (one_f + (zero_f - r_raw[r_off + j_base + 1usize]).exp());
-        x[j_base + 1usize] += s1 * o1;
-    }
-    if j_base + 2usize < n_out {
-        let o2 = f32::cast_from(acc2) * gamma;
-        let s2 = one_f / (one_f + (zero_f - r_raw[r_off + j_base + 2usize]).exp());
-        x[j_base + 2usize] += s2 * o2;
-    }
-    if j_base + 3usize < n_out {
-        let o3 = f32::cast_from(acc3) * gamma;
-        let s3 = one_f / (one_f + (zero_f - r_raw[r_off + j_base + 3usize]).exp());
-        x[j_base + 3usize] += s3 * o3;
-    }
+    let o_val = f32::cast_from(acc) * gamma;
+    let sig_r = one_f / (one_f + (zero_f - r_raw[r_off + j]).exp());
+    x[j] += sig_r * o_val;
 }
 
 /// Launches [`spike_bitlinear_gated_residual_kernel`] into `x` with zero intermediate buffers.
@@ -4328,9 +4278,8 @@ pub fn launch_spike_bitlinear_gated_residual_into(
     if d_out == 0 {
         return;
     }
-    let total_quads = d_out.div_ceil(4);
-    let cube_dim = CubeDim::new_1d(FAST_CUBE_DIM);
-    let cube_count = cube_count_for_threads(total_quads, FAST_CUBE_DIM);
+    let cube_dim = CubeDim::new_1d(SPIKE_GEMV_CUBE_DIM);
+    let cube_count = cube_count_for_threads(d_out, SPIKE_GEMV_CUBE_DIM);
 
     spike_bitlinear_gated_residual_kernel::launch(
         client,
@@ -4562,6 +4511,7 @@ pub fn ln_and_time_mix_shift_rkv_kernel(
     sync_cube();
 
     let mean = shared[0usize] * inv_n;
+    sync_cube();
 
     let mut local_sq = f32::new(0.0_f32);
     for c in range_stepped(tid, n, stride) {
@@ -5648,6 +5598,7 @@ pub fn ln_time_mix_shift_rkv_and_lora_kernel(
     sync_cube();
 
     let mean = shared[0usize] * inv_n;
+    sync_cube();
 
     let mut local_sq = f32::new(0.0_f32);
     for c in range_stepped(tid, n, stride) {
@@ -5859,6 +5810,7 @@ pub fn embed_ln_time_mix_shift_rkv_and_lora_kernel(
     sync_cube();
 
     let mean = shared[0usize] * inv_n;
+    sync_cube();
 
     let mut local_sq = f32::new(0.0_f32);
     for c in range_stepped(tid, n, stride) {
@@ -6057,6 +6009,7 @@ pub fn ln_and_chan_mix_shift_kr_kernel(
     sync_cube();
 
     let mean = shared[0usize] * inv_n;
+    sync_cube();
 
     let mut local_sq = f32::new(0.0_f32);
     for c in range_stepped(tid, n, stride) {
@@ -6607,6 +6560,7 @@ pub fn spike_bitlinear_gated_residual_and_ln_cmix_shift_kernel(
     sync_cube();
 
     let mean = shared[0usize] * inv_n;
+    sync_cube();
 
     let mut local_sq = zero_f;
     for c in range_stepped(tid, n, stride) {
@@ -6951,6 +6905,7 @@ pub fn spike_bitlinear_gated_residual_and_ln_tmix_shift_lora_kernel(
     sync_cube();
 
     let mean = shared[0usize] * inv_n;
+    sync_cube();
 
     let mut local_sq = zero_f;
     for c in range_stepped(tid, n, stride) {
@@ -7351,6 +7306,7 @@ pub fn spike_bitlinear_gated_residual_and_ln_out_kernel(
     sync_cube();
 
     let mean = shared[0usize] * inv_n;
+    sync_cube();
 
     let mut local_sq = zero_f;
     for c in range_stepped(tid, n, stride) {

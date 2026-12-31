@@ -29,29 +29,25 @@ use serde::{Deserialize, Serialize};
 use snn_kernels::default_gpu_client_with_name;
 use snn_kernels::gpu_fast::{
     CMIX_ACT_LIF, CMIX_ACT_RELU_SQ, CMIX_ACT_SILU, GpuFastClient, GpuFastHandle,
-    MAX_SHARED_FAST_DIM, can_fuse_ln_tmix_shift_lora, can_fuse_vproj_tmix_shift_lora,
-    channel_mix_lif_step_fused_cpu_with_act, gpu_alloc_f32, gpu_alloc_i32, gpu_read_f32,
-    gpu_stream_sync, gpu_upload_f32, gpu_upload_u32, int8_bitlinear_2bit_gemv_into_cpu,
-    launch_channel_mix_lif_step_fused_act_into, launch_cmix_k_prune_int8_zero_buf_into,
-    launch_cmix_k_prune_topk_buf_into, launch_copy_f32_buffer,
-    launch_dynamic_decay_lora_fused_into, launch_embed_ln_time_mix_shift_rkv_and_lora_into,
-    launch_embed_lookup_and_reset_layer_spikes, launch_int8_bitlinear_gemv_into,
-    launch_int8_bitlinear_kr_fused_into, launch_int8_bitlinear_rkv_fused_buf_into,
-    launch_layer_norm_1d_into, launch_lm_head_fp32_gemv_into,
-    launch_lm_head_fp32_gemv_with_meta_into, launch_lm_head_int8_gemv_with_meta_into,
-    launch_ln_and_chan_mix_shift_into, launch_ln_and_chan_mix_shift_kr_into,
-    launch_ln_and_time_mix_shift_into, launch_ln_and_time_mix_shift_rkv_into,
-    launch_ln_time_mix_shift_rkv_and_lora_into, launch_rwkv_lif_step_fused_into,
-    launch_rwkv_lif_step_fused_packed_with_dw_offset_into,
-    launch_sigmoid_gate_residual_add_into,
-    launch_spike_bitlinear_gated_residual_and_ln_cmix_shift_into,
-    launch_spike_bitlinear_gated_residual_and_ln_out_into,
-    launch_spike_bitlinear_gated_residual_and_ln_tmix_shift_lora_into,
-    launch_spike_bitlinear_gated_residual_into, launch_zero_f32_buffer, lm_head_fp32_gemv_into_cpu,
-    lm_head_int8_gemv_into_cpu, pack_int8_rows_warp_coalesced_u32,
-    quantize_col_major_linear_rows_int8, quantize_lm_head_rows_int8,
-    repack_col_major_2bit_from_bitplanes, repack_row_major_2bit_from_bitplanes,
-    rwkv_lif_step_fused_cpu, spike_bitlinear_event_driven_into_cpu,
+    MAX_SHARED_FAST_DIM, can_fuse_ln_tmix_shift_lora, channel_mix_lif_step_fused_cpu_with_act,
+    gpu_alloc_f32, gpu_alloc_i32, gpu_read_f32, gpu_stream_sync, gpu_upload_f32, gpu_upload_u32,
+    int8_bitlinear_2bit_gemv_into_cpu, launch_channel_mix_lif_step_fused_act_into,
+    launch_cmix_k_prune_int8_zero_buf_into, launch_cmix_k_prune_topk_buf_into,
+    launch_copy_f32_buffer, launch_dynamic_decay_lora_fused_into,
+    launch_embed_ln_time_mix_shift_rkv_and_lora_into, launch_embed_lookup_and_reset_layer_spikes,
+    launch_int8_bitlinear_gemv_into, launch_int8_bitlinear_kr_fused_into,
+    launch_int8_bitlinear_rkv_fused_buf_into, launch_layer_norm_1d_into,
+    launch_lm_head_fp32_gemv_into, launch_lm_head_fp32_gemv_with_meta_into,
+    launch_lm_head_int8_gemv_with_meta_into, launch_ln_and_chan_mix_shift_into,
+    launch_ln_and_chan_mix_shift_kr_into, launch_ln_and_time_mix_shift_into,
+    launch_ln_and_time_mix_shift_rkv_into, launch_ln_time_mix_shift_rkv_and_lora_into,
+    launch_rwkv_lif_step_fused_into, launch_rwkv_lif_step_fused_packed_with_dw_offset_into,
+    launch_sigmoid_gate_residual_add_into, launch_spike_bitlinear_gated_residual_into,
+    launch_zero_f32_buffer, lm_head_fp32_gemv_into_cpu, lm_head_int8_gemv_into_cpu,
+    pack_int8_rows_warp_coalesced_u32, quantize_col_major_linear_rows_int8,
+    quantize_lm_head_rows_int8, repack_col_major_2bit_from_bitplanes,
+    repack_row_major_2bit_from_bitplanes, rwkv_lif_step_fused_cpu,
+    spike_bitlinear_event_driven_into_cpu,
 };
 
 use crate::{
@@ -775,8 +771,6 @@ pub fn estimate_gpu_fast_kernel_launches_per_token(
     let rkv_fused = is_cont_bit && d.div_ceil(16) * 16 <= MAX_SHARED_FAST_DIM;
     let kr_fused = is_cont_bit && d.div_ceil(16) * 16 <= MAX_SHARED_FAST_DIM;
     let tm_lora_packed = can_fuse_ln_tmix_shift_lora(d, has_dyn, rank);
-    let can_fuse_after_vproj =
-        rkv_fused && tm_lora_packed && can_fuse_vproj_tmix_shift_lora(d, has_dyn, rank);
     let o_is_bit2 =
         !config.use_dense_baseline && config.use_bitlinear_o_proj && !config.no_spike_ternary;
     let o_is_int8 =
@@ -788,7 +782,6 @@ pub fn estimate_gpu_fast_kernel_launches_per_token(
 
     let mut launches = 0usize;
     let mut tm_shift_prepared = false;
-    let mut ln_out_prepared = false;
 
     // 0. Embedding + layer-spike reset (+ optional Layer 0 ln1/shift/LoRA fusion)
     if n_layers > 0 && rkv_fused && tm_lora_packed {
@@ -798,7 +791,7 @@ pub fn estimate_gpu_fast_kernel_launches_per_token(
         launches += 1;
     }
 
-    // 1. All residual blocks
+    // 1. All residual blocks (Phase 2b high-occupancy schedule: 8 launches/layer)
     for layer_idx in 0..n_layers {
         let d_ffn = config.d_ffn_for_layer(layer_idx);
         if !tm_shift_prepared {
@@ -829,12 +822,8 @@ pub fn estimate_gpu_fast_kernel_launches_per_token(
         // TimeMix RWKV + LIF + spike compaction
         launches += 1;
 
-        // TimeMix o_proj (+ optional fused ln2 + cmix_shift_kr)
-        let mut cm_shift_prepared = false;
-        if o_is_bit2 && d <= MAX_SHARED_FAST_DIM && kr_fused {
-            launches += 1;
-            cm_shift_prepared = true;
-        } else if o_is_bit2 {
+        // TimeMix o_proj (high-occupancy multi-cube SpikeBitLinear + gate + residual)
+        if o_is_bit2 {
             launches += 1;
         } else if o_is_int8 {
             launches += int8_bitlinear_launch_count(d) + 1;
@@ -842,10 +831,8 @@ pub fn estimate_gpu_fast_kernel_launches_per_token(
             launches += 2;
         }
 
-        // ChannelMix ln2 + shift (if not fused into o_proj)
-        if !cm_shift_prepared {
-            launches += 1;
-        }
+        // ChannelMix ln2 + token-shift
+        launches += 1;
 
         // Optional ChannelMix k_proj input pruning mask
         if cmix_k_prune.is_enabled() {
@@ -875,17 +862,9 @@ pub fn estimate_gpu_fast_kernel_launches_per_token(
         // ChannelMix LIF/SiLU/ReLU^2 + spike compaction
         launches += 1;
 
-        // ChannelMix v_proj (+ optional fused next_ln1_shift_lora or ln_out)
+        // ChannelMix v_proj (high-occupancy multi-cube SpikeBitLinear + gate + residual)
         if v_is_bit2 {
-            if layer_idx + 1 < n_layers && can_fuse_after_vproj {
-                launches += 1;
-                tm_shift_prepared = true;
-            } else if layer_idx + 1 == n_layers && d <= MAX_SHARED_FAST_DIM {
-                launches += 1;
-                ln_out_prepared = true;
-            } else {
-                launches += 1;
-            }
+            launches += 1;
         } else if v_is_int8 {
             launches += int8_bitlinear_launch_count(d_ffn) + 1;
         } else {
@@ -893,10 +872,8 @@ pub fn estimate_gpu_fast_kernel_launches_per_token(
         }
     }
 
-    // 2. Final ln_out (if not fused into last layer's v_proj) + lm_head (with inline spike_meta copy)
-    if !ln_out_prepared {
-        launches += 1;
-    }
+    // 2. Final ln_out + lm_head (with inline spike_meta copy)
+    launches += 1;
     launches += if lm_head_int8 && d.div_ceil(4) * 4 > MAX_SHARED_FAST_DIM {
         2
     } else {
@@ -1525,15 +1502,13 @@ struct HwFusedRkv {
 }
 
 /// Fused `[ln1, mix_{r,k,v,(w)}, decay_w1, b1, decay_w2, b2]` parameter buffer enabling single-launch
-/// `ln_time_mix_shift_rkv_and_lora_kernel`, `embed_ln_time_mix_shift_rkv_and_lora_kernel`, and
-/// `spike_bitlinear_gated_residual_and_ln_tmix_shift_lora_kernel`.
+/// `ln_time_mix_shift_rkv_and_lora_kernel` and `embed_ln_time_mix_shift_rkv_and_lora_kernel`.
 struct HwFusedTmLora {
     tm_and_lora_params: GpuFastHandle,
     tm_and_lora_params_len: usize,
     rank: usize,
     has_b1: bool,
     has_b2: bool,
-    can_fuse_after_vproj: bool,
 }
 
 /// Fused ChannelMix `[k_proj, r_proj]` packed 2-bit weight buffer enabling 1 single GPU launch
@@ -1911,7 +1886,6 @@ impl FastGpuSpikingRwkv {
                                 rank,
                                 has_b1: decay_w1.bias.is_some(),
                                 has_b2: decay_w2.bias.is_some(),
-                                can_fuse_after_vproj: can_fuse_vproj_tmix_shift_lora(d, true, rank),
                             })
                         } else {
                             None
@@ -1937,7 +1911,6 @@ impl FastGpuSpikingRwkv {
                                 rank: 0,
                                 has_b1: false,
                                 has_b2: false,
-                                can_fuse_after_vproj: can_fuse_vproj_tmix_shift_lora(d, false, 0),
                             })
                         } else {
                             None
@@ -2468,7 +2441,6 @@ impl FastGpuSpikingRwkv {
         let idx_offset = sc.idx_offset;
         let mut tm_shift_prepared = false;
         let mut tm_dw_in_packed = false;
-        let mut ln_out_prepared = false;
 
         // 0. Embedding lookup + reset per-layer spike counters (+ fused Layer 0 ln1/shift/LoRA!)
         let t0 = PROFILED.then(Instant::now);
@@ -2520,7 +2492,7 @@ impl FastGpuSpikingRwkv {
         }
         sync_and_split(t0, &mut dispatch_us, &mut rwkv_decay_lif_us);
 
-        // 1. All residual blocks on GPU (ZERO intermediate host syncs; Phase 2 <= 6 launches/layer!)
+        // 1. All residual blocks on GPU (ZERO intermediate host syncs; Phase 2b: 8 high-occupancy launches/layer!)
         for (layer_idx, (block, lay)) in hw.blocks.iter().zip(self.state_layouts.iter()).enumerate()
         {
             let layer_spike_off = 1 + layer_idx;
@@ -2738,7 +2710,6 @@ impl FastGpuSpikingRwkv {
                 (sc.r_raw.clone(), d)
             };
             let use_fused_kr = block.channel_mix.kr_fused.is_some();
-            let mut cm_shift_prepared = false;
 
             match &tm.o_proj {
                 HwSpikeProj::Bit2 {
@@ -2749,53 +2720,25 @@ impl FastGpuSpikingRwkv {
                     packed_col_major,
                 } => {
                     let t_spk = PROFILED.then(Instant::now);
-                    if d <= MAX_SHARED_FAST_DIM && use_fused_kr {
-                        // Phase 2 Fusion: SpikeBitLinear o_proj + Gate + Residual + ln2 + ChannelMix Shift!
-                        launch_spike_bitlinear_gated_residual_and_ln_cmix_shift_into(
-                            client,
-                            sc.active_idx_and_counts.clone(),
-                            sc.idx_buf_len,
-                            sc.active_val.clone(),
-                            sc.val_buf_len,
-                            packed_col_major.clone(),
-                            r_gate_handle,
-                            r_gate_len,
-                            sc.x.clone(),
-                            block.channel_mix.cm_params_1d.clone(),
-                            state_handle.clone(),
-                            self.state_flat_len,
-                            sc.x_kr.clone(),
-                            *d_in,
-                            *d_out,
-                            *out_words_per_in,
-                            0,
-                            idx_offset,
-                            0,
-                            lay.chan_prev_x_off,
-                            *gamma,
-                            block.channel_mix.ln2_eps,
-                        );
-                        cm_shift_prepared = true;
-                    } else {
-                        launch_spike_bitlinear_gated_residual_into(
-                            client,
-                            sc.active_idx_and_counts.clone(),
-                            sc.idx_buf_len,
-                            sc.active_val.clone(),
-                            sc.val_buf_len,
-                            packed_col_major.clone(),
-                            r_gate_handle,
-                            r_gate_len,
-                            sc.x.clone(),
-                            *d_in,
-                            *d_out,
-                            *out_words_per_in,
-                            0,
-                            idx_offset,
-                            0,
-                            *gamma,
-                        );
-                    }
+                    // High-occupancy multi-cube SpikeBitLinear o_proj + Gate + Residual (d_out / 32 cubes)
+                    launch_spike_bitlinear_gated_residual_into(
+                        client,
+                        sc.active_idx_and_counts.clone(),
+                        sc.idx_buf_len,
+                        sc.active_val.clone(),
+                        sc.val_buf_len,
+                        packed_col_major.clone(),
+                        r_gate_handle,
+                        r_gate_len,
+                        sc.x.clone(),
+                        *d_in,
+                        *d_out,
+                        *out_words_per_in,
+                        0,
+                        idx_offset,
+                        0,
+                        *gamma,
+                    );
                     kernel_launches += 1;
                     sync_and_split(t_spk, &mut dispatch_us, &mut spike_bitlinear_us);
                 }
@@ -2869,37 +2812,35 @@ impl FastGpuSpikingRwkv {
             }
 
             // ChannelMix (100% on GPU!)
-            if !cm_shift_prepared || self.cmix_k_prune.is_enabled() {
+            {
                 let t_cm_shift = PROFILED.then(Instant::now);
-                if !cm_shift_prepared {
-                    if use_fused_kr {
-                        launch_ln_and_chan_mix_shift_kr_into(
-                            client,
-                            sc.x.clone(),
-                            block.channel_mix.cm_params_1d.clone(),
-                            state_handle.clone(),
-                            self.state_flat_len,
-                            sc.x_kr.clone(),
-                            d,
-                            lay.chan_prev_x_off,
-                            block.channel_mix.ln2_eps,
-                        );
-                    } else {
-                        launch_ln_and_chan_mix_shift_into(
-                            client,
-                            sc.x.clone(),
-                            block.channel_mix.cm_params_1d.clone(),
-                            state_handle.clone(),
-                            self.state_flat_len,
-                            sc.xk.clone(),
-                            sc.xr.clone(),
-                            d,
-                            lay.chan_prev_x_off,
-                            block.channel_mix.ln2_eps,
-                        );
-                    }
-                    kernel_launches += 1;
+                if use_fused_kr {
+                    launch_ln_and_chan_mix_shift_kr_into(
+                        client,
+                        sc.x.clone(),
+                        block.channel_mix.cm_params_1d.clone(),
+                        state_handle.clone(),
+                        self.state_flat_len,
+                        sc.x_kr.clone(),
+                        d,
+                        lay.chan_prev_x_off,
+                        block.channel_mix.ln2_eps,
+                    );
+                } else {
+                    launch_ln_and_chan_mix_shift_into(
+                        client,
+                        sc.x.clone(),
+                        block.channel_mix.cm_params_1d.clone(),
+                        state_handle.clone(),
+                        self.state_flat_len,
+                        sc.xk.clone(),
+                        sc.xr.clone(),
+                        d,
+                        lay.chan_prev_x_off,
+                        block.channel_mix.ln2_eps,
+                    );
                 }
+                kernel_launches += 1;
                 if self.cmix_k_prune.is_enabled() {
                     let (xk_target, xk_buf_len) = if use_fused_kr {
                         (sc.x_kr.clone(), 2 * d)
@@ -3045,86 +2986,25 @@ impl FastGpuSpikingRwkv {
                     packed_col_major,
                 } => {
                     let t_cm_spk = PROFILED.then(Instant::now);
-                    if layer_idx + 1 < n_layers
-                        && let Some(next_block) = hw.blocks.get(layer_idx + 1)
-                        && let Some(next_lay) = self.state_layouts.get(layer_idx + 1)
-                        && next_block.time_mix.rkv_fused.is_some()
-                        && let Some(next_tm_lora) = &next_block.time_mix.tm_lora_packed
-                        && next_tm_lora.can_fuse_after_vproj
-                    {
-                        // Phase 2 Fusion: ChannelMix v_proj + Gate + Residual + NEXT ln1/shift/LoRA!
-                        launch_spike_bitlinear_gated_residual_and_ln_tmix_shift_lora_into(
-                            client,
-                            sc.active_idx_and_counts.clone(),
-                            sc.idx_buf_len,
-                            sc.active_val.clone(),
-                            sc.val_buf_len,
-                            packed_col_major.clone(),
-                            sc.r_ch.clone(),
-                            sc.x.clone(),
-                            next_tm_lora.tm_and_lora_params.clone(),
-                            next_tm_lora.tm_and_lora_params_len,
-                            state_handle.clone(),
-                            self.state_flat_len,
-                            sc.x_rkv_and_dw.clone(),
-                            sc.x_rkv_and_dw_len,
-                            *d_in,
-                            *d_out,
-                            next_tm_lora.rank,
-                            *out_words_per_in,
-                            0,
-                            idx_offset,
-                            next_lay.time_prev_x_off,
-                            *gamma,
-                            next_block.time_mix.ln1_eps,
-                            next_block.time_mix.dynamic_decay.is_some(),
-                            next_tm_lora.has_b1,
-                            next_tm_lora.has_b2,
-                        );
-                        tm_shift_prepared = true;
-                        tm_dw_in_packed = true;
-                    } else if layer_idx + 1 == n_layers && d <= MAX_SHARED_FAST_DIM {
-                        // Phase 2 Fusion: Last-layer ChannelMix v_proj + Gate + Residual + final ln_out!
-                        launch_spike_bitlinear_gated_residual_and_ln_out_into(
-                            client,
-                            sc.active_idx_and_counts.clone(),
-                            sc.idx_buf_len,
-                            sc.active_val.clone(),
-                            sc.val_buf_len,
-                            packed_col_major.clone(),
-                            sc.r_ch.clone(),
-                            sc.x.clone(),
-                            hw.ln_out_params_1d.clone(),
-                            sc.h_norm.clone(),
-                            *d_in,
-                            *d_out,
-                            *out_words_per_in,
-                            0,
-                            idx_offset,
-                            *gamma,
-                            hw.ln_out_eps,
-                        );
-                        ln_out_prepared = true;
-                    } else {
-                        launch_spike_bitlinear_gated_residual_into(
-                            client,
-                            sc.active_idx_and_counts.clone(),
-                            sc.idx_buf_len,
-                            sc.active_val.clone(),
-                            sc.val_buf_len,
-                            packed_col_major.clone(),
-                            sc.r_ch.clone(),
-                            d,
-                            sc.x.clone(),
-                            *d_in,
-                            *d_out,
-                            *out_words_per_in,
-                            0,
-                            idx_offset,
-                            0,
-                            *gamma,
-                        );
-                    }
+                    // High-occupancy multi-cube SpikeBitLinear v_proj + Gate + Residual (d_out / 32 cubes)
+                    launch_spike_bitlinear_gated_residual_into(
+                        client,
+                        sc.active_idx_and_counts.clone(),
+                        sc.idx_buf_len,
+                        sc.active_val.clone(),
+                        sc.val_buf_len,
+                        packed_col_major.clone(),
+                        sc.r_ch.clone(),
+                        d,
+                        sc.x.clone(),
+                        *d_in,
+                        *d_out,
+                        *out_words_per_in,
+                        0,
+                        idx_offset,
+                        0,
+                        *gamma,
+                    );
                     kernel_launches += 1;
                     sync_and_split(t_cm_spk, &mut dispatch_us, &mut spike_bitlinear_us);
                 }
@@ -3198,19 +3078,17 @@ impl FastGpuSpikingRwkv {
             }
         }
 
-        // 2. Final LayerNorm (if not fused into final v_proj) + LM Head (with inline per-layer spike meta!)
+        // 2. Final LayerNorm + LM Head (with inline per-layer spike meta!)
         let t_lm = PROFILED.then(Instant::now);
-        if !ln_out_prepared {
-            launch_layer_norm_1d_into(
-                client,
-                sc.x.clone(),
-                hw.ln_out_params_1d.clone(),
-                sc.h_norm.clone(),
-                d,
-                hw.ln_out_eps,
-            );
-            kernel_launches += 1;
-        }
+        launch_layer_norm_1d_into(
+            client,
+            sc.x.clone(),
+            hw.ln_out_params_1d.clone(),
+            sc.h_norm.clone(),
+            d,
+            hw.ln_out_eps,
+        );
+        kernel_launches += 1;
         match &hw.lm_head {
             HwLmHead::Fp32 {
                 weights,
@@ -4241,44 +4119,48 @@ mod tests {
         let no_prune = CmixKPruneConfig::default();
 
         // 1. 500M TerSpike v2 (22 layers, d=1280, d_ffn=5120, dynamic decay rank 64)
-        //    Original: 334/tok (15/layer) -> Phase 1: 224/tok (10/layer) -> Phase 2: 134/tok (6/layer)!
+        //    Original: 334/tok (15/layer) -> Phase 1: 224/tok (10/layer)
+        //    -> Phase 2b (high-occupancy multi-cube SpikeBitLinear): 178/tok (8/layer)!
         let cfg_500m = ModelPreset::P500m.to_config();
         let launches_500m_fp32 =
             estimate_gpu_fast_kernel_launches_per_token(&cfg_500m, false, no_prune);
         let launches_500m_int8 =
             estimate_gpu_fast_kernel_launches_per_token(&cfg_500m, true, no_prune);
-        assert_eq!(launches_500m_fp32, 1 + 22 * 6 + 1);
-        assert_eq!(launches_500m_int8, 1 + 22 * 6 + 1);
-        assert_eq!(launches_500m_int8, 134);
-        assert!(launches_500m_int8 < 160, "500M launches {launches_500m_int8} must drop well below 223 baseline");
+        assert_eq!(launches_500m_fp32, 1 + 22 * 8 + 1);
+        assert_eq!(launches_500m_int8, 1 + 22 * 8 + 1);
+        assert_eq!(launches_500m_int8, 178);
+        assert!(
+            launches_500m_int8 < 200,
+            "500M launches {launches_500m_int8} must stay well below Phase 1 224 baseline"
+        );
         let per_layer_500m = (launches_500m_int8 as f64) / (cfg_500m.n_layers as f64);
         assert!(
-            per_layer_500m <= 7.0,
-            "500M amortized launches/layer {per_layer_500m:.2} > 7.0"
+            per_layer_500m <= 8.2,
+            "500M amortized launches/layer {per_layer_500m:.2} > 8.2"
         );
 
-        // Static decay 500M also achieves exact 6 launches/layer (134/tok)
+        // Static decay 500M also achieves exact 8 steady-state launches/layer (178/tok)
         let cfg_500m_static = cfg_500m.clone().with_dynamic_decay(false);
         assert_eq!(
             estimate_gpu_fast_kernel_launches_per_token(&cfg_500m_static, true, no_prune),
-            134
+            178
         );
 
-        // With CmixKPruneConfig enabled (+1 mask launch/layer -> 7/layer = 156/tok)
+        // With CmixKPruneConfig enabled (+1 mask launch/layer -> 9/layer = 200/tok)
         let prune_teal = CmixKPruneConfig {
             mode: CmixKPruneMode::Teal,
             sparsity: 0.5,
         };
         assert_eq!(
             estimate_gpu_fast_kernel_launches_per_token(&cfg_500m, true, prune_teal),
-            134 + cfg_500m.n_layers
+            178 + cfg_500m.n_layers
         );
 
-        // 2. 3B TerSpike v2 (n_layers=34, d=2560, dynamic decay rank 64) -> 1 + 34*6 + 1 = 206/tok!
+        // 2. 3B TerSpike v2 (n_layers=34, d=2560, dynamic decay rank 64) -> 1 + 34*8 + 1 = 274/tok!
         let cfg_3b = ModelPreset::P3b.to_config();
         let launches_3b = estimate_gpu_fast_kernel_launches_per_token(&cfg_3b, true, no_prune);
-        assert_eq!(launches_3b, 1 + cfg_3b.n_layers * 6 + 1);
-        assert!((launches_3b as f64) / (cfg_3b.n_layers as f64) <= 7.0);
+        assert_eq!(launches_3b, 1 + cfg_3b.n_layers * 8 + 1);
+        assert!((launches_3b as f64) / (cfg_3b.n_layers as f64) <= 8.2);
 
         // 3. Small dynamic-decay model profiled end-to-end verifies GpuStepProfile.kernel_launches
         //    + format_table() output + serde roundtrip!
@@ -4292,7 +4174,7 @@ mod tests {
         let model = deterministic_model(&small_cfg, 0x7701);
         let packed = model.into_packed_inference();
         let engine = FastGpuSpikingRwkv::from_packed_cpu_sim(&packed, true);
-        let expected_small = 1 + 4 * 6 + 1;
+        let expected_small = 1 + 4 * 8 + 1;
         assert_eq!(engine.estimated_kernel_launches_per_token(), expected_small);
 
         let mut st = engine.init_state();
@@ -4302,7 +4184,7 @@ mod tests {
         }
         let mean = acc.mean_profile();
         assert_eq!(mean.kernel_launches, expected_small);
-        assert!((mean.kernel_launches as f64) / (small_cfg.n_layers as f64) <= 7.0);
+        assert!((mean.kernel_launches as f64) / (small_cfg.n_layers as f64) <= 9.0);
         let table = acc.format_table(engine.backend_label(), engine.mode_label());
         assert!(table.contains("Kernel Launches"));
         assert!(table.contains(&format!("{expected_small} launches/tok")));
@@ -4369,7 +4251,7 @@ mod tests {
             assert_eq!(gpu_var.cmix_k_prune_config(), prune_cfg);
             assert_eq!(
                 gpu_var.estimated_kernel_launches_per_token(),
-                1 + 3 * 7 + 1
+                1 + 3 * 9 + 1
             );
 
             let mut st_r = packed_var.init_packed_state();
@@ -4385,5 +4267,81 @@ mod tests {
             }
             assert!(md < 1e-4, "prune {:?} max_diff={md:.6e}", prune_cfg.mode);
         }
+    }
+
+    #[test]
+    fn phase2b_multi_stride_parity_d_gt_256_fp32_and_int8_lm_head() {
+        // Strictly exceeds CUBE_DIM = 256 so every LayerNorm, LIF, LoRA, RKV, KR, and
+        // multi-cube SpikeBitLinear (`512 / 32 = 16` cubes) loop exercises multiple strides!
+        let cfg = SpikingRwkvConfig::new(256, 512, 2)
+            .with_ffn_mult(2) // d_ffn = 1024 (> 256)
+            .with_lif(LifConfig::default().with_max_spike_level(2))
+            .with_bitlinear_all(true)
+            .with_dynamic_decay(true)
+            .with_decay_lora_rank(64)
+            .with_anchored_decay(true)
+            .with_tie_embeddings(true);
+        assert_eq!(cfg.d_model, 512);
+        assert_eq!(cfg.d_ffn(), 1024);
+
+        let model = deterministic_model(&cfg, 0x9902);
+        let packed = model.into_packed_inference();
+
+        // 1. FP32 lm_head: strict < 1e-4 max_abs_diff and 16/16 (100%) Top-1 match
+        let gpu_fp32 = FastGpuSpikingRwkv::from_packed(&packed, false);
+        assert_eq!(gpu_fp32.estimated_kernel_launches_per_token(), 1 + 2 * 8 + 1);
+        let mut st_ref = packed.init_packed_state();
+        let mut st_fp32 = gpu_fp32.init_state();
+        let mut max_diff_fp32 = 0.0_f32;
+        let mut top1_fp32 = 0usize;
+
+        // 2. INT8 lm_head: exact fire-rate parity, bounded quantization error, high Top-1 match
+        let gpu_int8 = FastGpuSpikingRwkv::from_packed(&packed, true);
+        assert_eq!(gpu_int8.estimated_kernel_launches_per_token(), 1 + 2 * 8 + 1);
+        let mut st_int8 = gpu_int8.init_state();
+        let mut max_diff_int8 = 0.0_f32;
+        let mut top1_int8 = 0usize;
+
+        for step in 0..16 {
+            let tok = (step * 17 + 11) % cfg.vocab_size;
+            let (l_ref, f_ref) = packed.forward_step_packed(tok, &mut st_ref);
+            let (l_fp32, f_fp32) = gpu_fp32.forward_step(tok, &mut st_fp32);
+            let (l_int8, f_int8) = gpu_int8.forward_step(tok, &mut st_int8);
+
+            assert!(
+                (f_ref - f_fp32).abs() <= 1e-6,
+                "step {step}: fp32 fire mismatch {f_ref} vs {f_fp32}"
+            );
+            assert!(
+                (f_ref - f_int8).abs() <= 1e-6,
+                "step {step}: int8 fire mismatch {f_ref} vs {f_int8}"
+            );
+
+            max_diff_fp32 = max_diff_fp32.max(max_abs_diff(&l_ref, &l_fp32));
+            max_diff_int8 = max_diff_int8.max(max_abs_diff(&l_ref, &l_int8));
+            if argmax(&l_ref) == argmax(&l_fp32) {
+                top1_fp32 += 1;
+            }
+            if argmax(&l_ref) == argmax(&l_int8) {
+                top1_int8 += 1;
+            }
+        }
+
+        assert!(
+            max_diff_fp32 < 1e-4,
+            "multi-stride d=512 FP32 lm_head max_abs_diff={max_diff_fp32:.6e} >= 1e-4"
+        );
+        assert_eq!(
+            top1_fp32, 16,
+            "multi-stride d=512 FP32 lm_head Top-1 {top1_fp32}/16 != 16/16"
+        );
+        assert!(
+            max_diff_int8 < 0.25,
+            "multi-stride d=512 INT8 lm_head max_abs_diff={max_diff_int8:.6e} >= 0.25"
+        );
+        assert!(
+            top1_int8 >= 14,
+            "multi-stride d=512 INT8 lm_head Top-1 {top1_int8}/16 < 14/16"
+        );
     }
 }
