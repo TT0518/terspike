@@ -227,6 +227,241 @@ impl SnnpV3Header {
 }
 
 // ============================================================================
+// Portable SIMD Inner-Loop Helpers (Zero External Crates)
+// ============================================================================
+
+#[inline]
+pub(crate) fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let n = a.len();
+    let chunks = n / 4;
+    let rem_start = chunks * 4;
+    let mut a0 = 0.0_f32;
+    let mut a1 = 0.0_f32;
+    let mut a2 = 0.0_f32;
+    let mut a3 = 0.0_f32;
+    for k in 0..chunks {
+        let c = k * 4;
+        a0 += a[c] * b[c];
+        a1 += a[c + 1] * b[c + 1];
+        a2 += a[c + 2] * b[c + 2];
+        a3 += a[c + 3] * b[c + 3];
+    }
+    let mut acc = (a0 + a1) + (a2 + a3);
+    for c in rem_start..n {
+        acc += a[c] * b[c];
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps(v, 1);
+    let lo = _mm256_castps256_ps128(v);
+    let sum128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_movehl_ps(shuf, sums);
+    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let va0 = unsafe { _mm256_loadu_ps(ap.add(i)) };
+        let vb0 = unsafe { _mm256_loadu_ps(bp.add(i)) };
+        let va1 = unsafe { _mm256_loadu_ps(ap.add(i + 8)) };
+        let vb1 = unsafe { _mm256_loadu_ps(bp.add(i + 8)) };
+        acc0 = _mm256_fmadd_ps(va0, vb0, acc0);
+        acc1 = _mm256_fmadd_ps(va1, vb1, acc1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let va0 = unsafe { _mm256_loadu_ps(ap.add(i)) };
+        let vb0 = unsafe { _mm256_loadu_ps(bp.add(i)) };
+        acc0 = _mm256_fmadd_ps(va0, vb0, acc0);
+        i += 8;
+    }
+    let mut acc = unsafe { hsum256_ps(_mm256_add_ps(acc0, acc1)) };
+    while i < n {
+        acc += unsafe { *ap.add(i) * *bp.add(i) };
+        i += 1;
+    }
+    acc
+}
+
+/// Runtime-dispatched SIMD FP32 dot product (`AVX2+FMA` on x86_64, scalar fallback elsewhere).
+#[inline]
+pub(crate) fn dot_f32_simd(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if a.len() >= 16
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            return unsafe { dot_f32_avx2_fma(a, b) };
+        }
+    }
+    dot_f32_scalar(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_i8_f32_avx2_fma(row: &[i8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = row.len();
+    let rp = row.as_ptr();
+    let xp = x.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let r8_0 = unsafe { _mm_loadl_epi64(rp.add(i) as *const __m128i) };
+        let r8_1 = unsafe { _mm_loadl_epi64(rp.add(i + 8) as *const __m128i) };
+        let rf0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(r8_0));
+        let rf1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(r8_1));
+        let x0 = unsafe { _mm256_loadu_ps(xp.add(i)) };
+        let x1 = unsafe { _mm256_loadu_ps(xp.add(i + 8)) };
+        acc0 = _mm256_fmadd_ps(rf0, x0, acc0);
+        acc1 = _mm256_fmadd_ps(rf1, x1, acc1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let r8_0 = unsafe { _mm_loadl_epi64(rp.add(i) as *const __m128i) };
+        let rf0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(r8_0));
+        let x0 = unsafe { _mm256_loadu_ps(xp.add(i)) };
+        acc0 = _mm256_fmadd_ps(rf0, x0, acc0);
+        i += 8;
+    }
+    let mut acc = unsafe { hsum256_ps(_mm256_add_ps(acc0, acc1)) };
+    while i < n {
+        acc += unsafe { (*rp.add(i) as f32) * *xp.add(i) };
+        i += 1;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn ternary_row_dot_avx2(pos_words: &[u32], neg_words: &[u32], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let cols = x.len();
+    let full_words = cols / 32;
+    let shifts = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+    let zero = _mm256_setzero_ps();
+    let mut pos_acc = zero;
+    let mut neg_acc = zero;
+    let xp = x.as_ptr();
+
+    for w in 0..full_words {
+        let mut pm = pos_words[w];
+        let mut nm = neg_words[w];
+        let base = w * 32;
+        if (pm | nm) == 0 {
+            continue;
+        }
+        for q in 0..4 {
+            let xv = unsafe { _mm256_loadu_ps(xp.add(base + q * 8)) };
+            if (pm & 0xFF) != 0 {
+                let m = _mm256_sllv_epi32(_mm256_set1_epi32(pm as i32), shifts);
+                pos_acc = _mm256_add_ps(pos_acc, _mm256_blendv_ps(zero, xv, _mm256_castsi256_ps(m)));
+            }
+            if (nm & 0xFF) != 0 {
+                let m = _mm256_sllv_epi32(_mm256_set1_epi32(nm as i32), shifts);
+                neg_acc = _mm256_add_ps(neg_acc, _mm256_blendv_ps(zero, xv, _mm256_castsi256_ps(m)));
+            }
+            pm >>= 8;
+            nm >>= 8;
+        }
+    }
+
+    let mut acc = unsafe { hsum256_ps(_mm256_sub_ps(pos_acc, neg_acc)) };
+    if full_words < pos_words.len() {
+        let c_base = full_words * 32;
+        let mut pm = pos_words[full_words];
+        while pm != 0 {
+            let b = pm.trailing_zeros() as usize;
+            acc += x[c_base + b];
+            pm &= pm - 1;
+        }
+        let mut nm = neg_words[full_words];
+        while nm != 0 {
+            let b = nm.trailing_zeros() as usize;
+            acc -= x[c_base + b];
+            nm &= nm - 1;
+        }
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn ternary_col_accum_avx2(pos_words: &[u32], neg_words: &[u32], s: f32, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let rows = out.len();
+    let full_words = rows / 32;
+    let shifts = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+    let zero = _mm256_setzero_ps();
+    let sv = _mm256_set1_ps(s);
+    let op = out.as_mut_ptr();
+
+    for w in 0..full_words {
+        let mut pm = pos_words[w];
+        let mut nm = neg_words[w];
+        if (pm | nm) == 0 {
+            continue;
+        }
+        let base = w * 32;
+        for q in 0..4 {
+            let pb = pm & 0xFF;
+            let nb = nm & 0xFF;
+            if (pb | nb) != 0 {
+                let ptr = unsafe { op.add(base + q * 8) };
+                let mut ov = unsafe { _mm256_loadu_ps(ptr) };
+                if pb != 0 {
+                    let m = _mm256_sllv_epi32(_mm256_set1_epi32(pb as i32), shifts);
+                    ov = _mm256_add_ps(ov, _mm256_blendv_ps(zero, sv, _mm256_castsi256_ps(m)));
+                }
+                if nb != 0 {
+                    let m = _mm256_sllv_epi32(_mm256_set1_epi32(nb as i32), shifts);
+                    ov = _mm256_sub_ps(ov, _mm256_blendv_ps(zero, sv, _mm256_castsi256_ps(m)));
+                }
+                unsafe { _mm256_storeu_ps(ptr, ov) };
+            }
+            pm >>= 8;
+            nm >>= 8;
+        }
+    }
+
+    if full_words < pos_words.len() {
+        let r_base = full_words * 32;
+        let mut pm = pos_words[full_words];
+        while pm != 0 {
+            let b = pm.trailing_zeros() as usize;
+            out[r_base + b] += s;
+            pm &= pm - 1;
+        }
+        let mut nm = neg_words[full_words];
+        while nm != 0 {
+            let b = nm.trailing_zeros() as usize;
+            out[r_base + b] -= s;
+            nm &= nm - 1;
+        }
+    }
+}
+
+// ============================================================================
 // Packed Linear Weight Containers
 // ============================================================================
 
@@ -301,6 +536,12 @@ impl SymInt8Matrix {
         assert_eq!(x.len(), self.cols);
         assert_eq!(out_slice.len(), range.len());
         let cols = self.cols;
+
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2_fma = cols >= 16
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+
         let chunks = cols / 4;
         let rem_start = chunks * 4;
 
@@ -311,6 +552,12 @@ impl SymInt8Matrix {
                 continue;
             }
             let row = &self.data[r * cols..(r + 1) * cols];
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2_fma {
+                let acc = unsafe { dot_i8_f32_avx2_fma(row, x) };
+                out_slice[local_r] = acc * scale;
+                continue;
+            }
             let mut acc0 = 0.0_f32;
             let mut acc1 = 0.0_f32;
             let mut acc2 = 0.0_f32;
@@ -473,8 +720,23 @@ impl Ternary2BitRowMatrix {
         let wpr = self.words_per_row;
         let gamma = self.gamma;
 
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = self.cols >= 32 && std::arch::is_x86_feature_detected!("avx2");
+
         for (local_r, r) in range.enumerate() {
             let base = r * wpr;
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                let acc = unsafe {
+                    ternary_row_dot_avx2(
+                        &self.pos_masks[base..base + wpr],
+                        &self.neg_masks[base..base + wpr],
+                        x,
+                    )
+                };
+                out_slice[local_r] = acc * gamma;
+                continue;
+            }
             let mut acc = 0.0_f32;
             for w in 0..wpr {
                 let c_base = w * 32;
@@ -687,11 +949,26 @@ impl Ternary2BitColMatrix {
         out.fill(0.0_f32);
 
         let wpc = self.words_per_col;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = self.rows >= 32 && std::arch::is_x86_feature_detected!("avx2");
+
         for (c, &s) in spikes.iter().enumerate() {
             if s == 0.0_f32 {
                 continue;
             }
             let base = c * wpc;
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                unsafe {
+                    ternary_col_accum_avx2(
+                        &self.pos_masks[base..base + wpc],
+                        &self.neg_masks[base..base + wpc],
+                        s,
+                        out,
+                    );
+                }
+                continue;
+            }
             for w in 0..wpc {
                 let r_base = w * 32;
                 let mut pm = self.pos_masks[base + w];
@@ -792,6 +1069,44 @@ impl Rwkv7Linear {
             Self::Int8(m) => m.matvec(x, out),
             Self::TernaryRow(m) => m.matvec_f32(x, out),
             Self::TernaryCol(m) => m.matvec_spikes_event_driven(x, out),
+        }
+    }
+
+    /// Multi-threaded matrix-vector product for large single-token projections (`infer-rwkv7`).
+    pub fn matvec_parallel(&self, x: &[f32], out: &mut [f32], threads: usize) {
+        if threads <= 1 || out.len().saturating_mul(x.len()) < 262_144 {
+            self.matvec(x, out);
+            return;
+        }
+        match self {
+            Self::Int8(m) => {
+                let chunk_rows = m.rows.div_ceil(threads);
+                std::thread::scope(|scope| {
+                    for (t_idx, out_chunk) in out.chunks_mut(chunk_rows).enumerate() {
+                        let start = t_idx * chunk_rows;
+                        let end = start + out_chunk.len();
+                        scope.spawn(move || {
+                            m.matvec_row_range(x, start..end, out_chunk);
+                        });
+                    }
+                });
+            }
+            Self::TernaryRow(m) => {
+                let chunk_rows = m.rows.div_ceil(threads);
+                std::thread::scope(|scope| {
+                    for (t_idx, out_chunk) in out.chunks_mut(chunk_rows).enumerate() {
+                        let start = t_idx * chunk_rows;
+                        let end = start + out_chunk.len();
+                        scope.spawn(move || {
+                            m.matvec_f32_row_range(x, start..end, out_chunk);
+                        });
+                    }
+                });
+            }
+            Self::TernaryCol(m) => {
+                // Event-driven column scatter is already sparse (~7-9% active cols) and fast on 1 thread.
+                m.matvec_spikes_event_driven(x, out);
+            }
         }
     }
 
@@ -945,26 +1260,9 @@ impl Rwkv7EmbHead {
                 assert_eq!(x.len(), *cols);
                 assert_eq!(out_slice.len(), range.len());
                 let cols = *cols;
-                let chunks = cols / 4;
-                let rem_start = chunks * 4;
                 for (local_r, r) in range.enumerate() {
                     let row = &data[r * cols..(r + 1) * cols];
-                    let mut a0 = 0.0_f32;
-                    let mut a1 = 0.0_f32;
-                    let mut a2 = 0.0_f32;
-                    let mut a3 = 0.0_f32;
-                    for k in 0..chunks {
-                        let c = k * 4;
-                        a0 += row[c] * x[c];
-                        a1 += row[c + 1] * x[c + 1];
-                        a2 += row[c + 2] * x[c + 2];
-                        a3 += row[c + 3] * x[c + 3];
-                    }
-                    let mut acc = (a0 + a1) + (a2 + a3);
-                    for c in rem_start..cols {
-                        acc += row[c] * x[c];
-                    }
-                    out_slice[local_r] = acc;
+                    out_slice[local_r] = dot_f32_simd(row, x);
                 }
             }
         }
@@ -1993,6 +2291,94 @@ mod tests {
                 out_f32[r],
                 out_i8[r]
             );
+        }
+    }
+
+    #[test]
+    fn test_simd_kernels_exact_parity_with_scalar() {
+        for &(rows, cols) in &[(73usize, 137usize), (128, 256)] {
+            let a: Vec<f32> = (0..cols)
+                .map(|i| (((i * 29 + 7) % 41) as f32 - 20.0) * 0.13)
+                .collect();
+            let b: Vec<f32> = (0..cols)
+                .map(|i| (((i * 19 + 3) % 37) as f32 - 18.0) * 0.11)
+                .collect();
+            let d_simd = dot_f32_simd(&a, &b);
+            let d_scalar = dot_f32_scalar(&a, &b);
+            assert!(
+                (d_simd - d_scalar).abs() < 1e-4,
+                "dot_f32_simd drift ({rows}x{cols}): {d_simd} vs {d_scalar}"
+            );
+
+            // SymInt8Matrix exact match against dequantized scalar reference
+            let w: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 13 + 5) % 53) as f32 - 26.0) * 0.04)
+                .collect();
+            let sym = SymInt8Matrix::pack_from_f32(&w, rows, cols);
+            let mut out_sym = vec![0.0_f32; rows];
+            sym.matvec(&a, &mut out_sym);
+            for (r, &got) in out_sym.iter().enumerate() {
+                let ref_acc: f32 = sym.data[r * cols..(r + 1) * cols]
+                    .iter()
+                    .zip(a.iter())
+                    .map(|(&q, &xv)| (q as f32) * xv)
+                    .sum();
+                let expected = ref_acc * sym.row_scales[r];
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "SymInt8Matrix SIMD drift r={r} ({rows}x{cols}): {got} vs {expected}"
+                );
+            }
+
+            // Ternary2BitRowMatrix exact match against scalar reference
+            let w_q: Vec<i8> = (0..rows * cols)
+                .map(|i| match (i * 7 + (i / cols) * 3) % 5 {
+                    0 | 1 => 1,
+                    2 => -1,
+                    _ => 0,
+                })
+                .collect();
+            let gamma = 0.37_f32;
+            let t_row = Ternary2BitRowMatrix::pack_from_ternary_i8(&w_q, rows, cols, gamma);
+            let mut out_row = vec![0.0_f32; rows];
+            t_row.matvec_f32(&a, &mut out_row);
+            for (r, &got) in out_row.iter().enumerate() {
+                let ref_acc: f32 = w_q[r * cols..(r + 1) * cols]
+                    .iter()
+                    .zip(a.iter())
+                    .map(|(&q, &xv)| (q as f32) * xv)
+                    .sum();
+                let expected = ref_acc * gamma;
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "Ternary2BitRowMatrix SIMD drift r={r} ({rows}x{cols}): {got} vs {expected}"
+                );
+            }
+
+            // Ternary2BitColMatrix exact match against scalar reference (sparse spikes)
+            let t_col = Ternary2BitColMatrix::pack_from_ternary_i8(&w_q, rows, cols, gamma);
+            let spikes: Vec<f32> = (0..cols)
+                .map(|c| match c % 11 {
+                    0 => 1.0,
+                    3 => 2.0,
+                    7 => -1.0,
+                    _ => 0.0,
+                })
+                .collect();
+            let mut out_col = vec![0.0_f32; rows];
+            t_col.matvec_spikes_event_driven(&spikes, &mut out_col);
+            for (r, &got) in out_col.iter().enumerate() {
+                let ref_acc: f32 = w_q[r * cols..(r + 1) * cols]
+                    .iter()
+                    .zip(spikes.iter())
+                    .map(|(&q, &sv)| (q as f32) * sv)
+                    .sum();
+                let expected = ref_acc * gamma;
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "Ternary2BitColMatrix SIMD drift r={r} ({rows}x{cols}): {got} vs {expected}"
+                );
+            }
         }
     }
 

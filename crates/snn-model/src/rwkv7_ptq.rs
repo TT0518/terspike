@@ -23,13 +23,13 @@ use serde_json::{Map, Value, json};
 
 use crate::rwkv7_engine::{
     Rwkv7LayerState, build_synthetic_mini_rwkv7_fp32, fwht_in_place, rwkv7_apply_spike_activation,
-    rwkv7_att_layer_fp32_seq, rwkv7_att_packed_seq, rwkv7_block_fp32_seq, rwkv7_ffn_layer_fp32_seq,
-    rwkv7_ffn_packed_step,
+    rwkv7_att_layer_fp32_seq, rwkv7_att_packed_pre_o_seq, rwkv7_att_packed_seq,
+    rwkv7_block_fp32_seq, rwkv7_ffn_layer_fp32_seq, rwkv7_ffn_packed_step,
 };
 use crate::rwkv7_format::{
     LayerQuantKind, LayerQuantMeta, Rwkv7Config, Rwkv7EmbHead, Rwkv7LayerFp32, Rwkv7LayerNorm,
     Rwkv7Linear, Rwkv7Lora, Rwkv7PackedLayer, Rwkv7QuantScope, Rwkv7SpikeMode,
-    SnnpV3StreamingWriter, SymInt8Matrix, Ternary2BitColMatrix, Ternary2BitRowMatrix,
+    SnnpV3StreamingWriter, SymInt8Matrix, Ternary2BitColMatrix, Ternary2BitRowMatrix, dot_f32_simd,
 };
 
 /// Maximum JSON header length accepted by [`LazySafetensorsReader`] (128 MiB).
@@ -1128,11 +1128,7 @@ fn matmul_nt_parallel(
             let yt = &mut y[t * rows..(t + 1) * rows];
             for (r, dst) in yt.iter_mut().enumerate() {
                 let wr = &w[r * cols..(r + 1) * cols];
-                let mut acc = 0.0_f32;
-                for c in 0..cols {
-                    acc += xt[c] * wr[c];
-                }
-                *dst = acc;
+                *dst = dot_f32_simd(xt, wr);
             }
         }
         return y;
@@ -1150,11 +1146,7 @@ fn matmul_nt_parallel(
                     let yt = &mut y_chunk[local_t * rows..(local_t + 1) * rows];
                     for (r, dst) in yt.iter_mut().enumerate() {
                         let wr = &w[r * cols..(r + 1) * cols];
-                        let mut acc = 0.0_f32;
-                        for c in 0..cols {
-                            acc += xt[c] * wr[c];
-                        }
-                        *dst = acc;
+                        *dst = dot_f32_simd(xt, wr);
                     }
                 }
             });
@@ -1344,6 +1336,28 @@ pub fn calibrate_ffn_spike_threshold(
     ffn_value_packed: &Ternary2BitColMatrix,
     spike_mode: Rwkv7SpikeMode,
 ) -> FfnSpikeCalibResult {
+    calibrate_ffn_spike_threshold_parallel(
+        h_act,
+        y_fp,
+        d_ffn,
+        d_model,
+        ffn_value_packed,
+        spike_mode,
+        1,
+    )
+}
+
+/// Multi-threaded variant of [`calibrate_ffn_spike_threshold`] that evaluates the 20 percentile
+/// threshold candidates in parallel across `threads` worker threads.
+pub fn calibrate_ffn_spike_threshold_parallel(
+    h_act: &[f32],
+    y_fp: &[f32],
+    d_ffn: usize,
+    d_model: usize,
+    ffn_value_packed: &Ternary2BitColMatrix,
+    spike_mode: Rwkv7SpikeMode,
+    threads: usize,
+) -> FfnSpikeCalibResult {
     let n_tok_all = h_act.len().checked_div(d_ffn).unwrap_or(0);
     assert_eq!(h_act.len(), n_tok_all * d_ffn);
     assert_eq!(y_fp.len(), n_tok_all * d_model);
@@ -1375,10 +1389,10 @@ pub fn calibrate_ffn_spike_threshold(
     };
 
     let norm2_fp: f64 = y_fp_sub.iter().map(|&v| (v as f64) * (v as f64)).sum();
-    let mut spikes_buf = vec![0.0_f32; d_ffn];
-    let mut ys_buf = vec![0.0_f32; d_model];
 
-    let mut eval_candidate = |v_th: f32| -> Option<FfnSpikeCalibResult> {
+    let eval_candidate_stateless = |v_th: f32| -> Option<FfnSpikeCalibResult> {
+        let mut spikes_buf = vec![0.0_f32; d_ffn];
+        let mut ys_buf = vec![0.0_f32; d_model];
         let mut dot_fp_s = 0.0_f64;
         let mut dot_s_s = 0.0_f64;
         let mut total_nz = 0usize;
@@ -1410,7 +1424,7 @@ pub fn calibrate_ffn_spike_threshold(
     };
 
     if matches!(spike_mode, Rwkv7SpikeMode::Relu2) {
-        return eval_candidate(0.0).unwrap_or(FfnSpikeCalibResult {
+        return eval_candidate_stateless(0.0).unwrap_or(FfnSpikeCalibResult {
             v_th: 0.0,
             out_scale: 1.0,
             fire_rate: 0.0,
@@ -1434,20 +1448,44 @@ pub fn calibrate_ffn_spike_threshold(
     }
     nz_abs.sort_by(f32::total_cmp);
 
-    let mut best: Option<FfnSpikeCalibResult> = None;
     let n_nz = nz_abs.len();
-    for k in 0..20 {
-        let p = 0.50_f64 + (0.98_f64 - 0.50_f64) * (k as f64 / 19.0_f64);
-        let idx = ((p * ((n_nz - 1) as f64)).round() as usize).min(n_nz - 1);
-        let v_th = nz_abs[idx].max(1e-6);
-        if let Some(cand) = eval_candidate(v_th) {
-            let is_better = match best {
-                None => true,
-                Some(prev) => cand.mse < prev.mse,
-            };
-            if is_better {
-                best = Some(cand);
+    let candidates: Vec<f32> = (0..20)
+        .map(|k| {
+            let p = 0.50_f64 + (0.98_f64 - 0.50_f64) * (k as f64 / 19.0_f64);
+            let idx = ((p * ((n_nz - 1) as f64)).round() as usize).min(n_nz - 1);
+            nz_abs[idx].max(1e-6)
+        })
+        .collect();
+
+    let n_threads = threads.max(1).min(candidates.len());
+    let results: Vec<Option<FfnSpikeCalibResult>> = if n_threads <= 1 {
+        candidates.iter().map(|&v| eval_candidate_stateless(v)).collect()
+    } else {
+        let mut out = vec![None; candidates.len()];
+        let chunk = candidates.len().div_ceil(n_threads);
+        std::thread::scope(|s| {
+            for (ci, out_chunk) in out.chunks_mut(chunk).enumerate() {
+                let start = ci * chunk;
+                let cand_slice = &candidates[start..start + out_chunk.len()];
+                let eval_ref = &eval_candidate_stateless;
+                s.spawn(move || {
+                    for (slot, &v_th) in out_chunk.iter_mut().zip(cand_slice.iter()) {
+                        *slot = eval_ref(v_th);
+                    }
+                });
             }
+        });
+        out
+    };
+
+    let mut best: Option<FfnSpikeCalibResult> = None;
+    for cand in results.into_iter().flatten() {
+        let is_better = match best {
+            None => true,
+            Some(prev) => cand.mse < prev.mse,
+        };
+        if is_better {
+            best = Some(cand);
         }
     }
 
@@ -1691,20 +1729,59 @@ impl Rwkv7Converter {
 
         let mut layer_reports = Vec::with_capacity(model_cfg.n_layers);
         let mut fallback_layers = Vec::new();
+        let ptq_threads = cfg.threads.max(1);
+        let log_progress = model_cfg.n_layers >= 4 && d >= 512;
+        if log_progress {
+            eprintln!(
+                "[rwkv7-ptq] start | L={} D={} D_ffn={} V={} | scope={} spike={} threads={} | calib={}x{} ({} tok)",
+                model_cfg.n_layers,
+                d,
+                d_ffn,
+                model_cfg.vocab_size,
+                cfg.quant_scope,
+                cfg.spike_mode,
+                ptq_threads,
+                clean_seqs.len(),
+                clean_seqs.first().map_or(0, Vec::len),
+                total_tokens,
+            );
+        }
 
         // 2. Layer-wise streaming PTQ & calibration loop (only 1 FP32 layer in RAM at a time).
         for layer_idx in 0..model_cfg.n_layers {
+            let layer_t0 = Instant::now();
             let layer_fp32 = reader.load_layer_fp32(layer_idx, &model_cfg)?;
 
             // (A) Advance true end-to-end FP32 reference activation stream for fp_val_loss/fp_ppl.
-            for (si, x_fp_seq) in seqs_fp.iter_mut().enumerate() {
-                let x_next = rwkv7_block_fp32_seq(
-                    &layer_fp32,
-                    &model_cfg,
-                    x_fp_seq,
-                    &mut v_first_fp[si],
-                );
-                *x_fp_seq = x_next;
+            if ptq_threads <= 1 || seqs_fp.len() <= 1 {
+                for (si, x_fp_seq) in seqs_fp.iter_mut().enumerate() {
+                    let x_next = rwkv7_block_fp32_seq(
+                        &layer_fp32,
+                        &model_cfg,
+                        x_fp_seq,
+                        &mut v_first_fp[si],
+                    );
+                    *x_fp_seq = x_next;
+                }
+            } else {
+                let n_seq = seqs_fp.len();
+                let chunk = n_seq.div_ceil(ptq_threads.min(n_seq));
+                let layer_ref = &layer_fp32;
+                let cfg_ref = &model_cfg;
+                std::thread::scope(|s| {
+                    for (x_chunk, vf_chunk) in seqs_fp
+                        .chunks_mut(chunk)
+                        .zip(v_first_fp.chunks_mut(chunk))
+                    {
+                        s.spawn(move || {
+                            for (x_fp_seq, vf_seq) in x_chunk.iter_mut().zip(vf_chunk.iter_mut()) {
+                                let x_next =
+                                    rwkv7_block_fp32_seq(layer_ref, cfg_ref, x_fp_seq, vf_seq);
+                                *x_fp_seq = x_next;
+                            }
+                        });
+                    }
+                });
             }
 
             // (B) Apply layer-0 ln0 on quantized stream (both FP32 target & quantized path use ln0).
@@ -1725,28 +1802,93 @@ impl Rwkv7Converter {
             // ----------------------------------------------------------------
             // TimeMix Calibration
             // ----------------------------------------------------------------
+            type AttFpSeqParts = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+            let att_fp_parts: Vec<AttFpSeqParts> =
+                if ptq_threads <= 1 || seqs_q.len() <= 1 {
+                    seqs_q
+                        .iter()
+                        .enumerate()
+                        .map(|(si, x_seq)| {
+                            let xs_ln1 = apply_ln_seq(&layer_fp32.ln1, x_seq, d);
+                            let mut vf_tmp = v_first_q[si].clone();
+                            let y_att_fp = rwkv7_att_layer_fp32_seq(
+                                &layer_fp32,
+                                &model_cfg,
+                                &xs_ln1,
+                                &mut vf_tmp,
+                            );
+                            let mut x_ln1_p = Vec::with_capacity(x_seq.len());
+                            let mut xr_p = Vec::with_capacity(x_seq.len());
+                            let mut xk_p = Vec::with_capacity(x_seq.len());
+                            let mut xv_p = Vec::with_capacity(x_seq.len());
+                            collect_att_shifted_inputs_from_ln1(
+                                &layer_fp32,
+                                &xs_ln1,
+                                d,
+                                &mut x_ln1_p,
+                                &mut xr_p,
+                                &mut xk_p,
+                                &mut xv_p,
+                            );
+                            (y_att_fp, x_ln1_p, xr_p, xk_p, xv_p)
+                        })
+                        .collect()
+                } else {
+                    let n_seq = seqs_q.len();
+                    let chunk = n_seq.div_ceil(ptq_threads.min(n_seq));
+                    let mut out: Vec<Option<AttFpSeqParts>> =
+                        (0..n_seq).map(|_| None).collect();
+                    let layer_ref = &layer_fp32;
+                    let cfg_ref = &model_cfg;
+                    let seqs_ref = &seqs_q;
+                    let vf_ref = &v_first_q;
+                    std::thread::scope(|s| {
+                        for (ci, out_chunk) in out.chunks_mut(chunk).enumerate() {
+                            let start = ci * chunk;
+                            s.spawn(move || {
+                                for (off, slot) in out_chunk.iter_mut().enumerate() {
+                                    let si = start + off;
+                                    let x_seq = &seqs_ref[si];
+                                    let xs_ln1 = apply_ln_seq(&layer_ref.ln1, x_seq, d);
+                                    let mut vf_tmp = vf_ref[si].clone();
+                                    let y_att_fp = rwkv7_att_layer_fp32_seq(
+                                        layer_ref,
+                                        cfg_ref,
+                                        &xs_ln1,
+                                        &mut vf_tmp,
+                                    );
+                                    let mut x_ln1_p = Vec::with_capacity(x_seq.len());
+                                    let mut xr_p = Vec::with_capacity(x_seq.len());
+                                    let mut xk_p = Vec::with_capacity(x_seq.len());
+                                    let mut xv_p = Vec::with_capacity(x_seq.len());
+                                    collect_att_shifted_inputs_from_ln1(
+                                        layer_ref,
+                                        &xs_ln1,
+                                        d,
+                                        &mut x_ln1_p,
+                                        &mut xr_p,
+                                        &mut xk_p,
+                                        &mut xv_p,
+                                    );
+                                    *slot = Some((y_att_fp, x_ln1_p, xr_p, xk_p, xv_p));
+                                }
+                            });
+                        }
+                    });
+                    out.into_iter().map(|o| o.expect("att fp part")).collect()
+                };
+
             let mut y_att_fp_all = Vec::with_capacity(total_tokens * d);
             let mut x_ln1_all = Vec::with_capacity(total_tokens * d);
             let mut xr_all = Vec::with_capacity(total_tokens * d);
             let mut xk_all = Vec::with_capacity(total_tokens * d);
             let mut xv_all = Vec::with_capacity(total_tokens * d);
-
-            for (si, x_seq) in seqs_q.iter().enumerate() {
-                let xs_ln1 = apply_ln_seq(&layer_fp32.ln1, x_seq, d);
-                let mut vf_tmp = v_first_q[si].clone();
-                let y_att_fp =
-                    rwkv7_att_layer_fp32_seq(&layer_fp32, &model_cfg, &xs_ln1, &mut vf_tmp);
-                y_att_fp_all.extend_from_slice(&y_att_fp);
-
-                collect_att_shifted_inputs_from_ln1(
-                    &layer_fp32,
-                    &xs_ln1,
-                    d,
-                    &mut x_ln1_all,
-                    &mut xr_all,
-                    &mut xk_all,
-                    &mut xv_all,
-                );
+            for (y_p, ln1_p, xr_p, xk_p, xv_p) in att_fp_parts {
+                y_att_fp_all.extend_from_slice(&y_p);
+                x_ln1_all.extend_from_slice(&ln1_p);
+                xr_all.extend_from_slice(&xr_p);
+                xk_all.extend_from_slice(&xk_p);
+                xv_all.extend_from_slice(&xv_p);
             }
 
             // SmoothQuant for TimeMix (ln1 -> {att_r, att_k, att_v, w/a/v/g_lora.w1})
@@ -1867,6 +2009,7 @@ impl Rwkv7Converter {
                     &seqs_q,
                     &v_first_q,
                     cfg.hadamard_block_size,
+                    ptq_threads,
                 );
                 let (oq, og, oz) = quantize_ternary_alt_min(
                     &w_o_cal,
@@ -1891,6 +2034,7 @@ impl Rwkv7Converter {
                     &seqs_q,
                     &v_first_q,
                     cfg.hadamard_block_size,
+                    ptq_threads,
                 );
                 let cos_tern = cosine_similarity(&y_att_fp_all, &y_att_q_flat);
 
@@ -1914,6 +2058,7 @@ impl Rwkv7Converter {
                         &seqs_q,
                         &v_first_q,
                         cfg.hadamard_block_size,
+                        ptq_threads,
                     );
                     let cos_i8 = cosine_similarity(&y_att_fp_all, &y_att_i8_flat);
                     (
@@ -1970,6 +2115,7 @@ impl Rwkv7Converter {
                     &seqs_q,
                     &v_first_q,
                     cfg.hadamard_block_size,
+                    ptq_threads,
                 );
                 let cos_i8 = cosine_similarity(&y_att_fp_all, &y_att_i8_flat);
                 (
@@ -2003,13 +2149,53 @@ impl Rwkv7Converter {
             // ----------------------------------------------------------------
             // FFN (ChannelMix) Calibration
             // ----------------------------------------------------------------
+            let ffn_fp_parts: Vec<(Vec<f32>, Vec<f32>)> = if ptq_threads <= 1 || seqs_q.len() <= 1 {
+                seqs_q
+                    .iter()
+                    .map(|x_seq| {
+                        let xs_ln2 = apply_ln_seq(&layer_fp32.ln2, x_seq, d);
+                        let y_ffn_fp = rwkv7_ffn_layer_fp32_seq(&layer_fp32, &model_cfg, &xs_ln2);
+                        let mut xk_p = Vec::with_capacity(x_seq.len());
+                        collect_ffn_shifted_inputs_from_ln2(&layer_fp32, &xs_ln2, d, &mut xk_p);
+                        (y_ffn_fp, xk_p)
+                    })
+                    .collect()
+            } else {
+                let n_seq = seqs_q.len();
+                let chunk = n_seq.div_ceil(ptq_threads.min(n_seq));
+                let mut out: Vec<Option<(Vec<f32>, Vec<f32>)>> =
+                    (0..n_seq).map(|_| None).collect();
+                let layer_ref = &layer_fp32;
+                let cfg_ref = &model_cfg;
+                let seqs_ref = &seqs_q;
+                std::thread::scope(|s| {
+                    for (ci, out_chunk) in out.chunks_mut(chunk).enumerate() {
+                        let start = ci * chunk;
+                        s.spawn(move || {
+                            for (off, slot) in out_chunk.iter_mut().enumerate() {
+                                let x_seq = &seqs_ref[start + off];
+                                let xs_ln2 = apply_ln_seq(&layer_ref.ln2, x_seq, d);
+                                let y_ffn_fp =
+                                    rwkv7_ffn_layer_fp32_seq(layer_ref, cfg_ref, &xs_ln2);
+                                let mut xk_p = Vec::with_capacity(x_seq.len());
+                                collect_ffn_shifted_inputs_from_ln2(
+                                    layer_ref,
+                                    &xs_ln2,
+                                    d,
+                                    &mut xk_p,
+                                );
+                                *slot = Some((y_ffn_fp, xk_p));
+                            }
+                        });
+                    }
+                });
+                out.into_iter().map(|o| o.expect("ffn fp part")).collect()
+            };
             let mut y_ffn_fp_all = Vec::with_capacity(total_tokens * d);
             let mut ffn_xk_all = Vec::with_capacity(total_tokens * d);
-            for x_seq in &seqs_q {
-                let xs_ln2 = apply_ln_seq(&layer_fp32.ln2, x_seq, d);
-                let y_ffn_fp = rwkv7_ffn_layer_fp32_seq(&layer_fp32, &model_cfg, &xs_ln2);
-                y_ffn_fp_all.extend_from_slice(&y_ffn_fp);
-                collect_ffn_shifted_inputs_from_ln2(&layer_fp32, &xs_ln2, d, &mut ffn_xk_all);
+            for (y_p, xk_p) in ffn_fp_parts {
+                y_ffn_fp_all.extend_from_slice(&y_p);
+                ffn_xk_all.extend_from_slice(&xk_p);
             }
 
             // SmoothQuant for FFN (ln2 -> ffn_key)
@@ -2049,16 +2235,40 @@ impl Rwkv7Converter {
             let ffn_key_packed =
                 Ternary2BitRowMatrix::pack_from_ternary_i8(&fk_q, d_ffn, d, fk_gamma);
 
-            // Compute post-ReLU^2 hidden activations h_q using quantized ffn_key
+            // Compute post-ReLU^2 hidden activations h_q using quantized ffn_key (parallelized over tokens)
             let mut h_q_all = vec![0.0_f32; total_tokens * d_ffn];
-            for t in 0..total_tokens {
-                let xk_t = &ffn_xk_all[t * d..(t + 1) * d];
-                let h_t = &mut h_q_all[t * d_ffn..(t + 1) * d_ffn];
-                ffn_key_packed.matvec_f32(xk_t, h_t);
-                for v in h_t.iter_mut() {
-                    let r = v.max(0.0);
-                    *v = r * r;
+            if ptq_threads <= 1 || total_tokens <= 1 {
+                for t in 0..total_tokens {
+                    let xk_t = &ffn_xk_all[t * d..(t + 1) * d];
+                    let h_t = &mut h_q_all[t * d_ffn..(t + 1) * d_ffn];
+                    ffn_key_packed.matvec_f32(xk_t, h_t);
+                    for v in h_t.iter_mut() {
+                        let r = v.max(0.0);
+                        *v = r * r;
+                    }
                 }
+            } else {
+                let chunk_toks = total_tokens.div_ceil(ptq_threads.min(total_tokens));
+                let fk_ref = &ffn_key_packed;
+                let xk_ref = &ffn_xk_all;
+                std::thread::scope(|s| {
+                    for (ci, h_chunk) in h_q_all.chunks_mut(chunk_toks * d_ffn).enumerate() {
+                        let t_start = ci * chunk_toks;
+                        let t_count = h_chunk.len() / d_ffn;
+                        s.spawn(move || {
+                            for lt in 0..t_count {
+                                let t = t_start + lt;
+                                let xk_t = &xk_ref[t * d..(t + 1) * d];
+                                let h_t = &mut h_chunk[lt * d_ffn..(lt + 1) * d_ffn];
+                                fk_ref.matvec_f32(xk_t, h_t);
+                                for v in h_t.iter_mut() {
+                                    let r = v.max(0.0);
+                                    *v = r * r;
+                                }
+                            }
+                        });
+                    }
+                });
             }
 
             // Quantize ffn_value (col-major 2-bit ternary for event-driven spike addition)
@@ -2075,13 +2285,14 @@ impl Rwkv7Converter {
                 Ternary2BitColMatrix::pack_from_ternary_i8(&fv_q, d, d_ffn, fv_gamma);
 
             // 20-point spike threshold grid search for (v_th*, out_scale*)
-            let mut spike_calib = calibrate_ffn_spike_threshold(
+            let mut spike_calib = calibrate_ffn_spike_threshold_parallel(
                 &h_q_all,
                 &y_ffn_fp_all,
                 d_ffn,
                 d,
                 &ffn_val_packed,
                 cfg.spike_mode,
+                ptq_threads,
             );
 
             // Optional 1-pass spike-aware refinement of ffn_value (accepted only if MSE improves).
@@ -2106,13 +2317,14 @@ impl Rwkv7Converter {
                 );
                 let ffn_val_packed2 =
                     Ternary2BitColMatrix::pack_from_ternary_i8(&fv_q2, d, d_ffn, fv_gamma2);
-                let spike_calib2 = calibrate_ffn_spike_threshold(
+                let spike_calib2 = calibrate_ffn_spike_threshold_parallel(
                     &h_q_all,
                     &y_ffn_fp_all,
                     d_ffn,
                     d,
                     &ffn_val_packed2,
                     cfg.spike_mode,
+                    ptq_threads,
                 );
                 if spike_calib2.mse < spike_calib.mse {
                     ffn_val_packed = ffn_val_packed2;
@@ -2159,29 +2371,81 @@ impl Rwkv7Converter {
             };
 
             // Propagate quantized FFN output -> seqs_q = x_mid + y_ffn_q (cumulative error-aware!)
-            let mut y_ffn_q_flat = Vec::with_capacity(total_tokens * d);
-            let mut fire_rate_sum = 0.0_f64;
-            let mut x_norm_buf = vec![0.0_f32; d];
-            for x_seq in &mut seqs_q {
-                let seq_len = x_seq.len() / d;
-                let mut state = Rwkv7LayerState::new(d, model_cfg.n_heads, model_cfg.head_size);
-                for t in 0..seq_len {
-                    let xt = &mut x_seq[t * d..(t + 1) * d];
-                    packed_layer.ln2.forward_into(xt, &mut x_norm_buf);
-                    let (out_tok, fr) = rwkv7_ffn_packed_step(
-                        &packed_layer,
-                        &model_cfg,
-                        cfg.spike_mode,
-                        &x_norm_buf,
-                        &mut state,
-                    );
-                    fire_rate_sum += fr as f64;
-                    y_ffn_q_flat.extend_from_slice(&out_tok);
-                    for (dst, &dy) in xt.iter_mut().zip(out_tok.iter()) {
-                        *dst += dy;
+            let (y_ffn_q_flat, fire_rate_sum) = if ptq_threads <= 1 || seqs_q.len() <= 1 {
+                let mut y_flat = Vec::with_capacity(total_tokens * d);
+                let mut fr_sum = 0.0_f64;
+                let mut x_norm_buf = vec![0.0_f32; d];
+                for x_seq in &mut seqs_q {
+                    let seq_len = x_seq.len() / d;
+                    let mut state = Rwkv7LayerState::new(d, model_cfg.n_heads, model_cfg.head_size);
+                    for t in 0..seq_len {
+                        let xt = &mut x_seq[t * d..(t + 1) * d];
+                        packed_layer.ln2.forward_into(xt, &mut x_norm_buf);
+                        let (out_tok, fr) = rwkv7_ffn_packed_step(
+                            &packed_layer,
+                            &model_cfg,
+                            cfg.spike_mode,
+                            &x_norm_buf,
+                            &mut state,
+                        );
+                        fr_sum += fr as f64;
+                        y_flat.extend_from_slice(&out_tok);
+                        for (dst, &dy) in xt.iter_mut().zip(out_tok.iter()) {
+                            *dst += dy;
+                        }
                     }
                 }
-            }
+                (y_flat, fr_sum)
+            } else {
+                let n_seq = seqs_q.len();
+                let chunk = n_seq.div_ceil(ptq_threads.min(n_seq));
+                let mut parts: Vec<(Vec<f32>, f64)> =
+                    (0..n_seq).map(|_| (Vec::new(), 0.0_f64)).collect();
+                let packed_ref = &packed_layer;
+                let cfg_ref = &model_cfg;
+                let spike_mode = cfg.spike_mode;
+                std::thread::scope(|s| {
+                    for (x_chunk, part_chunk) in seqs_q
+                        .chunks_mut(chunk)
+                        .zip(parts.chunks_mut(chunk))
+                    {
+                        s.spawn(move || {
+                            let mut x_norm_buf = vec![0.0_f32; d];
+                            for (x_seq, slot) in x_chunk.iter_mut().zip(part_chunk.iter_mut()) {
+                                let seq_len = x_seq.len() / d;
+                                let mut state =
+                                    Rwkv7LayerState::new(d, cfg_ref.n_heads, cfg_ref.head_size);
+                                let mut y_p = Vec::with_capacity(x_seq.len());
+                                let mut fr_p = 0.0_f64;
+                                for t in 0..seq_len {
+                                    let xt = &mut x_seq[t * d..(t + 1) * d];
+                                    packed_ref.ln2.forward_into(xt, &mut x_norm_buf);
+                                    let (out_tok, fr) = rwkv7_ffn_packed_step(
+                                        packed_ref,
+                                        cfg_ref,
+                                        spike_mode,
+                                        &x_norm_buf,
+                                        &mut state,
+                                    );
+                                    fr_p += fr as f64;
+                                    y_p.extend_from_slice(&out_tok);
+                                    for (dst, &dy) in xt.iter_mut().zip(out_tok.iter()) {
+                                        *dst += dy;
+                                    }
+                                }
+                                *slot = (y_p, fr_p);
+                            }
+                        });
+                    }
+                });
+                let mut y_flat = Vec::with_capacity(total_tokens * d);
+                let mut fr_sum = 0.0_f64;
+                for (y_p, fr_p) in parts {
+                    y_flat.extend_from_slice(&y_p);
+                    fr_sum += fr_p;
+                }
+                (y_flat, fr_sum)
+            };
             let ffn_cos_sim = cosine_similarity(&y_ffn_fp_all, &y_ffn_q_flat);
             let fire_rate = (fire_rate_sum / (total_tokens.max(1) as f64)) as f32;
             let w_zero_ffn = 0.5 * (fk_zero + fv_zero);
@@ -2191,6 +2455,28 @@ impl Rwkv7Converter {
             snnp_writer.write_layer(layer_idx, &packed_layer)?;
             if let Some(lw) = latent_writer.as_mut() {
                 lw.write_layer_fp32(layer_idx, &model_cfg, &layer_cal)?;
+            }
+
+            if log_progress {
+                let layer_secs = layer_t0.elapsed().as_secs_f64();
+                let elapsed = t0.elapsed().as_secs_f64();
+                let done = layer_idx + 1;
+                let rem = model_cfg.n_layers - done;
+                let eta_secs = (elapsed / (done as f64)) * (rem as f64);
+                eprintln!(
+                    "[rwkv7-ptq] layer {:02}/{:02} | att={:<11}{} cos={:.4} | ffn=ternary_2bit cos={:.4} fire={:5.2}% w0={:5.2}% | {:5.1}s (elapsed {:5.1}s, eta {:5.1}s)",
+                    done,
+                    model_cfg.n_layers,
+                    att_quant_kind.as_str(),
+                    if fallback_triggered { "(FB)" } else { "    " },
+                    att_cos_sim,
+                    ffn_cos_sim,
+                    fire_rate * 100.0,
+                    w_zero_ffn * 100.0,
+                    layer_secs,
+                    elapsed,
+                    eta_secs,
+                );
             }
 
             layer_reports.push(LayerConvertReport {
@@ -2223,7 +2509,7 @@ impl Rwkv7Converter {
 
         let fp_head_ref = Rwkv7EmbHead::from_f32(head_fp32.clone(), model_cfg.vocab_size, d);
         let (fp_val_loss, fp_ppl) =
-            eval_hidden_streams_loss(&seqs_fp, &clean_seqs, &ln_out, &fp_head_ref, d);
+            eval_hidden_streams_loss(&seqs_fp, &clean_seqs, &ln_out, &fp_head_ref, d, ptq_threads);
         drop(fp_head_ref);
 
         let head_packed = if cfg.lm_head_int8 {
@@ -2232,7 +2518,7 @@ impl Rwkv7Converter {
             Rwkv7EmbHead::from_f32(head_fp32, model_cfg.vocab_size, d)
         };
         let (quant_val_loss, quant_ppl) =
-            eval_hidden_streams_loss(&seqs_q, &clean_seqs, &ln_out, &head_packed, d);
+            eval_hidden_streams_loss(&seqs_q, &clean_seqs, &ln_out, &head_packed, d, ptq_threads);
 
         snnp_writer.write_ln_out(&ln_out)?;
         snnp_writer.write_head(&head_packed)?;
@@ -2376,6 +2662,7 @@ fn eval_hidden_streams_loss(
     ln_out: &Rwkv7LayerNorm,
     head: &Rwkv7EmbHead,
     d_model: usize,
+    threads: usize,
 ) -> (f32, f32) {
     let mut positions: Vec<(usize, usize, usize)> = Vec::new();
     for (si, seq) in token_seqs.iter().enumerate() {
@@ -2392,25 +2679,65 @@ fn eval_hidden_streams_loss(
 
     let selected = subsample_token_indices(positions.len(), MAX_LOSS_EVAL_TOKENS);
     let vocab_size = head.rows();
+    let n_threads = threads.max(1).min(selected.len());
 
-    let mut x_norm = vec![0.0_f32; d_model];
-    let mut logits = vec![0.0_f32; vocab_size];
-    let mut total_nll = 0.0_f64;
+    let total_nll: f64 = if n_threads <= 1 {
+        let mut x_norm = vec![0.0_f32; d_model];
+        let mut logits = vec![0.0_f32; vocab_size];
+        let mut nll = 0.0_f64;
+        for &pos_idx in &selected {
+            let (si, t, target) = positions[pos_idx];
+            let h = &hidden_seqs[si][t * d_model..(t + 1) * d_model];
+            ln_out.forward_into(h, &mut x_norm);
+            head.matvec(&x_norm, &mut logits);
 
-    for &pos_idx in &selected {
-        let (si, t, target) = positions[pos_idx];
-        let h = &hidden_seqs[si][t * d_model..(t + 1) * d_model];
-        ln_out.forward_into(h, &mut x_norm);
-        head.matvec(&x_norm, &mut logits);
+            let max_l = logits
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let sum_exp: f64 = logits.iter().map(|&l| ((l - max_l) as f64).exp()).sum();
+            let log_prob = (logits[target] - max_l) as f64 - sum_exp.ln();
+            nll += -log_prob;
+        }
+        nll
+    } else {
+        let chunk = selected.len().div_ceil(n_threads);
+        let mut partials = vec![0.0_f64; n_threads];
+        let pos_ref = &positions;
+        let sel_ref = &selected;
+        std::thread::scope(|s| {
+            for (tid, slot) in partials.iter_mut().enumerate() {
+                let start = tid * chunk;
+                if start >= sel_ref.len() {
+                    continue;
+                }
+                let end = (start + chunk).min(sel_ref.len());
+                let slice = &sel_ref[start..end];
+                s.spawn(move || {
+                    let mut x_norm = vec![0.0_f32; d_model];
+                    let mut logits = vec![0.0_f32; vocab_size];
+                    let mut nll = 0.0_f64;
+                    for &pos_idx in slice {
+                        let (si, t, target) = pos_ref[pos_idx];
+                        let h = &hidden_seqs[si][t * d_model..(t + 1) * d_model];
+                        ln_out.forward_into(h, &mut x_norm);
+                        head.matvec(&x_norm, &mut logits);
 
-        let max_l = logits
-            .iter()
-            .copied()
-            .fold(f32::NEG_INFINITY, f32::max);
-        let sum_exp: f64 = logits.iter().map(|&l| ((l - max_l) as f64).exp()).sum();
-        let log_prob = (logits[target] - max_l) as f64 - sum_exp.ln();
-        total_nll += -log_prob;
-    }
+                        let max_l = logits
+                            .iter()
+                            .copied()
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        let sum_exp: f64 =
+                            logits.iter().map(|&l| ((l - max_l) as f64).exp()).sum();
+                        let log_prob = (logits[target] - max_l) as f64 - sum_exp.ln();
+                        nll += -log_prob;
+                    }
+                    *slot = nll;
+                });
+            }
+        });
+        partials.into_iter().sum()
+    };
 
     let avg_loss = (total_nll / (selected.len() as f64)) as f32;
     let ppl = avg_loss.min(80.0).exp();
@@ -2480,6 +2807,7 @@ fn run_packed_att_all_seqs(
     seqs_q: &[Vec<f32>],
     v_first_in: &[Vec<Option<Vec<f32>>>],
     hadamard_block_size: usize,
+    threads: usize,
 ) -> (Vec<Vec<f32>>, Vec<Vec<Option<Vec<f32>>>>, Vec<f32>) {
     let d = cfg.d_model;
     let dummy_packed = Rwkv7PackedLayer {
@@ -2527,14 +2855,45 @@ fn run_packed_att_all_seqs(
         },
     };
 
-    let mut y_seqs = Vec::with_capacity(seqs_q.len());
-    let mut vf_seqs = Vec::with_capacity(seqs_q.len());
-    let mut y_flat = Vec::new();
+    let n_seq = seqs_q.len();
+    let n_threads = threads.max(1).min(n_seq.max(1));
+    let parts: Vec<(Vec<f32>, Vec<Option<Vec<f32>>>)> = if n_threads <= 1 {
+        seqs_q
+            .iter()
+            .enumerate()
+            .map(|(si, x_seq)| {
+                let xs_ln1 = apply_ln_seq(&dummy_packed.ln1, x_seq, d);
+                let mut vf_seq = v_first_in[si].clone();
+                let y_seq = rwkv7_att_packed_seq(&dummy_packed, cfg, &xs_ln1, &mut vf_seq);
+                (y_seq, vf_seq)
+            })
+            .collect()
+    } else {
+        let chunk = n_seq.div_ceil(n_threads);
+        let mut out: Vec<Option<(Vec<f32>, Vec<Option<Vec<f32>>>)>> =
+            (0..n_seq).map(|_| None).collect();
+        let dummy_ref = &dummy_packed;
+        std::thread::scope(|s| {
+            for (ci, out_chunk) in out.chunks_mut(chunk).enumerate() {
+                let start = ci * chunk;
+                s.spawn(move || {
+                    for (off, slot) in out_chunk.iter_mut().enumerate() {
+                        let si = start + off;
+                        let xs_ln1 = apply_ln_seq(&dummy_ref.ln1, &seqs_q[si], d);
+                        let mut vf_seq = v_first_in[si].clone();
+                        let y_seq = rwkv7_att_packed_seq(dummy_ref, cfg, &xs_ln1, &mut vf_seq);
+                        *slot = Some((y_seq, vf_seq));
+                    }
+                });
+            }
+        });
+        out.into_iter().map(|o| o.expect("packed att part")).collect()
+    };
 
-    for (si, x_seq) in seqs_q.iter().enumerate() {
-        let xs_ln1 = apply_ln_seq(&dummy_packed.ln1, x_seq, d);
-        let mut vf_seq = v_first_in[si].clone();
-        let y_seq = rwkv7_att_packed_seq(&dummy_packed, cfg, &xs_ln1, &mut vf_seq);
+    let mut y_seqs = Vec::with_capacity(n_seq);
+    let mut vf_seqs = Vec::with_capacity(n_seq);
+    let mut y_flat = Vec::new();
+    for (y_seq, vf_seq) in parts {
         y_flat.extend_from_slice(&y_seq);
         y_seqs.push(y_seq);
         vf_seqs.push(vf_seq);
@@ -2555,27 +2914,93 @@ fn collect_att_pre_o_activations(
     seqs_q: &[Vec<f32>],
     v_first_in: &[Vec<Option<Vec<f32>>>],
     hadamard_block_size: usize,
+    threads: usize,
 ) -> Vec<f32> {
     let d = cfg.d_model;
-    let mut eye = vec![0.0_f32; d * d];
-    for i in 0..d {
-        eye[i * d + i] = 1.0;
+    let empty_i8 = || {
+        Rwkv7Linear::Int8(SymInt8Matrix {
+            rows: 0,
+            cols: 0,
+            data: Vec::new(),
+            row_scales: Vec::new(),
+        })
+    };
+    let dummy_packed = Rwkv7PackedLayer {
+        ln0: None,
+        ln1: layer_cal.ln1.clone(),
+        ln2: layer_cal.ln2.clone(),
+        ln_x: layer_cal.ln_x.clone(),
+        x_r: layer_cal.x_r.clone(),
+        x_w: layer_cal.x_w.clone(),
+        x_k: layer_cal.x_k.clone(),
+        x_v: layer_cal.x_v.clone(),
+        x_a: layer_cal.x_a.clone(),
+        x_g: layer_cal.x_g.clone(),
+        w_lora: layer_cal.w_lora.clone(),
+        a_lora: layer_cal.a_lora.clone(),
+        v_lora: layer_cal.v_lora.clone(),
+        g_lora: layer_cal.g_lora.clone(),
+        k_k: layer_cal.k_k.clone(),
+        k_a: layer_cal.k_a.clone(),
+        r_k: layer_cal.r_k.clone(),
+        att_r: att_r.clone(),
+        att_k: att_k.clone(),
+        att_v: att_v.clone(),
+        att_o: empty_i8(),
+        ffn_x_k: Vec::new(),
+        ffn_key: empty_i8(),
+        ffn_value: empty_i8(),
+        meta: LayerQuantMeta {
+            layer: 0,
+            att_quant: att_r.quant_kind(),
+            ffn_quant: LayerQuantKind::Ternary2Bit,
+            v_th: 0.0,
+            out_scale: 1.0,
+            hadamard_block_size,
+        },
+    };
+
+    let n_seq = seqs_q.len();
+    let n_threads = threads.max(1).min(n_seq.max(1));
+    let parts: Vec<Vec<f32>> = if n_threads <= 1 {
+        seqs_q
+            .iter()
+            .enumerate()
+            .map(|(si, x_seq)| {
+                let xs_ln1 = apply_ln_seq(&dummy_packed.ln1, x_seq, d);
+                let mut vf_seq = v_first_in[si].clone();
+                rwkv7_att_packed_pre_o_seq(&dummy_packed, cfg, &xs_ln1, &mut vf_seq)
+            })
+            .collect()
+    } else {
+        let chunk = n_seq.div_ceil(n_threads);
+        let mut out: Vec<Option<Vec<f32>>> = (0..n_seq).map(|_| None).collect();
+        let dummy_ref = &dummy_packed;
+        std::thread::scope(|s| {
+            for (ci, out_chunk) in out.chunks_mut(chunk).enumerate() {
+                let start = ci * chunk;
+                s.spawn(move || {
+                    for (off, slot) in out_chunk.iter_mut().enumerate() {
+                        let si = start + off;
+                        let xs_ln1 = apply_ln_seq(&dummy_ref.ln1, &seqs_q[si], d);
+                        let mut vf_seq = v_first_in[si].clone();
+                        *slot = Some(rwkv7_att_packed_pre_o_seq(
+                            dummy_ref,
+                            cfg,
+                            &xs_ln1,
+                            &mut vf_seq,
+                        ));
+                    }
+                });
+            }
+        });
+        out.into_iter().map(|o| o.expect("pre_o part")).collect()
+    };
+
+    let mut pre_o_flat = Vec::new();
+    for p in parts {
+        pre_o_flat.extend_from_slice(&p);
     }
-    let att_o_eye = Rwkv7Linear::Int8(SymInt8Matrix::pack_from_f32(&eye, d, d));
-    // `dummy_packed.meta.att_quant == att_r.quant_kind() == Ternary2Bit`, so
-    // `rwkv7_att_packed_step` applies FWHT to `att_o_in` when `hadamard_block_size > 0`
-    // and then multiplies by `I_d`, directly yielding the exact input seen by `att_o`!
-    let (_, _, pre_o_flat) = run_packed_att_all_seqs(
-        layer_cal,
-        cfg,
-        att_r,
-        att_k,
-        att_v,
-        &att_o_eye,
-        seqs_q,
-        v_first_in,
-        hadamard_block_size,
-    );
     pre_o_flat
 }
 

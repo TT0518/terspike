@@ -48,26 +48,9 @@ fn dense_matvec_f32(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f
     debug_assert_eq!(w.len(), rows * cols);
     debug_assert_eq!(x.len(), cols);
     debug_assert_eq!(out.len(), rows);
-    let chunks = cols / 4;
-    let rem_start = chunks * 4;
     for (r, out_r) in out.iter_mut().enumerate() {
         let row = &w[r * cols..(r + 1) * cols];
-        let mut a0 = 0.0_f32;
-        let mut a1 = 0.0_f32;
-        let mut a2 = 0.0_f32;
-        let mut a3 = 0.0_f32;
-        for k in 0..chunks {
-            let c = k * 4;
-            a0 += row[c] * x[c];
-            a1 += row[c + 1] * x[c + 1];
-            a2 += row[c + 2] * x[c + 2];
-            a3 += row[c + 3] * x[c + 3];
-        }
-        let mut acc = (a0 + a1) + (a2 + a3);
-        for c in rem_start..cols {
-            acc += row[c] * x[c];
-        }
-        *out_r = acc;
+        *out_r = crate::rwkv7_format::dot_f32_simd(row, x);
     }
 }
 
@@ -642,6 +625,17 @@ pub fn rwkv7_att_packed_step(
     state: &mut Rwkv7LayerState,
     v_first: &mut Option<Vec<f32>>,
 ) -> Vec<f32> {
+    rwkv7_att_packed_step_threads(layer, cfg, x_ln1, state, v_first, 1)
+}
+
+fn rwkv7_att_packed_pre_o_step_threads(
+    layer: &Rwkv7PackedLayer,
+    cfg: &Rwkv7Config,
+    x_ln1: &[f32],
+    state: &mut Rwkv7LayerState,
+    v_first: &mut Option<Vec<f32>>,
+    threads: usize,
+) -> Vec<f32> {
     let d = cfg.d_model;
     let (mut xr, xw, mut xk, mut xv, xa, xg) = token_shift_att(
         x_ln1,
@@ -667,9 +661,9 @@ pub fn rwkv7_att_packed_step(
     let mut r = vec![0.0_f32; d];
     let mut k = vec![0.0_f32; d];
     let mut v = vec![0.0_f32; d];
-    layer.att_r.matvec(&xr, &mut r);
-    layer.att_k.matvec(&xk, &mut k);
-    layer.att_v.matvec(&xv, &mut v);
+    layer.att_r.matvec_parallel(&xr, &mut r, threads);
+    layer.att_k.matvec_parallel(&xk, &mut k, threads);
+    layer.att_v.matvec_parallel(&xv, &mut v, threads);
 
     let (w, a, g) = compute_rwkv7_loras(
         d,
@@ -705,10 +699,46 @@ pub fn rwkv7_att_packed_step(
     if use_att_fwht {
         fwht_in_place(&mut att_o_in, layer.meta.hadamard_block_size);
     }
+    att_o_in
+}
 
+fn rwkv7_att_packed_step_threads(
+    layer: &Rwkv7PackedLayer,
+    cfg: &Rwkv7Config,
+    x_ln1: &[f32],
+    state: &mut Rwkv7LayerState,
+    v_first: &mut Option<Vec<f32>>,
+    threads: usize,
+) -> Vec<f32> {
+    let d = cfg.d_model;
+    let att_o_in = rwkv7_att_packed_pre_o_step_threads(layer, cfg, x_ln1, state, v_first, threads);
     let mut att_out = vec![0.0_f32; d];
-    layer.att_o.matvec(&att_o_in, &mut att_out);
+    layer.att_o.matvec_parallel(&att_o_in, &mut att_out, threads);
     att_out
+}
+
+/// Sequence helper returning pre-`att_o` TimeMix activations (already FWHT-rotated when
+/// `att_quant == Ternary2Bit && hadamard_block_size > 0`) without a redundant `att_o` projection.
+pub fn rwkv7_att_packed_pre_o_seq(
+    layer: &Rwkv7PackedLayer,
+    cfg: &Rwkv7Config,
+    xs_ln1: &[f32],
+    v_first_seq: &mut [Option<Vec<f32>>],
+) -> Vec<f32> {
+    let d = cfg.d_model;
+    assert!(xs_ln1.len().is_multiple_of(d));
+    let t_len = xs_ln1.len() / d;
+    assert_eq!(v_first_seq.len(), t_len);
+
+    let mut state = Rwkv7LayerState::new(d, cfg.n_heads, cfg.head_size);
+    let mut out = vec![0.0_f32; xs_ln1.len()];
+    for t in 0..t_len {
+        let x_t = &xs_ln1[t * d..(t + 1) * d];
+        let pre_o_t =
+            rwkv7_att_packed_pre_o_step_threads(layer, cfg, x_t, &mut state, &mut v_first_seq[t], 1);
+        out[t * d..(t + 1) * d].copy_from_slice(&pre_o_t);
+    }
+    out
 }
 
 /// Single-step packed ChannelMix FFN (`x_ln2 -> (ffn_out, fire_rate)`), applying
@@ -720,6 +750,17 @@ pub fn rwkv7_ffn_packed_step(
     spike_mode: Rwkv7SpikeMode,
     x_ln2: &[f32],
     state: &mut Rwkv7LayerState,
+) -> (Vec<f32>, f32) {
+    rwkv7_ffn_packed_step_threads(layer, cfg, spike_mode, x_ln2, state, 1)
+}
+
+fn rwkv7_ffn_packed_step_threads(
+    layer: &Rwkv7PackedLayer,
+    cfg: &Rwkv7Config,
+    spike_mode: Rwkv7SpikeMode,
+    x_ln2: &[f32],
+    state: &mut Rwkv7LayerState,
+    threads: usize,
 ) -> (Vec<f32>, f32) {
     let d = cfg.d_model;
     let d_ffn = cfg.d_ffn;
@@ -738,7 +779,7 @@ pub fn rwkv7_ffn_packed_step(
     }
 
     let mut k = vec![0.0_f32; d_ffn];
-    layer.ffn_key.matvec(&ffn_xk, &mut k);
+    layer.ffn_key.matvec_parallel(&ffn_xk, &mut k, threads);
     for kj in &mut k {
         let r = kj.max(0.0_f32);
         *kj = r * r;
@@ -966,19 +1007,26 @@ impl Rwkv7InferenceEngine {
             }
 
             layer.ln1.forward_into(&x, &mut x_norm);
-            let att_out =
-                rwkv7_att_packed_step(layer, &self.cfg, &x_norm, &mut state.layers[l], &mut v_first);
+            let att_out = rwkv7_att_packed_step_threads(
+                layer,
+                &self.cfg,
+                &x_norm,
+                &mut state.layers[l],
+                &mut v_first,
+                self.threads,
+            );
             for i in 0..d {
                 x[i] += att_out[i];
             }
 
             layer.ln2.forward_into(&x, &mut x_norm);
-            let (ffn_out, fr) = rwkv7_ffn_packed_step(
+            let (ffn_out, fr) = rwkv7_ffn_packed_step_threads(
                 layer,
                 &self.cfg,
                 spike_mode,
                 &x_norm,
                 &mut state.layers[l],
+                self.threads,
             );
             fire_rate_sum += fr as f64;
             for i in 0..d {
