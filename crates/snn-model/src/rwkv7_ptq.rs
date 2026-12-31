@@ -1266,6 +1266,152 @@ pub fn quantize_ternary_alt_min(
     (w_q, gamma, w_zero)
 }
 
+/// Output-based **per-row** ternary quantization via alternating minimization.
+///
+/// Optimizes an independent scale `row_gammas[r]` for every output row `r`, dramatically
+/// improving PTQ cosine similarity on pretrained dense models with heavy-tailed row norms
+/// while keeping the inner ternary GEMV 100% multiplication-free.
+pub fn quantize_ternary_alt_min_per_row(
+    w: &[f32],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    y_fp_opt: Option<&[f32]>,
+    alt_min_iters: usize,
+    threads: usize,
+) -> (Vec<i8>, Vec<f32>, f32) {
+    assert_eq!(w.len(), rows * cols, "weight shape mismatch");
+    let n_tok_all = x.len().checked_div(cols).unwrap_or(0);
+    assert_eq!(x.len(), n_tok_all * cols, "activation shape mismatch");
+
+    let mut row_gammas = vec![1e-6_f32; rows];
+    let mut w_q = vec![0i8; w.len()];
+
+    for r in 0..rows {
+        let wr = &w[r * cols..(r + 1) * cols];
+        let abs_mean =
+            (wr.iter().map(|v| v.abs() as f64).sum::<f64>() / (cols.max(1) as f64)) as f32;
+        row_gammas[r] = abs_mean.max(1e-6);
+    }
+
+    if n_tok_all == 0 || alt_min_iters == 0 {
+        for r in 0..rows {
+            let inv_g = 1.0_f32 / row_gammas[r];
+            let wr = &w[r * cols..(r + 1) * cols];
+            let dst = &mut w_q[r * cols..(r + 1) * cols];
+            for (q, &v) in dst.iter_mut().zip(wr.iter()) {
+                *q = (v * inv_g).round().clamp(-1.0, 1.0) as i8;
+            }
+        }
+        let zeros = w_q.iter().filter(|&&q| q == 0).count();
+        let w_zero = zeros as f32 / (w_q.len().max(1) as f32);
+        return (w_q, row_gammas, w_zero);
+    }
+
+    let indices = subsample_token_indices(n_tok_all, MAX_ALT_MIN_TOKENS);
+    let n_tok = indices.len();
+    let x_sub = if n_tok == n_tok_all {
+        x.to_vec()
+    } else {
+        gather_rows(x, cols, &indices)
+    };
+    let y_fp_sub = match y_fp_opt {
+        Some(y_fp) => {
+            assert_eq!(y_fp.len(), n_tok_all * rows, "y_fp shape mismatch");
+            if n_tok == n_tok_all {
+                y_fp.to_vec()
+            } else {
+                gather_rows(y_fp, rows, &indices)
+            }
+        }
+        None => matmul_nt_parallel(&x_sub, w, n_tok, rows, cols, threads),
+    };
+
+    let iters = alt_min_iters.max(1);
+    let n_threads = threads.max(1).min(rows.max(1));
+
+    let process_row_slice = |r_start: usize,
+                             wq_chunk: &mut [i8],
+                             rg_chunk: &mut [f32],
+                             w_all: &[f32],
+                             x_ref: &[f32],
+                             y_ref: &[f32]| {
+        let mut pos_idx = Vec::with_capacity(cols / 2);
+        let mut neg_idx = Vec::with_capacity(cols / 2);
+        for (local_r, gamma_slot) in rg_chunk.iter_mut().enumerate() {
+            let r = r_start + local_r;
+            let wr = &w_all[r * cols..(r + 1) * cols];
+            let wqr = &mut wq_chunk[local_r * cols..(local_r + 1) * cols];
+            let mut g = *gamma_slot;
+
+            for _ in 0..iters {
+                let inv_g = 1.0_f32 / g;
+                pos_idx.clear();
+                neg_idx.clear();
+                for (c, (dst, &val)) in wqr.iter_mut().zip(wr.iter()).enumerate() {
+                    let q = (val * inv_g).round().clamp(-1.0, 1.0) as i8;
+                    *dst = q;
+                    if q > 0 {
+                        pos_idx.push(c);
+                    } else if q < 0 {
+                        neg_idx.push(c);
+                    }
+                }
+                if pos_idx.is_empty() && neg_idx.is_empty() {
+                    break;
+                }
+                let mut dot_fp_q = 0.0_f64;
+                let mut dot_q_q = 0.0_f64;
+                for t in 0..n_tok {
+                    let xt = &x_ref[t * cols..(t + 1) * cols];
+                    let mut yq = 0.0_f32;
+                    for &c in &pos_idx {
+                        yq += xt[c];
+                    }
+                    for &c in &neg_idx {
+                        yq -= xt[c];
+                    }
+                    let yq64 = yq as f64;
+                    let yf64 = y_ref[t * rows + r] as f64;
+                    dot_fp_q += yf64 * yq64;
+                    dot_q_q += yq64 * yq64;
+                }
+                if dot_q_q > 1e-12 {
+                    let next_g = (dot_fp_q / (dot_q_q + 1e-8)) as f32;
+                    if next_g.is_finite() && next_g > 1e-6 {
+                        g = next_g;
+                    }
+                }
+            }
+            *gamma_slot = g;
+        }
+    };
+
+    if n_threads <= 1 || rows * n_tok < 16_384 {
+        process_row_slice(0, &mut w_q, &mut row_gammas, w, &x_sub, &y_fp_sub);
+    } else {
+        let chunk_rows = rows.div_ceil(n_threads);
+        let x_ref = &x_sub;
+        let y_ref = &y_fp_sub;
+        std::thread::scope(|s| {
+            for (ci, (wq_chunk, rg_chunk)) in w_q
+                .chunks_mut(chunk_rows * cols)
+                .zip(row_gammas.chunks_mut(chunk_rows))
+                .enumerate()
+            {
+                let r_start = ci * chunk_rows;
+                s.spawn(move || {
+                    process_row_slice(r_start, wq_chunk, rg_chunk, w, x_ref, y_ref);
+                });
+            }
+        });
+    }
+
+    let zeros = w_q.iter().filter(|&&q| q == 0).count();
+    let w_zero = zeros as f32 / (w_q.len().max(1) as f32);
+    (w_q, row_gammas, w_zero)
+}
+
 fn ternary_dot_stats_range(
     w_q: &[i8],
     x: &[f32],
@@ -1449,9 +1595,11 @@ pub fn calibrate_ffn_spike_threshold_parallel(
     nz_abs.sort_by(f32::total_cmp);
 
     let n_nz = nz_abs.len();
-    let candidates: Vec<f32> = (0..20)
+    // 24-point percentile grid spanning [5%, 95%] of non-zero |h| values so naturally
+    // sparse early ReLU^2 layers (~97% zeros) are not over-pruned to <0.1% firing rate.
+    let candidates: Vec<f32> = (0..24)
         .map(|k| {
-            let p = 0.50_f64 + (0.98_f64 - 0.50_f64) * (k as f64 / 19.0_f64);
+            let p = 0.05_f64 + (0.95_f64 - 0.05_f64) * (k as f64 / 23.0_f64);
             let idx = ((p * ((n_nz - 1) as f64)).round() as usize).min(n_nz - 1);
             nz_abs[idx].max(1e-6)
         })
@@ -1960,7 +2108,7 @@ impl Rwkv7Converter {
                     apply_hadamard_to_activations(&mut xv_cal, d, cfg.hadamard_block_size);
                 }
 
-                let (rq, rg, rz) = quantize_ternary_alt_min(
+                let (rq, rg, rz) = quantize_ternary_alt_min_per_row(
                     &w_r_cal,
                     d,
                     d,
@@ -1969,7 +2117,7 @@ impl Rwkv7Converter {
                     cfg.alt_min_iters,
                     cfg.threads,
                 );
-                let (kq, kg, kz) = quantize_ternary_alt_min(
+                let (kq, kg, kz) = quantize_ternary_alt_min_per_row(
                     &w_k_cal,
                     d,
                     d,
@@ -1978,7 +2126,7 @@ impl Rwkv7Converter {
                     cfg.alt_min_iters,
                     cfg.threads,
                 );
-                let (vq, vg, vz) = quantize_ternary_alt_min(
+                let (vq, vg, vz) = quantize_ternary_alt_min_per_row(
                     &w_v_cal,
                     d,
                     d,
@@ -1989,13 +2137,13 @@ impl Rwkv7Converter {
                 );
 
                 let att_r_tern = Rwkv7Linear::TernaryRow(
-                    Ternary2BitRowMatrix::pack_from_ternary_i8(&rq, d, d, rg),
+                    Ternary2BitRowMatrix::pack_from_ternary_i8_per_row(&rq, d, d, rg),
                 );
                 let att_k_tern = Rwkv7Linear::TernaryRow(
-                    Ternary2BitRowMatrix::pack_from_ternary_i8(&kq, d, d, kg),
+                    Ternary2BitRowMatrix::pack_from_ternary_i8_per_row(&kq, d, d, kg),
                 );
                 let att_v_tern = Rwkv7Linear::TernaryRow(
-                    Ternary2BitRowMatrix::pack_from_ternary_i8(&vq, d, d, vg),
+                    Ternary2BitRowMatrix::pack_from_ternary_i8_per_row(&vq, d, d, vg),
                 );
 
                 // Collect pre-output-projection activations (already FWHT-rotated when
@@ -2011,7 +2159,7 @@ impl Rwkv7Converter {
                     cfg.hadamard_block_size,
                     ptq_threads,
                 );
-                let (oq, og, oz) = quantize_ternary_alt_min(
+                let (oq, og, oz) = quantize_ternary_alt_min_per_row(
                     &w_o_cal,
                     d,
                     d,
@@ -2021,7 +2169,7 @@ impl Rwkv7Converter {
                     cfg.threads,
                 );
                 let att_o_tern = Rwkv7Linear::TernaryRow(
-                    Ternary2BitRowMatrix::pack_from_ternary_i8(&oq, d, d, og),
+                    Ternary2BitRowMatrix::pack_from_ternary_i8_per_row(&oq, d, d, og),
                 );
 
                 let (y_att_q_seqs, v_first_cand_seqs, y_att_q_flat) = run_packed_att_all_seqs(
@@ -2222,8 +2370,8 @@ impl Rwkv7Converter {
                 apply_hadamard_to_activations(&mut ffn_xk_all, d, cfg.hadamard_block_size);
             }
 
-            // Quantize ffn_key (row-major 2-bit ternary)
-            let (fk_q, fk_gamma, fk_zero) = quantize_ternary_alt_min(
+            // Quantize ffn_key (row-major 2-bit ternary with per-row scales)
+            let (fk_q, fk_gammas, fk_zero) = quantize_ternary_alt_min_per_row(
                 &layer_cal.ffn_key,
                 d_ffn,
                 d,
@@ -2232,8 +2380,8 @@ impl Rwkv7Converter {
                 cfg.alt_min_iters,
                 cfg.threads,
             );
-            let ffn_key_packed =
-                Ternary2BitRowMatrix::pack_from_ternary_i8(&fk_q, d_ffn, d, fk_gamma);
+            let mut ffn_key_packed =
+                Ternary2BitRowMatrix::pack_from_ternary_i8_per_row(&fk_q, d_ffn, d, fk_gammas);
 
             // Compute post-ReLU^2 hidden activations h_q using quantized ffn_key (parallelized over tokens)
             let mut h_q_all = vec![0.0_f32; total_tokens * d_ffn];
@@ -2271,8 +2419,64 @@ impl Rwkv7Converter {
                 });
             }
 
-            // Quantize ffn_value (col-major 2-bit ternary for event-driven spike addition)
-            let (fv_q, fv_gamma, mut fv_zero) = quantize_ternary_alt_min(
+            // Exact-identity SmoothQuant migration across ReLU^2 (`ffn_key` <-> `ffn_value`):
+            // Since ReLU(k / sqrt(s))^2 == ReLU(k)^2 / s for s > 0, scaling ffn_key row j by
+            // 1/sqrt(s_j) and ffn_value column j by s_j is an exact mathematical identity that
+            // tames ReLU^2 activation outliers and prevents critical ffn_value columns from
+            // rounding to zero under ternary quantization (zero runtime overhead!).
+            if cfg.smooth_alpha > 0.0 && total_tokens > 0 {
+                let mut a_max = vec![0.0_f32; d_ffn];
+                for t in 0..total_tokens {
+                    let ht = &h_q_all[t * d_ffn..(t + 1) * d_ffn];
+                    for (m, &v) in a_max.iter_mut().zip(ht.iter()) {
+                        let a = v.abs();
+                        if a > *m {
+                            *m = a;
+                        }
+                    }
+                }
+                let mut w_max = vec![0.0_f32; d_ffn];
+                for r in 0..d {
+                    let row = &layer_cal.ffn_value[r * d_ffn..(r + 1) * d_ffn];
+                    for (m, &v) in w_max.iter_mut().zip(row.iter()) {
+                        let a = v.abs();
+                        if a > *m {
+                            *m = a;
+                        }
+                    }
+                }
+                let mut s_mid = vec![1.0_f32; d_ffn];
+                let alpha = cfg.smooth_alpha;
+                for j in 0..d_ffn {
+                    if a_max[j] > 1e-6 && w_max[j] > 1e-6 {
+                        let raw = a_max[j].powf(alpha) / w_max[j].powf(1.0 - alpha);
+                        if raw.is_finite() {
+                            s_mid[j] = raw.clamp(0.05, 20.0);
+                        }
+                    }
+                }
+                for (j, &sj) in s_mid.iter().enumerate() {
+                    if (sj - 1.0).abs() > 1e-6 {
+                        let inv_sqrt_s = 1.0_f32 / sj.sqrt();
+                        ffn_key_packed.row_gammas[j] *= inv_sqrt_s;
+                        let key_row = &mut layer_cal.ffn_key[j * d..(j + 1) * d];
+                        for v in key_row.iter_mut() {
+                            *v *= inv_sqrt_s;
+                        }
+                    }
+                }
+                ffn_key_packed.gamma = (ffn_key_packed
+                    .row_gammas
+                    .iter()
+                    .map(|&g| g as f64)
+                    .sum::<f64>()
+                    / (d_ffn.max(1) as f64)) as f32;
+                scale_weight_columns_in_place(&mut layer_cal.ffn_value, d, d_ffn, &s_mid);
+                div_activations_by_scales_in_place(&mut h_q_all, d_ffn, &s_mid);
+            }
+
+            // Quantize ffn_value (col-major 2-bit ternary with per-row scales for event-driven spikes)
+            let (fv_q, fv_gammas, mut fv_zero) = quantize_ternary_alt_min_per_row(
                 &layer_cal.ffn_value,
                 d,
                 d_ffn,
@@ -2282,9 +2486,9 @@ impl Rwkv7Converter {
                 cfg.threads,
             );
             let mut ffn_val_packed =
-                Ternary2BitColMatrix::pack_from_ternary_i8(&fv_q, d, d_ffn, fv_gamma);
+                Ternary2BitColMatrix::pack_from_ternary_i8_per_row(&fv_q, d, d_ffn, fv_gammas);
 
-            // 20-point spike threshold grid search for (v_th*, out_scale*)
+            // 24-point spike threshold grid search for (v_th*, out_scale*)
             let mut spike_calib = calibrate_ffn_spike_threshold_parallel(
                 &h_q_all,
                 &y_ffn_fp_all,
@@ -2306,7 +2510,7 @@ impl Rwkv7Converter {
                         &mut spikes_all[t * d_ffn..(t + 1) * d_ffn],
                     );
                 }
-                let (fv_q2, fv_gamma2, fv_zero2) = quantize_ternary_alt_min(
+                let (fv_q2, fv_gammas2, fv_zero2) = quantize_ternary_alt_min_per_row(
                     &layer_cal.ffn_value,
                     d,
                     d_ffn,
@@ -2316,7 +2520,7 @@ impl Rwkv7Converter {
                     cfg.threads,
                 );
                 let ffn_val_packed2 =
-                    Ternary2BitColMatrix::pack_from_ternary_i8(&fv_q2, d, d_ffn, fv_gamma2);
+                    Ternary2BitColMatrix::pack_from_ternary_i8_per_row(&fv_q2, d, d_ffn, fv_gammas2);
                 let spike_calib2 = calibrate_ffn_spike_threshold_parallel(
                     &h_q_all,
                     &y_ffn_fp_all,

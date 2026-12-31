@@ -649,12 +649,25 @@ pub struct Ternary2BitRowMatrix {
     pub pos_masks: Vec<u32>,
     pub neg_masks: Vec<u32>,
     pub gamma: f32,
+    /// Per-row scale factors (`len == rows`). When all equal `gamma`, serialization stays
+    /// compact and backward-compatible with legacy scalar-`gamma` `SNNP0003` payloads.
+    pub row_gammas: Vec<f32>,
     pub w_zero: f32,
 }
 
 impl Ternary2BitRowMatrix {
-    /// Packs row-major ternary weights `w_q` (`{-1, 0, +1}`, length `rows * cols`) with scale `gamma`.
+    /// Packs row-major ternary weights `w_q` (`{-1, 0, +1}`, length `rows * cols`) with scalar `gamma`.
     pub fn pack_from_ternary_i8(w_q: &[i8], rows: usize, cols: usize, gamma: f32) -> Self {
+        Self::pack_from_ternary_i8_per_row(w_q, rows, cols, vec![gamma; rows])
+    }
+
+    /// Packs row-major ternary weights `w_q` with per-row scale factors `row_gammas` (`len == rows`).
+    pub fn pack_from_ternary_i8_per_row(
+        w_q: &[i8],
+        rows: usize,
+        cols: usize,
+        row_gammas: Vec<f32>,
+    ) -> Self {
         assert_eq!(
             w_q.len(),
             rows * cols,
@@ -662,6 +675,13 @@ impl Ternary2BitRowMatrix {
             w_q.len(),
             rows,
             cols
+        );
+        assert_eq!(
+            row_gammas.len(),
+            rows,
+            "Ternary2BitRowMatrix::pack_from_ternary_i8_per_row: row_gammas.len {} != rows {}",
+            row_gammas.len(),
+            rows
         );
         let words_per_row = cols.div_ceil(32);
         let mut pos_masks = vec![0u32; rows * words_per_row];
@@ -685,6 +705,11 @@ impl Ternary2BitRowMatrix {
 
         let total = (rows * cols).max(1) as f64;
         let w_zero = (zero_count as f64 / total) as f32;
+        let gamma = if rows > 0 {
+            (row_gammas.iter().map(|&g| g as f64).sum::<f64>() / (rows as f64)) as f32
+        } else {
+            1.0
+        };
 
         Self {
             rows,
@@ -693,11 +718,21 @@ impl Ternary2BitRowMatrix {
             pos_masks,
             neg_masks,
             gamma,
+            row_gammas,
             w_zero,
         }
     }
 
-    /// Multiplication-free inner-loop GEMV against FP32 input vector `x` (`out = gamma * W_q @ x`).
+    #[inline]
+    fn has_per_row_scales(&self) -> bool {
+        self.row_gammas.len() == self.rows
+            && self
+                .row_gammas
+                .iter()
+                .any(|&g| g.to_bits() != self.gamma.to_bits())
+    }
+
+    /// Multiplication-free inner-loop GEMV against FP32 input vector `x` (`out[r] = row_gammas[r] * (W_q[r] @ x)`).
     pub fn matvec_f32(&self, x: &[f32], out: &mut [f32]) {
         assert_eq!(x.len(), self.cols, "Ternary2BitRowMatrix::matvec_f32 x.len");
         assert_eq!(
@@ -718,13 +753,13 @@ impl Ternary2BitRowMatrix {
         assert_eq!(x.len(), self.cols);
         assert_eq!(out_slice.len(), range.len());
         let wpr = self.words_per_row;
-        let gamma = self.gamma;
 
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = self.cols >= 32 && std::arch::is_x86_feature_detected!("avx2");
 
         for (local_r, r) in range.enumerate() {
             let base = r * wpr;
+            let row_gamma = self.row_gammas.get(r).copied().unwrap_or(self.gamma);
             #[cfg(target_arch = "x86_64")]
             if use_avx2 {
                 let acc = unsafe {
@@ -734,7 +769,7 @@ impl Ternary2BitRowMatrix {
                         x,
                     )
                 };
-                out_slice[local_r] = acc * gamma;
+                out_slice[local_r] = acc * row_gamma;
                 continue;
             }
             let mut acc = 0.0_f32;
@@ -753,7 +788,7 @@ impl Ternary2BitRowMatrix {
                     nm &= nm - 1;
                 }
             }
-            out_slice[local_r] = acc * gamma;
+            out_slice[local_r] = acc * row_gamma;
         }
     }
 
@@ -783,10 +818,11 @@ impl Ternary2BitRowMatrix {
             })
             .collect();
 
-        let scale = self.gamma * (alpha / INT8_ACT_QMAX);
+        let act_scale = alpha / INT8_ACT_QMAX;
         let wpr = self.words_per_row;
         for (r, out_r) in out.iter_mut().enumerate() {
             let base = r * wpr;
+            let row_gamma = self.row_gammas.get(r).copied().unwrap_or(self.gamma);
             let mut acc: i32 = 0;
             for w in 0..wpr {
                 let c_base = w * 32;
@@ -803,21 +839,31 @@ impl Ternary2BitRowMatrix {
                     nm &= nm - 1;
                 }
             }
-            *out_r = (acc as f32) * scale;
+            *out_r = (acc as f32) * (row_gamma * act_scale);
         }
     }
 
     /// Exact serialized payload size in bytes.
     #[inline]
     pub fn byte_size(&self) -> usize {
-        8 + (self.pos_masks.len() + self.neg_masks.len()) * 4
+        let extra = if self.has_per_row_scales() {
+            self.rows * 4
+        } else {
+            0
+        };
+        8 + extra + (self.pos_masks.len() + self.neg_masks.len()) * 4
     }
 
-    /// Serializes `gamma`, `w_zero`, `pos_masks`, and `neg_masks` in little-endian order.
+    /// Serializes `gamma`, `w_zero`, optional per-row `row_gammas`, `pos_masks`, and `neg_masks`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(self.byte_size());
         buf.extend_from_slice(&self.gamma.to_le_bytes());
         buf.extend_from_slice(&self.w_zero.to_le_bytes());
+        if self.has_per_row_scales() {
+            for &g in &self.row_gammas {
+                buf.extend_from_slice(&g.to_le_bytes());
+            }
+        }
         for &word in &self.pos_masks {
             buf.extend_from_slice(&word.to_le_bytes());
         }
@@ -827,7 +873,8 @@ impl Ternary2BitRowMatrix {
         buf
     }
 
-    /// Deserializes a [`Ternary2BitRowMatrix`] of shape `[rows, cols]`.
+    /// Deserializes a [`Ternary2BitRowMatrix`] of shape `[rows, cols]` (supports both
+    /// legacy scalar-`gamma` and per-row `row_gammas` payloads).
     pub fn from_bytes(bytes: &[u8], rows: usize, cols: usize) -> Result<Self, String> {
         let words_per_row = cols.div_ceil(32);
         let plane_words = rows
@@ -836,24 +883,49 @@ impl Ternary2BitRowMatrix {
         let plane_bytes = plane_words
             .checked_mul(4)
             .ok_or_else(|| "Ternary2BitRowMatrix plane bytes overflow".to_string())?;
-        let expected = 8usize
+        let legacy_expected = 8usize
             .checked_add(plane_bytes)
             .and_then(|v| v.checked_add(plane_bytes))
             .ok_or_else(|| "Ternary2BitRowMatrix total bytes overflow".to_string())?;
-        if bytes.len() != expected {
+        let row_scales_bytes = rows
+            .checked_mul(4)
+            .ok_or_else(|| "Ternary2BitRowMatrix row_gammas bytes overflow".to_string())?;
+        let per_row_expected = legacy_expected
+            .checked_add(row_scales_bytes)
+            .ok_or_else(|| "Ternary2BitRowMatrix per-row bytes overflow".to_string())?;
+
+        let has_row_scales = if bytes.len() == legacy_expected {
+            false
+        } else if bytes.len() == per_row_expected {
+            true
+        } else {
             return Err(format!(
-                "Ternary2BitRowMatrix::from_bytes: expected {expected} bytes for [{rows}, {cols}], got {}",
+                "Ternary2BitRowMatrix::from_bytes: expected {legacy_expected} or {per_row_expected} bytes for [{rows}, {cols}], got {}",
                 bytes.len()
             ));
-        }
+        };
+
         let gamma = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let w_zero = f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let mut cursor = 8usize;
+        let row_gammas = if has_row_scales {
+            let mut rg = Vec::with_capacity(rows);
+            for chunk in bytes[cursor..cursor + row_scales_bytes].chunks_exact(4) {
+                rg.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            cursor += row_scales_bytes;
+            rg
+        } else {
+            vec![gamma; rows]
+        };
+
         let mut pos_masks = Vec::with_capacity(plane_words);
-        for chunk in bytes[8..8 + plane_bytes].chunks_exact(4) {
+        for chunk in bytes[cursor..cursor + plane_bytes].chunks_exact(4) {
             pos_masks.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
+        cursor += plane_bytes;
         let mut neg_masks = Vec::with_capacity(plane_words);
-        for chunk in bytes[8 + plane_bytes..].chunks_exact(4) {
+        for chunk in bytes[cursor..].chunks_exact(4) {
             neg_masks.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
         Ok(Self {
@@ -863,6 +935,7 @@ impl Ternary2BitRowMatrix {
             pos_masks,
             neg_masks,
             gamma,
+            row_gammas,
             w_zero,
         })
     }
@@ -881,12 +954,24 @@ pub struct Ternary2BitColMatrix {
     pub pos_masks: Vec<u32>,
     pub neg_masks: Vec<u32>,
     pub gamma: f32,
+    /// Per-output-row scale factors (`len == rows`).
+    pub row_gammas: Vec<f32>,
     pub w_zero: f32,
 }
 
 impl Ternary2BitColMatrix {
-    /// Packs row-major ternary weights `w_q` (`[rows, cols]`, `{-1, 0, +1}`) into column-major bit-planes.
+    /// Packs row-major ternary weights `w_q` (`[rows, cols]`, `{-1, 0, +1}`) with scalar `gamma`.
     pub fn pack_from_ternary_i8(w_q: &[i8], rows: usize, cols: usize, gamma: f32) -> Self {
+        Self::pack_from_ternary_i8_per_row(w_q, rows, cols, vec![gamma; rows])
+    }
+
+    /// Packs row-major ternary weights `w_q` (`[rows, cols]`) with per-output-row `row_gammas`.
+    pub fn pack_from_ternary_i8_per_row(
+        w_q: &[i8],
+        rows: usize,
+        cols: usize,
+        row_gammas: Vec<f32>,
+    ) -> Self {
         assert_eq!(
             w_q.len(),
             rows * cols,
@@ -894,6 +979,13 @@ impl Ternary2BitColMatrix {
             w_q.len(),
             rows,
             cols
+        );
+        assert_eq!(
+            row_gammas.len(),
+            rows,
+            "Ternary2BitColMatrix::pack_from_ternary_i8_per_row: row_gammas.len {} != rows {}",
+            row_gammas.len(),
+            rows
         );
         let words_per_col = rows.div_ceil(32);
         let mut pos_masks = vec![0u32; cols * words_per_col];
@@ -918,6 +1010,11 @@ impl Ternary2BitColMatrix {
 
         let total = (rows * cols).max(1) as f64;
         let w_zero = (zero_count as f64 / total) as f32;
+        let gamma = if rows > 0 {
+            (row_gammas.iter().map(|&g| g as f64).sum::<f64>() / (rows as f64)) as f32
+        } else {
+            1.0
+        };
 
         Self {
             rows,
@@ -926,15 +1023,25 @@ impl Ternary2BitColMatrix {
             pos_masks,
             neg_masks,
             gamma,
+            row_gammas,
             w_zero,
         }
     }
 
-    /// Event-driven multiplication-free spike matrix-vector product (`out = gamma * W_q @ spikes`).
+    #[inline]
+    fn has_per_row_scales(&self) -> bool {
+        self.row_gammas.len() == self.rows
+            && self
+                .row_gammas
+                .iter()
+                .any(|&g| g.to_bits() != self.gamma.to_bits())
+    }
+
+    /// Event-driven multiplication-free spike matrix-vector product (`out[r] = row_gammas[r] * (W_q[r] @ spikes)`).
     ///
     /// Strictly skips every silent input channel (`s == 0.0`) and performs pure add/sub
     /// accumulation in the inner loop for `{0, 1, 2}` (`Isn2`), `{-1, 0, +1}` (`Bipolar`),
-    /// and continuous `Relu2` activations, followed by a single output scale multiply by `gamma`.
+    /// and continuous `Relu2` activations, followed by per-row output scaling by `row_gammas`.
     pub fn matvec_spikes_event_driven(&self, spikes: &[f32], out: &mut [f32]) {
         assert_eq!(
             spikes.len(),
@@ -986,23 +1093,39 @@ impl Ternary2BitColMatrix {
             }
         }
 
-        let gamma = self.gamma;
-        for v in out.iter_mut() {
-            *v *= gamma;
+        if self.row_gammas.len() == self.rows {
+            for (v, &g) in out.iter_mut().zip(self.row_gammas.iter()) {
+                *v *= g;
+            }
+        } else {
+            let gamma = self.gamma;
+            for v in out.iter_mut() {
+                *v *= gamma;
+            }
         }
     }
 
     /// Exact serialized payload size in bytes.
     #[inline]
     pub fn byte_size(&self) -> usize {
-        8 + (self.pos_masks.len() + self.neg_masks.len()) * 4
+        let extra = if self.has_per_row_scales() {
+            self.rows * 4
+        } else {
+            0
+        };
+        8 + extra + (self.pos_masks.len() + self.neg_masks.len()) * 4
     }
 
-    /// Serializes `gamma`, `w_zero`, `pos_masks`, and `neg_masks` in little-endian order.
+    /// Serializes `gamma`, `w_zero`, optional per-row `row_gammas`, `pos_masks`, and `neg_masks`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(self.byte_size());
         buf.extend_from_slice(&self.gamma.to_le_bytes());
         buf.extend_from_slice(&self.w_zero.to_le_bytes());
+        if self.has_per_row_scales() {
+            for &g in &self.row_gammas {
+                buf.extend_from_slice(&g.to_le_bytes());
+            }
+        }
         for &word in &self.pos_masks {
             buf.extend_from_slice(&word.to_le_bytes());
         }
@@ -1012,7 +1135,8 @@ impl Ternary2BitColMatrix {
         buf
     }
 
-    /// Deserializes a [`Ternary2BitColMatrix`] of shape `[rows, cols]`.
+    /// Deserializes a [`Ternary2BitColMatrix`] of shape `[rows, cols]` (supports both
+    /// legacy scalar-`gamma` and per-row `row_gammas` payloads).
     pub fn from_bytes(bytes: &[u8], rows: usize, cols: usize) -> Result<Self, String> {
         let words_per_col = rows.div_ceil(32);
         let plane_words = cols
@@ -1021,24 +1145,49 @@ impl Ternary2BitColMatrix {
         let plane_bytes = plane_words
             .checked_mul(4)
             .ok_or_else(|| "Ternary2BitColMatrix plane bytes overflow".to_string())?;
-        let expected = 8usize
+        let legacy_expected = 8usize
             .checked_add(plane_bytes)
             .and_then(|v| v.checked_add(plane_bytes))
             .ok_or_else(|| "Ternary2BitColMatrix total bytes overflow".to_string())?;
-        if bytes.len() != expected {
+        let row_scales_bytes = rows
+            .checked_mul(4)
+            .ok_or_else(|| "Ternary2BitColMatrix row_gammas bytes overflow".to_string())?;
+        let per_row_expected = legacy_expected
+            .checked_add(row_scales_bytes)
+            .ok_or_else(|| "Ternary2BitColMatrix per-row bytes overflow".to_string())?;
+
+        let has_row_scales = if bytes.len() == legacy_expected {
+            false
+        } else if bytes.len() == per_row_expected {
+            true
+        } else {
             return Err(format!(
-                "Ternary2BitColMatrix::from_bytes: expected {expected} bytes for [{rows}, {cols}], got {}",
+                "Ternary2BitColMatrix::from_bytes: expected {legacy_expected} or {per_row_expected} bytes for [{rows}, {cols}], got {}",
                 bytes.len()
             ));
-        }
+        };
+
         let gamma = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let w_zero = f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let mut cursor = 8usize;
+        let row_gammas = if has_row_scales {
+            let mut rg = Vec::with_capacity(rows);
+            for chunk in bytes[cursor..cursor + row_scales_bytes].chunks_exact(4) {
+                rg.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            cursor += row_scales_bytes;
+            rg
+        } else {
+            vec![gamma; rows]
+        };
+
         let mut pos_masks = Vec::with_capacity(plane_words);
-        for chunk in bytes[8..8 + plane_bytes].chunks_exact(4) {
+        for chunk in bytes[cursor..cursor + plane_bytes].chunks_exact(4) {
             pos_masks.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
+        cursor += plane_bytes;
         let mut neg_masks = Vec::with_capacity(plane_words);
-        for chunk in bytes[8 + plane_bytes..].chunks_exact(4) {
+        for chunk in bytes[cursor..].chunks_exact(4) {
             neg_masks.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
         Ok(Self {
@@ -1048,6 +1197,7 @@ impl Ternary2BitColMatrix {
             pos_masks,
             neg_masks,
             gamma,
+            row_gammas,
             w_zero,
         })
     }
@@ -2377,6 +2527,49 @@ mod tests {
                 assert!(
                     (got - expected).abs() < 1e-4,
                     "Ternary2BitColMatrix SIMD drift r={r} ({rows}x{cols}): {got} vs {expected}"
+                );
+            }
+            // Per-row scale serialization roundtrip + SIMD parity for both Row and Col matrices
+            let row_gammas: Vec<f32> = (0..rows).map(|r| 0.1 + (r as f32) * 0.015).collect();
+            let t_row_pr =
+                Ternary2BitRowMatrix::pack_from_ternary_i8_per_row(&w_q, rows, cols, row_gammas.clone());
+            assert_eq!(t_row_pr.byte_size(), t_row_pr.to_bytes().len());
+            let t_row_pr_rt =
+                Ternary2BitRowMatrix::from_bytes(&t_row_pr.to_bytes(), rows, cols).unwrap();
+            assert_eq!(t_row_pr, t_row_pr_rt);
+            let mut out_row_pr = vec![0.0_f32; rows];
+            t_row_pr_rt.matvec_f32(&a, &mut out_row_pr);
+            for (r, &got) in out_row_pr.iter().enumerate() {
+                let ref_acc: f32 = w_q[r * cols..(r + 1) * cols]
+                    .iter()
+                    .zip(a.iter())
+                    .map(|(&q, &xv)| (q as f32) * xv)
+                    .sum();
+                let expected = ref_acc * row_gammas[r];
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "Per-row Ternary2BitRowMatrix drift r={r}: {got} vs {expected}"
+                );
+            }
+
+            let t_col_pr =
+                Ternary2BitColMatrix::pack_from_ternary_i8_per_row(&w_q, rows, cols, row_gammas.clone());
+            assert_eq!(t_col_pr.byte_size(), t_col_pr.to_bytes().len());
+            let t_col_pr_rt =
+                Ternary2BitColMatrix::from_bytes(&t_col_pr.to_bytes(), rows, cols).unwrap();
+            assert_eq!(t_col_pr, t_col_pr_rt);
+            let mut out_col_pr = vec![0.0_f32; rows];
+            t_col_pr_rt.matvec_spikes_event_driven(&spikes, &mut out_col_pr);
+            for (r, &got) in out_col_pr.iter().enumerate() {
+                let ref_acc: f32 = w_q[r * cols..(r + 1) * cols]
+                    .iter()
+                    .zip(spikes.iter())
+                    .map(|(&q, &sv)| (q as f32) * sv)
+                    .sum();
+                let expected = ref_acc * row_gammas[r];
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "Per-row Ternary2BitColMatrix drift r={r}: {got} vs {expected}"
                 );
             }
         }
