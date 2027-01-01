@@ -741,6 +741,7 @@ class Rwkv7RecoveryBlock(nn.Module):
         ffn_is_int8: bool = False,
         hadamard_block_size: int = 0,
         already_hadamard_rotated: bool = False,
+        teacher_already_hadamard_rotated: Optional[bool] = None,
         init_v_th: float = 0.25,
         init_out_scale: float = 1.0,
     ):
@@ -800,15 +801,20 @@ class Rwkv7RecoveryBlock(nn.Module):
             self.ffn_key = None
             self.ffn_value = None
         else:
-            fk = tensors[f"{p}.ffn.key.weight"].detach().float().contiguous()
-            fv = tensors[f"{p}.ffn.value.weight"].detach().float().contiguous()
+            fk = tensors[f"{p}.ffn.key.weight"].detach().float().contiguous().clone()
+            fv = tensors[f"{p}.ffn.value.weight"].detach().float().contiguous().clone()
             # If initialized from raw unrotated weights and Hadamard is requested, rotate
             # student ffn_key rows once so `W_rot @ FWHT(x) == W @ x` at lam=0!
             if hadamard_block_size > 0 and not already_hadamard_rotated:
                 fk = fwht_block(fk, hadamard_block_size).contiguous()
             self.ffn_key = nn.Parameter(fk)
             self.ffn_value = nn.Parameter(fv)
-        self.teacher_uses_hadamard = already_hadamard_rotated and hadamard_block_size > 0
+        teacher_rot = (
+            already_hadamard_rotated
+            if teacher_already_hadamard_rotated is None
+            else teacher_already_hadamard_rotated
+        )
+        self.teacher_uses_hadamard = teacher_rot and hadamard_block_size > 0
 
         # Learnable spike threshold & output scale (used when spike_mode != relu2)
         self.log_v_th = nn.Parameter(torch.tensor(math.log(max(init_v_th, 1e-4)), dtype=torch.float32))
@@ -962,6 +968,8 @@ class Rwkv7RecoveryModel(nn.Module):
         keep_ffn_int8_layers: Sequence[int],
         hadamard_block_size: int = 0,
         already_hadamard_rotated: bool = False,
+        teacher_already_hadamard_rotated: Optional[bool] = None,
+        rotated_ffn_layers: Optional[Sequence[int]] = None,
         spike_mode: str = "relu2",
         init_meta: Optional[List[Dict[str, object]]] = None,
     ):
@@ -973,6 +981,7 @@ class Rwkv7RecoveryModel(nn.Module):
         self.hadamard_block_size = hadamard_block_size
         self.spike_mode = spike_mode
         self.keep_ffn_int8_set = set(keep_ffn_int8_layers)
+        rotated_set = set(rotated_ffn_layers) if rotated_ffn_layers is not None else None
 
         self.register_buffer("emb_w", init_tensors["emb.weight"].detach().to(backbone_dtype).contiguous(), persistent=False)
         self.register_buffer("ln_out_w", init_tensors["ln_out.weight"].detach().float().reshape(-1).contiguous(), persistent=False)
@@ -989,6 +998,7 @@ class Rwkv7RecoveryModel(nn.Module):
             if init_meta and l < len(init_meta):
                 v_th = float(init_meta[l].get("v_th", 0.25)) or 0.25
                 out_sc = float(init_meta[l].get("out_scale", 1.0)) or 1.0
+            blk_already_rot = (l in rotated_set) if rotated_set is not None else already_hadamard_rotated
             blk = Rwkv7RecoveryBlock(
                 layer_idx=l,
                 cfg=cfg,
@@ -996,7 +1006,8 @@ class Rwkv7RecoveryModel(nn.Module):
                 backbone_dtype=backbone_dtype,
                 ffn_is_int8=(l in self.keep_ffn_int8_set),
                 hadamard_block_size=hadamard_block_size,
-                already_hadamard_rotated=already_hadamard_rotated,
+                already_hadamard_rotated=blk_already_rot,
+                teacher_already_hadamard_rotated=teacher_already_hadamard_rotated,
                 init_v_th=v_th,
                 init_out_scale=out_sc,
             )
@@ -1443,6 +1454,195 @@ def export_snnp_v3_direct(
 
 
 # ============================================================================
+# Pure-Python/NumPy `SNNP0003` Warm-Start Loader (Exact Bit-Parity FP32 Init)
+# ============================================================================
+
+def _unpack_bits_u32_le(raw: bytes, offset: int, n_outer: int, n_inner: int) -> np.ndarray:
+    """Unpacks little-endian `u32` bit-planes `[n_outer, ceil(n_inner/32)]` to `{0, 1}` int8 `[n_outer, n_inner]`."""
+    words_per_outer = (n_inner + 31) // 32
+    plane_bytes = n_outer * words_per_outer * 4
+    u8 = np.frombuffer(raw, dtype=np.uint8, count=plane_bytes, offset=offset).reshape(n_outer, words_per_outer * 4)
+    return np.unpackbits(u8, axis=1, bitorder="little")[:, :n_inner].astype(np.int8)
+
+
+def _unpack_ternary_row_bytes(raw: bytes, rows: int, cols: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Unpacks `Ternary2BitRowMatrix` payload (per-row `row_gammas` or legacy scalar `gamma`).
+
+    Returns `(q_i8 [rows, cols] in {-1,0,+1}, row_gammas_f32 [rows])`.
+    """
+    wpr = (cols + 31) // 32
+    plane_bytes = rows * wpr * 4
+    legacy_expected = 8 + 2 * plane_bytes
+    per_row_expected = legacy_expected + rows * 4
+    if len(raw) == legacy_expected:
+        has_row_scales = False
+    elif len(raw) == per_row_expected:
+        has_row_scales = True
+    else:
+        raise ValueError(
+            f"ternary_2bit_row payload size mismatch for [{rows}, {cols}]: "
+            f"expected {legacy_expected} (legacy) or {per_row_expected} (per-row), got {len(raw)}"
+        )
+
+    gamma, _w_zero = struct.unpack_from("<ff", raw, 0)
+    cursor = 8
+    if has_row_scales:
+        row_gammas = np.frombuffer(raw, dtype="<f4", count=rows, offset=cursor).astype(np.float32, copy=True)
+        cursor += rows * 4
+    else:
+        row_gammas = np.full((rows,), float(gamma), dtype=np.float32)
+
+    pos = _unpack_bits_u32_le(raw, cursor, rows, cols)
+    cursor += plane_bytes
+    neg = _unpack_bits_u32_le(raw, cursor, rows, cols)
+    q = (pos - neg).astype(np.int8)
+    return q, row_gammas
+
+
+def _unpack_ternary_col_bytes(raw: bytes, rows: int, cols: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Unpacks `Ternary2BitColMatrix` payload (per-row `row_gammas` or legacy scalar `gamma`).
+
+    Returns `(q_i8 [rows, cols] in {-1,0,+1}, row_gammas_f32 [rows])`.
+    """
+    wpc = (rows + 31) // 32
+    plane_bytes = cols * wpc * 4
+    legacy_expected = 8 + 2 * plane_bytes
+    per_row_expected = legacy_expected + rows * 4
+    if len(raw) == legacy_expected:
+        has_row_scales = False
+    elif len(raw) == per_row_expected:
+        has_row_scales = True
+    else:
+        raise ValueError(
+            f"ternary_2bit_col payload size mismatch for [{rows}, {cols}]: "
+            f"expected {legacy_expected} (legacy) or {per_row_expected} (per-row), got {len(raw)}"
+        )
+
+    gamma, _w_zero = struct.unpack_from("<ff", raw, 0)
+    cursor = 8
+    if has_row_scales:
+        row_gammas = np.frombuffer(raw, dtype="<f4", count=rows, offset=cursor).astype(np.float32, copy=True)
+        cursor += rows * 4
+    else:
+        row_gammas = np.full((rows,), float(gamma), dtype=np.float32)
+
+    pos_t = _unpack_bits_u32_le(raw, cursor, cols, rows)
+    cursor += plane_bytes
+    neg_t = _unpack_bits_u32_le(raw, cursor, cols, rows)
+    q = np.ascontiguousarray((pos_t - neg_t).T, dtype=np.int8)
+    return q, row_gammas
+
+
+def ternary_to_fp32_master(q_i8: np.ndarray, row_gammas: np.ndarray) -> Tuple[torch.Tensor, float, int]:
+    """Reconstructs exact-parity FP32 master weights `W_init` from packed `(q, row_gammas)`.
+
+    For each row `i`, let `nz_raw_i = mean(|q_i|)` and `nz_frac_i = max(nz_raw_i, 0.25)`
+    (leaving all-zero rows at zero). Setting `W_init[i, j] = (q[i, j] / nz_frac_i) * row_gammas[i]`
+    guarantees `mean(|W_init[i]|) == row_gammas[i]` and `|1 / nz_frac_i| >= 1.0`, so
+    `per_row_ternary_quant(W_init)` reproduces `q * row_gammas` identically (`max_abs_diff < 1e-5`)
+    for every non-clamped row.
+
+    Returns `(w_init_fp32, max_abs_diff_unclamped, n_sparse_clamped_rows)`.
+    """
+    qf = q_i8.astype(np.float32)
+    rg = np.asarray(row_gammas, dtype=np.float32).reshape(-1)
+    nz_raw = np.mean(np.abs(qf), axis=1)
+    has_nz = nz_raw > 0.0
+    nz_frac = np.where(has_nz, np.maximum(nz_raw, 0.25), 1.0).astype(np.float32)
+    w_init_np = np.where(has_nz[:, None], (qf / nz_frac[:, None]) * rg[:, None], 0.0).astype(np.float32)
+    w_init = torch.from_numpy(w_init_np)
+
+    # Verify exact per-row ternary parity
+    _, _, w_deq = per_row_ternary_quant(w_init)
+    w_target = torch.from_numpy(qf * rg[:, None])
+    unclamped_mask = (~has_nz) | (nz_raw >= 0.25)
+    n_clamped = int(np.sum(~unclamped_mask))
+    if np.any(unclamped_mask):
+        mask_t = torch.from_numpy(unclamped_mask)
+        max_diff = float((w_deq[mask_t] - w_target[mask_t]).abs().max().item())
+    else:
+        max_diff = 0.0
+    if max_diff >= 1e-5:
+        raise RuntimeError(
+            f"SNNP0003 exact-parity check failed: max_abs_diff={max_diff:.3e} >= 1e-5"
+        )
+    return w_init, max_diff, n_clamped
+
+
+def load_snnp_v3_ffn_init(snnp_path: Path) -> Dict[str, object]:
+    """Loads ternary FFN weights and quantization metadata from an `SNNP0003` file.
+
+    Streams only the `blocks.{l}.ffn.{key,value}.weight` payloads via file seeks so
+    even 4.8 GiB 7.2B checkpoints load quickly with minimal peak host RAM.
+    """
+    with open(snnp_path, "rb") as f:
+        magic = f.read(8)
+        if magic != SNNP_MAGIC_V3:
+            raise ValueError(f"{snnp_path}: expected magic {SNNP_MAGIC_V3!r}, got {magic!r}")
+        version, header_len = struct.unpack("<II", f.read(8))
+        if version != SNNP_V3_VERSION:
+            raise ValueError(f"{snnp_path}: unsupported SNNP0003 version {version} (expected {SNNP_V3_VERSION})")
+        header = json.loads(f.read(header_len).decode("utf-8"))
+        if header.get("arch_kind") != SNNP_V3_ARCH_KIND:
+            raise ValueError(f"{snnp_path}: unexpected arch_kind {header.get('arch_kind')!r}")
+
+        raw_end = 16 + header_len
+        payload_start = ((raw_end + SNNP_V3_ALIGN - 1) // SNNP_V3_ALIGN) * SNNP_V3_ALIGN
+
+        ffn_tensors: Dict[str, torch.Tensor] = {}
+        ternary_layers: List[int] = []
+        max_parity_diff = 0.0
+        total_clamped_rows = 0
+
+        for entry in header.get("tensors", []):
+            name = str(entry["name"])
+            dtype = str(entry["dtype"])
+            if not (
+                name.startswith("blocks.")
+                and (name.endswith(".ffn.key.weight") or name.endswith(".ffn.value.weight"))
+                and dtype in ("ternary_2bit_row", "ternary_2bit_col")
+            ):
+                continue
+
+            shape = entry["shape"]
+            if len(shape) != 2:
+                raise ValueError(f"{snnp_path}: expected 2D shape for {name}, got {shape}")
+            rows, cols = int(shape[0]), int(shape[1])
+            byte_offset = int(entry["byte_offset"])
+            byte_len = int(entry["byte_len"])
+
+            f.seek(payload_start + byte_offset)
+            raw = f.read(byte_len)
+            if len(raw) != byte_len:
+                raise EOFError(f"{snnp_path}: truncated tensor {name} ({len(raw)} < {byte_len})")
+
+            if dtype == "ternary_2bit_row":
+                q_i8, row_gammas = _unpack_ternary_row_bytes(raw, rows, cols)
+            else:
+                q_i8, row_gammas = _unpack_ternary_col_bytes(raw, rows, cols)
+
+            w_init, diff, n_clamped = ternary_to_fp32_master(q_i8, row_gammas)
+            max_parity_diff = max(max_parity_diff, diff)
+            total_clamped_rows += n_clamped
+            ffn_tensors[name] = w_init
+            layer_idx = int(name.split(".")[1])
+            if layer_idx not in ternary_layers:
+                ternary_layers.append(layer_idx)
+
+    layer_quant_mask = header.get("layer_quant_mask") or []
+    return {
+        "header": header,
+        "ffn_tensors": ffn_tensors,
+        "ternary_layers": sorted(ternary_layers),
+        "layer_quant_mask": layer_quant_mask,
+        "hadamard_block_size": int(header.get("hadamard_block_size", 0)),
+        "spike_mode": str(header.get("spike_mode", "relu2")),
+        "max_parity_diff": max_parity_diff,
+        "sparse_clamped_rows": total_clamped_rows,
+    }
+
+
+# ============================================================================
 # Token Dataset Loader (Supports `SNNT0002`/`SNNT0001` `.bin`, `.jsonl`, `.txt`)
 # ============================================================================
 
@@ -1651,9 +1851,15 @@ def run_recovery_qat(args: argparse.Namespace) -> Dict[str, object]:
     )
     keep_int8 = parse_layer_list(args.keep_ffn_int8_layers)
 
-    # Load init checkpoint (either raw .safetensors or --export-latent-ckpt dir)
+    # Load init checkpoint (raw .safetensors, --export-latent-ckpt dir, or --init-snnp warm-start)
     init_meta: Optional[List[Dict[str, object]]] = None
     already_hadamard_rotated = False
+    teacher_already_hadamard_rotated = False
+    rotated_ffn_layers: Optional[List[int]] = None
+
+    if args.init_snnp and args.init_latent_ckpt:
+        raise ValueError("--init-snnp cannot be combined with --init-latent-ckpt; supply --init-safetensors instead")
+
     if args.init_latent_ckpt:
         latent_dir = Path(args.init_latent_ckpt)
         init_st_path = latent_dir / "rwkv7_latent.safetensors"
@@ -1665,19 +1871,78 @@ def run_recovery_qat(args: argparse.Namespace) -> Dict[str, object]:
             if args.hadamard_block_size is None:
                 args.hadamard_block_size = latent_had
             already_hadamard_rotated = latent_had > 0
+            teacher_already_hadamard_rotated = already_hadamard_rotated and (args.teacher_safetensors is None)
     else:
-        init_st_path = Path(args.init_safetensors)
-    hadamard_bs = int(args.hadamard_block_size or 0)
+        st_arg = args.init_safetensors or args.teacher_safetensors
+        assert st_arg is not None, "either --init-safetensors or --teacher-safetensors is required"
+        init_st_path = Path(st_arg)
 
     print(f"[qat] loading init weights: {init_st_path}")
     init_tensors = load_safetensors_dict(init_st_path)
     cfg = detect_rwkv7_config(init_tensors)
 
-    if args.teacher_safetensors:
+    if args.teacher_safetensors and (args.init_safetensors or args.init_latent_ckpt):
         print(f"[qat] loading teacher weights: {args.teacher_safetensors}")
         teacher_tensors = load_safetensors_dict(Path(args.teacher_safetensors))
     else:
         teacher_tensors = init_tensors
+
+    student_init_tensors = init_tensors
+    if args.init_snnp:
+        snnp_path = Path(args.init_snnp)
+        print(f"[qat] loading SNNP0003 warm-start FFN weights: {snnp_path}")
+        snnp_data = load_snnp_v3_ffn_init(snnp_path)
+        snnp_hdr = snnp_data["header"]
+        assert isinstance(snnp_hdr, dict)
+        for dim_key, cfg_val in (
+            ("n_layers", cfg.n_layers),
+            ("d_model", cfg.d_model),
+            ("d_ffn", cfg.d_ffn),
+            ("head_size", cfg.head_size),
+            ("n_heads", cfg.n_heads),
+            ("vocab_size", cfg.vocab_size),
+        ):
+            if int(snnp_hdr[dim_key]) != cfg_val:
+                raise ValueError(
+                    f"SNNP0003 {dim_key}={snnp_hdr[dim_key]} does not match safetensors {dim_key}={cfg_val}"
+                )
+
+        snnp_had = int(snnp_data["hadamard_block_size"])
+        if args.hadamard_block_size is None:
+            args.hadamard_block_size = snnp_had
+        elif int(args.hadamard_block_size) != snnp_had:
+            raise ValueError(
+                f"--hadamard-block-size={args.hadamard_block_size} mismatches SNNP0003 header hadamard_block_size={snnp_had}"
+            )
+
+        snnp_mask = snnp_data["layer_quant_mask"]
+        assert isinstance(snnp_mask, list)
+        init_meta = snnp_mask
+        snnp_int8_layers = sorted(
+            int(m["layer"]) for m in snnp_mask if str(m.get("ffn_quant", "")) == "int8"
+        )
+        if not args.keep_ffn_int8_layers.strip() and snnp_int8_layers:
+            keep_int8 = snnp_int8_layers
+            print(f"[qat] inherited keep_ffn_int8_layers={keep_int8} from SNNP0003 layer_quant_mask")
+
+        # Keep teacher_tensors untouched BF16; inject unpacked SNNP ternary FFN into student copy only!
+        student_init_tensors = dict(init_tensors)
+        snnp_ffn = snnp_data["ffn_tensors"]
+        assert isinstance(snnp_ffn, dict)
+        for k, w_fp32 in snnp_ffn.items():
+            student_init_tensors[k] = w_fp32
+
+        already_hadamard_rotated = True
+        teacher_already_hadamard_rotated = False
+        rotated_ffn_layers = list(snnp_data["ternary_layers"])
+        print(
+            f"[qat] SNNP0003 loaded: {len(snnp_ffn)} ternary FFN tensors across {len(rotated_ffn_layers)} layers | "
+            f"had={snnp_had} (student already_rotated=True, teacher unrotated) | "
+            f"parity max_abs_diff={snnp_data['max_parity_diff']:.2e} | "
+            f"sparse_clamped_rows={snnp_data['sparse_clamped_rows']}"
+        )
+
+    hadamard_bs = int(args.hadamard_block_size or 0)
 
     # Load dataset & split train / val
     tokens = load_or_build_token_array(
@@ -1706,7 +1971,7 @@ def run_recovery_qat(args: argparse.Namespace) -> Dict[str, object]:
 
     model = Rwkv7RecoveryModel(
         cfg=cfg,
-        init_tensors=init_tensors,
+        init_tensors=student_init_tensors,
         teacher_tensors=teacher_tensors,
         device=device,
         backbone_dtype=backbone_dtype,
@@ -1714,10 +1979,13 @@ def run_recovery_qat(args: argparse.Namespace) -> Dict[str, object]:
         keep_ffn_int8_layers=keep_int8,
         hadamard_block_size=hadamard_bs,
         already_hadamard_rotated=already_hadamard_rotated,
+        teacher_already_hadamard_rotated=teacher_already_hadamard_rotated,
+        rotated_ffn_layers=rotated_ffn_layers,
         spike_mode=args.spike_mode,
         init_meta=init_meta,
     )
     # Free raw CPU safetensors dicts immediately to minimize host RAM
+    del student_init_tensors
     del init_tensors
     if teacher_tensors is not None:
         del teacher_tensors
@@ -2036,6 +2304,7 @@ def run_self_test() -> None:
         base_args = dict(
             init_safetensors=str(st_path),
             init_latent_ckpt=None,
+            init_snnp=None,
             teacher_safetensors=None,
             train_data=str(txt_path),
             val_data=None,
@@ -2095,6 +2364,103 @@ def run_self_test() -> None:
         assert math.isfinite(res_isn["final_val_ppl"])
         assert (out_dir_isn / "final_student.snnp").is_file()
 
+        # Verify SNNP0003 ternary unpack parity for BOTH per-row row_gammas and legacy scalar gamma
+        rng_np = np.random.default_rng(123)
+        w_test = (rng_np.standard_normal((32, 64)) * 0.2).astype(np.float32)
+        row_blob = _pack_ternary_row_bytes(w_test)
+        col_blob = _pack_ternary_col_bytes(w_test)
+        q_r, rg_r = _unpack_ternary_row_bytes(row_blob, 32, 64)
+        q_c, rg_c = _unpack_ternary_col_bytes(col_blob, 32, 64)
+        assert np.array_equal(q_r, q_c) and np.allclose(rg_r, rg_c, atol=1e-7)
+        w_master_r, diff_r, _ = ternary_to_fp32_master(q_r, rg_r)
+        w_master_c, diff_c, _ = ternary_to_fp32_master(q_c, rg_c)
+        assert diff_r < 1e-5 and diff_c < 1e-5 and torch.allclose(w_master_r, w_master_c, atol=1e-7)
+        # Legacy scalar-gamma payload check (uniform scale across rows)
+        w_uniform = (np.sign(w_test) * 0.15).astype(np.float32)
+        leg_row = _pack_ternary_row_bytes(w_uniform)
+        leg_col = _pack_ternary_col_bytes(w_uniform)
+        q_lr, rg_lr = _unpack_ternary_row_bytes(leg_row, 32, 64)
+        q_lc, rg_lc = _unpack_ternary_col_bytes(leg_col, 32, 64)
+        _, diff_lr, _ = ternary_to_fp32_master(q_lr, rg_lr)
+        _, diff_lc, _ = ternary_to_fp32_master(q_lc, rg_lc)
+        assert diff_lr < 1e-5 and diff_lc < 1e-5
+        print(
+            f"[self-test] SNNP0003 ternary unpack & FP32 master parity (per-row + legacy): "
+            f"max_abs_diff={max(diff_r, diff_c, diff_lr, diff_lc):.2e} (PASS)"
+        )
+
+        # End-to-end --init-snnp warm-start parity test:
+        # Train 4 steps -> export SNNP0003 -> reload with --init-snnp + --lambda-warmup-ratio 0.0
+        # -> assert step-0 pre_recovery_val_ppl matches exported final_val_ppl (< 1e-2) -> train +3 steps!
+        out_dir_s1 = td_path / "qat_stage1"
+        s1_args = dict(
+            base_args,
+            out_dir=str(out_dir_s1),
+            steps=4,
+            eval_every=2,
+            log_every=2,
+            save_every=4,
+            lambda_warmup_ratio=0.25,
+            hadamard_block_size=32,
+            keep_ffn_int8_layers="0",
+        )
+        res_s1 = run_recovery_qat(argparse.Namespace(**s1_args))
+        s1_snnp = out_dir_s1 / "final_student.snnp"
+        assert s1_snnp.is_file(), "Stage 1 final_student.snnp missing"
+
+        out_dir_s2 = td_path / "qat_stage2"
+        s2_args = dict(
+            base_args,
+            out_dir=str(out_dir_s2),
+            init_snnp=str(s1_snnp),
+            steps=3,
+            eval_every=3,
+            log_every=1,
+            save_every=3,
+            lambda_warmup_ratio=0.0,
+            hadamard_block_size=None,  # Verify auto-inheritance of hadamard_block_size=32 from SNNP0003
+            keep_ffn_int8_layers="",   # Verify auto-inheritance of layer 0 INT8 from SNNP0003
+            seed=2027,
+        )
+        res_s2 = run_recovery_qat(argparse.Namespace(**s2_args))
+        ppl_diff = abs(float(res_s2["pre_recovery_val_ppl"]) - float(res_s1["final_val_ppl"]))
+        t_ppl_diff = abs(float(res_s2["teacher_val_ppl"]) - float(res_s1["teacher_val_ppl"]))
+        assert ppl_diff < 1e-2, (
+            f"--init-snnp warm-start PPL mismatch: Stage1 final_val_ppl={res_s1['final_val_ppl']:.6f} "
+            f"vs Stage2 pre_recovery_val_ppl={res_s2['pre_recovery_val_ppl']:.6f} (diff={ppl_diff:.4e})"
+        )
+        assert t_ppl_diff < 1e-4, f"Teacher PPL drifted across --init-snnp reload: {t_ppl_diff:.4e}"
+        assert res_s2["steps"] == 3 and math.isfinite(res_s2["final_val_ppl"])
+        assert (out_dir_s2 / "final_student.snnp").is_file()
+        print(
+            f"[self-test] --init-snnp Stage 1->2 warm-start parity: "
+            f"S1_final_ppl={res_s1['final_val_ppl']:.4f} vs S2_step0_ppl={res_s2['pre_recovery_val_ppl']:.4f} "
+            f"(diff={ppl_diff:.2e} < 1e-2, teacher_diff={t_ppl_diff:.2e}) + 3 steps OK (PASS)"
+        )
+
+        # Also verify isn2 --init-snnp warm-start preserves v_th & out_scale identically
+        out_dir_isn_s2 = td_path / "qat_isn2_stage2"
+        isn_s2_args = dict(
+            isn_args,
+            out_dir=str(out_dir_isn_s2),
+            init_snnp=str(out_dir_isn / "final_student.snnp"),
+            steps=2,
+            eval_every=2,
+            log_every=2,
+            save_every=2,
+            lambda_warmup_ratio=0.0,
+        )
+        res_isn_s2 = run_recovery_qat(argparse.Namespace(**isn_s2_args))
+        isn_ppl_diff = abs(float(res_isn_s2["pre_recovery_val_ppl"]) - float(res_isn["final_val_ppl"]))
+        assert isn_ppl_diff < 1e-2, (
+            f"--init-snnp isn2 PPL mismatch: {res_isn['final_val_ppl']:.6f} vs {res_isn_s2['pre_recovery_val_ppl']:.6f}"
+        )
+        print(
+            f"[self-test] --init-snnp isn2 (v_th + out_scale) parity: "
+            f"S1={res_isn['final_val_ppl']:.4f} vs S2_step0={res_isn_s2['pre_recovery_val_ppl']:.4f} "
+            f"(diff={isn_ppl_diff:.2e} < 1e-2) (PASS)"
+        )
+
         # Verify Rust `snn-cli infer-rwkv7` loads our Python-exported SNNP0003 if binary exists!
         repo_root = Path(__file__).resolve().parent.parent
         candidates = [
@@ -2132,6 +2498,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--self-test", action="store_true", help="Run offline CPU self-test & SNNP0003 verification")
     p.add_argument("--init-safetensors", type=str, default=None, help="Canonical RWKV-7 .safetensors path")
     p.add_argument("--init-latent-ckpt", type=str, default=None, help="Directory from `snn-cli convert-rwkv7 --export-latent-ckpt`")
+    p.add_argument("--init-snnp", type=str, default=None, help="Warm-start ternary FFN weights & metadata from an exported SNNP0003 file")
     p.add_argument("--teacher-safetensors", type=str, default=None, help="Optional original FP16/BF16 .safetensors for Teacher")
     p.add_argument("--train-data", type=str, default=None, help="Training data (.bin SNNT0001/2, .jsonl, or .txt)")
     p.add_argument("--val-data", type=str, default=None, help="Optional validation data")
@@ -2172,8 +2539,8 @@ def main() -> None:
     if args.self_test:
         run_self_test()
         return
-    if not args.init_safetensors and not args.init_latent_ckpt:
-        parser.error("either --init-safetensors or --init-latent-ckpt is required")
+    if not args.init_safetensors and not args.init_latent_ckpt and not (args.init_snnp and args.teacher_safetensors):
+        parser.error("either --init-safetensors or --init-latent-ckpt is required (or --init-snnp with --teacher-safetensors)")
     if not args.train_data:
         parser.error("--train-data is required")
     summary = run_recovery_qat(args)
