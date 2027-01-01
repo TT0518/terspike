@@ -6743,11 +6743,11 @@ fn run_main() -> Result<()> {
     if let Some(snnp_path) = args.load_packed.as_deref()
         && snn_model::rwkv7_format::is_snnp_v3_file(snnp_path)
     {
-        if args.generate {
+        if args.generate || args.chat {
             return convert_rwkv7::run_infer_rwkv7_from_load_packed(&args, snnp_path);
         }
         bail!(
-            "'{}' is an SNNP0003 (RWKV-7 Ternary-Spike) checkpoint; run `snn-cli infer-rwkv7 --snnp {}` (or `--generate --load-packed {}`)",
+            "'{}' is an SNNP0003 (RWKV-7 Ternary-Spike) checkpoint; run `snn-cli infer-rwkv7 --snnp {}` (or `--generate`/`--chat --load-packed {}`)",
             snnp_path.display(),
             snnp_path.display(),
             snnp_path.display()

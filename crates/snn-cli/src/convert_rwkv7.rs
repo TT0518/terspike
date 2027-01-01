@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -189,6 +189,76 @@ pub struct InferRwkv7Args {
     /// Worker thread count (default: auto-detected CPU threads).
     #[arg(long)]
     pub threads: Option<usize>,
+
+    /// Stop generation immediately when any specified sequence appears (repeatable;
+    /// supports `\n`, `\r`, `\t`, `\\` escapes, e.g. `--stop "User:" --stop "\nUser:"`).
+    /// The matched stop sequence itself is NOT emitted.
+    #[arg(long = "stop")]
+    pub stop: Vec<String>,
+
+    /// Run interactive multi-turn chat mode preserving the O(1) `Rwkv7State` across turns.
+    /// Supports `/reset`, `/stats`, and `/quit` / `/exit`.
+    #[arg(long, default_value_t = false)]
+    pub chat: bool,
+
+    /// Suppress `<think>...</think>` chain-of-thought preamble by formatting turns as
+    /// `User: <input>\n\nAssistant: <think>\n</think>\n`.
+    #[arg(long, default_value_t = false)]
+    pub no_think: bool,
+}
+
+/// Default stop sequences automatically enabled in `infer-rwkv7 --chat` mode
+/// unless the user specifies explicit `--stop` sequences.
+pub const DEFAULT_CHAT_STOP_SEQUENCES: &[&str] = &["\nUser:", "User:", "\n\nUser:"];
+
+/// Unescape CLI escape sequences (`\n`, `\r`, `\t`, `\\`) in `--stop` values.
+pub fn unescape_stop_sequence(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Format a user turn for RWKV-7 chat mode.
+///
+/// - Standard (`no_think = false`): `User: <input>\n\nAssistant:`
+/// - No-think (`no_think = true`): `User: <input>\n\nAssistant: <think>\n</think>\n`
+pub fn format_rwkv7_chat_turn(user_input: &str, no_think: bool) -> String {
+    let trimmed = user_input.trim();
+    if no_think {
+        format!("User: {trimmed}\n\nAssistant: <think>\n</think>\n")
+    } else {
+        format!("User: {trimmed}\n\nAssistant:")
+    }
+}
+
+/// Format a single-shot prompt when `--no-think` is passed (100% verbatim when `no_think == false`).
+pub fn format_rwkv7_single_prompt(prompt: &str, no_think: bool) -> String {
+    if !no_think || prompt.contains("<think>") {
+        return prompt.to_string();
+    }
+    let trimmed_end = prompt.trim_end();
+    if trimmed_end.ends_with("Assistant:") {
+        format!("{trimmed_end} <think>\n</think>\n")
+    } else {
+        format_rwkv7_chat_turn(prompt, true)
+    }
 }
 
 impl InferRwkv7Args {
@@ -196,6 +266,207 @@ impl InferRwkv7Args {
     pub fn resolved_threads(&self) -> usize {
         self.threads.unwrap_or_else(default_cpu_threads).max(1)
     }
+
+    /// Resolve active unescaped stop sequences (non-empty, deduplicated).
+    ///
+    /// In `--chat` mode, defaults to [`DEFAULT_CHAT_STOP_SEQUENCES`] when `--stop` is omitted.
+    pub fn resolved_stop_sequences(&self) -> Vec<String> {
+        let raw_list: Vec<String> = if !self.stop.is_empty() {
+            self.stop.iter().map(|s| unescape_stop_sequence(s)).collect()
+        } else if self.chat {
+            DEFAULT_CHAT_STOP_SEQUENCES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut out = Vec::new();
+        for s in raw_list {
+            if !s.is_empty() && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+}
+
+/// Incremental UTF-8 streaming decoder with stop-sequence holdback buffer.
+///
+/// Guarantees:
+/// - Multi-byte UTF-8 characters (e.g. 3-byte Japanese characters) split across token
+///   boundaries are buffered cleanly without emitting spurious replacement characters.
+/// - Holds back at least `max_stop_len - 1` bytes (aligned to a UTF-8 char boundary)
+///   while streaming so no prefix of a matched stop sequence is ever emitted.
+/// - Truncates at the earliest matching stop sequence start index and strips it completely.
+#[derive(Debug, Clone)]
+pub struct StopStreamDecoder {
+    stop_seqs: Vec<String>,
+    max_stop_bytes: usize,
+    pending_bytes: Vec<u8>,
+    text_buf: String,
+    emitted_bytes: usize,
+    matched_stop: Option<String>,
+}
+
+impl StopStreamDecoder {
+    /// Create a new streaming decoder with the given stop sequences.
+    pub fn new(stop_seqs: Vec<String>) -> Self {
+        let filtered: Vec<String> = stop_seqs.into_iter().filter(|s| !s.is_empty()).collect();
+        let max_stop_bytes = filtered.iter().map(String::len).max().unwrap_or(0);
+        Self {
+            stop_seqs: filtered,
+            max_stop_bytes,
+            pending_bytes: Vec::new(),
+            text_buf: String::new(),
+            emitted_bytes: 0,
+            matched_stop: None,
+        }
+    }
+
+    /// Whether a stop sequence has been matched.
+    pub fn is_stopped(&self) -> bool {
+        self.matched_stop.is_some()
+    }
+
+    /// The stop sequence that triggered termination, if any.
+    pub fn matched_stop(&self) -> Option<&str> {
+        self.matched_stop.as_deref()
+    }
+
+    /// Full accumulated clean UTF-8 output (with any matched stop sequence excluded).
+    pub fn output(&self) -> &str {
+        &self.text_buf
+    }
+
+    fn flush_valid_utf8(&mut self) {
+        while !self.pending_bytes.is_empty() {
+            match std::str::from_utf8(&self.pending_bytes) {
+                Ok(valid) => {
+                    self.text_buf.push_str(valid);
+                    self.pending_bytes.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid =
+                            std::str::from_utf8(&self.pending_bytes[..valid_up_to]).unwrap();
+                        self.text_buf.push_str(valid);
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        self.text_buf.push('\u{FFFD}');
+                        self.pending_bytes.drain(..valid_up_to + err_len);
+                    } else {
+                        self.pending_bytes.drain(..valid_up_to);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn find_earliest_stop(&self) -> Option<(usize, String)> {
+        if self.stop_seqs.is_empty() {
+            return None;
+        }
+        let haystack = &self.text_buf[self.emitted_bytes..];
+        let mut best: Option<(usize, &str)> = None;
+        for stop in &self.stop_seqs {
+            if let Some(rel_idx) = haystack.find(stop.as_str()) {
+                let abs_idx = self.emitted_bytes + rel_idx;
+                let replace = match best {
+                    None => true,
+                    Some((best_idx, best_s)) => {
+                        abs_idx < best_idx || (abs_idx == best_idx && stop.len() > best_s.len())
+                    }
+                };
+                if replace {
+                    best = Some((abs_idx, stop.as_str()));
+                }
+            }
+        }
+        best.map(|(idx, s)| (idx, s.to_string()))
+    }
+
+    /// Push raw decoded bytes for the next token.
+    ///
+    /// Returns `(safe_chunk_to_emit_now, stopped)`.
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> (String, bool) {
+        if self.matched_stop.is_some() {
+            return (String::new(), true);
+        }
+        self.pending_bytes.extend_from_slice(bytes);
+        self.flush_valid_utf8();
+
+        if let Some((cut_idx, stop_str)) = self.find_earliest_stop() {
+            self.text_buf.truncate(cut_idx);
+            self.pending_bytes.clear();
+            let emit = self.text_buf[self.emitted_bytes..].to_string();
+            self.emitted_bytes = self.text_buf.len();
+            self.matched_stop = Some(stop_str);
+            return (emit, true);
+        }
+
+        let holdback = self.max_stop_bytes.saturating_sub(1);
+        let mut safe_end = self.text_buf.len().saturating_sub(holdback);
+        if safe_end <= self.emitted_bytes {
+            return (String::new(), false);
+        }
+        while safe_end > self.emitted_bytes && !self.text_buf.is_char_boundary(safe_end) {
+            safe_end -= 1;
+        }
+        if safe_end <= self.emitted_bytes {
+            return (String::new(), false);
+        }
+        let emit = self.text_buf[self.emitted_bytes..safe_end].to_string();
+        self.emitted_bytes = safe_end;
+        (emit, false)
+    }
+
+    /// Finalize generation and emit all remaining held-back text.
+    pub fn finish(&mut self) -> String {
+        if self.matched_stop.is_some() {
+            return String::new();
+        }
+        if !self.pending_bytes.is_empty() {
+            let lossy = String::from_utf8_lossy(&self.pending_bytes).into_owned();
+            self.text_buf.push_str(&lossy);
+            self.pending_bytes.clear();
+            if let Some((cut_idx, stop_str)) = self.find_earliest_stop() {
+                self.text_buf.truncate(cut_idx);
+                self.matched_stop = Some(stop_str);
+            }
+        }
+        let emit = self.text_buf[self.emitted_bytes..].to_string();
+        self.emitted_bytes = self.text_buf.len();
+        emit
+    }
+}
+
+/// Per-turn summary returned inside [`InferRwkv7ChatSummary`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InferRwkv7ChatTurn {
+    pub user_input: String,
+    pub formatted_prompt: String,
+    pub prefill_tokens: usize,
+    pub generated_tokens: Vec<usize>,
+    pub assistant_text: String,
+    pub matched_stop: Option<String>,
+    pub tok_per_sec: f64,
+    pub fire_rate: f32,
+    pub eff_ops: f32,
+    pub state_mb: f64,
+    pub nan_count: usize,
+}
+
+/// Session summary returned by [`run_infer_rwkv7_chat_with_io`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InferRwkv7ChatSummary {
+    pub turns: Vec<InferRwkv7ChatTurn>,
+    pub resets: usize,
+    pub state_bytes_fp32: usize,
+    pub state_bytes_fp16: usize,
 }
 
 /// Summary returned by [`run_infer_rwkv7`] for programmatic callers & tests.
@@ -371,6 +642,34 @@ impl RwkvWorldTokenizer {
 
     pub fn tokenizer_id(&self) -> &str {
         &self.tokenizer_id
+    }
+
+    pub fn is_byte_fallback(&self) -> bool {
+        self.is_byte_fallback
+    }
+
+    /// Whether `tok` is the RWKV World `<|endoftext|>` EOS token (`0` when using a
+    /// loaded vocabulary that does not assign literal bytes to token `0`).
+    pub fn is_eos_token(&self, tok: usize) -> bool {
+        !self.is_byte_fallback && tok == 0 && !self.id_to_bytes.contains_key(&0)
+    }
+
+    /// Append the raw UTF-8/byte sequence for a single token to `out`.
+    pub fn extend_token_bytes(&self, token: usize, out: &mut Vec<u8>) {
+        if self.is_byte_fallback {
+            out.push((token % 256) as u8);
+        } else if let Some(bs) = self.id_to_bytes.get(&token) {
+            out.extend_from_slice(bs);
+        } else {
+            out.push((token % 256) as u8);
+        }
+    }
+
+    /// Return the raw byte sequence for a single token.
+    pub fn token_bytes(&self, token: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.extend_token_bytes(token, &mut out);
+        out
     }
 
     pub fn encode(&self, text: &str) -> Vec<usize> {
@@ -840,8 +1139,7 @@ pub fn run_convert_rwkv7(args: &ConvertRwkv7Args) -> Result<Rwkv7ConvertReport> 
     Ok(report)
 }
 
-/// Core implementation of `snn-cli infer-rwkv7`.
-pub fn run_infer_rwkv7(args: &InferRwkv7Args) -> Result<InferRwkv7Result> {
+fn validate_infer_rwkv7_args(args: &InferRwkv7Args) -> Result<()> {
     if let Some(0) = args.threads {
         bail!("--threads must be >= 1");
     }
@@ -863,6 +1161,27 @@ pub fn run_infer_rwkv7(args: &InferRwkv7Args) -> Result<InferRwkv7Result> {
     if !args.min_p.is_finite() || !(0.0..1.0).contains(&args.min_p) {
         bail!("--min-p must be finite and in [0.0, 1.0)");
     }
+    Ok(())
+}
+
+/// Read one line from `reader` with lossy UTF-8 decoding (safe for non-UTF8 piped input).
+fn read_line_lossy<R: BufRead>(reader: &mut R, raw_buf: &mut Vec<u8>) -> Result<Option<String>> {
+    raw_buf.clear();
+    let n = reader
+        .read_until(b'\n', raw_buf)
+        .context("failed to read chat input line")?;
+    if n == 0 {
+        return Ok(None);
+    }
+    while matches!(raw_buf.last(), Some(b'\n' | b'\r')) {
+        raw_buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(raw_buf).into_owned()))
+}
+
+/// Core implementation of `snn-cli infer-rwkv7` (single-shot mode).
+pub fn run_infer_rwkv7(args: &InferRwkv7Args) -> Result<InferRwkv7Result> {
+    validate_infer_rwkv7_args(args)?;
 
     let threads = args.resolved_threads();
     let engine = Rwkv7InferenceEngine::load(&args.snnp, threads)
@@ -870,7 +1189,8 @@ pub fn run_infer_rwkv7(args: &InferRwkv7Args) -> Result<InferRwkv7Result> {
     let hdr = engine.header().clone();
     let tokenizer = RwkvWorldTokenizer::from_optional_path(args.vocab.as_deref(), hdr.vocab_size)?;
 
-    let mut prompt_tokens = tokenizer.encode(&args.prompt);
+    let effective_prompt = format_rwkv7_single_prompt(&args.prompt, args.no_think);
+    let mut prompt_tokens = tokenizer.encode(&effective_prompt);
     if prompt_tokens.is_empty() {
         prompt_tokens.push(0);
     }
@@ -901,10 +1221,13 @@ pub fn run_infer_rwkv7(args: &InferRwkv7Args) -> Result<InferRwkv7Result> {
         last_logits = logits;
     }
 
-    // Autoregressive decode
+    // Autoregressive decode with optional `--stop` sequence holdback & exact truncation
+    let stop_seqs = args.resolved_stop_sequences();
+    let mut stop_decoder = StopStreamDecoder::new(stop_seqs);
     let mut rng = StdRng::seed_from_u64(args.seed);
     let mut generated_tokens = Vec::with_capacity(args.max_tokens);
     let mut all_tokens = prompt_tokens.clone();
+    let mut tok_bytes = Vec::new();
     let decode_start = Instant::now();
     for _ in 0..args.max_tokens {
         if args.repetition_penalty > 1.0
@@ -930,6 +1253,14 @@ pub fn run_infer_rwkv7(args: &InferRwkv7Args) -> Result<InferRwkv7Result> {
             &mut rng,
         )?;
         total_nans += nans;
+
+        tok_bytes.clear();
+        tokenizer.extend_token_bytes(next_tok, &mut tok_bytes);
+        let (_chunk, stopped) = stop_decoder.push_bytes(&tok_bytes);
+        if stopped {
+            break;
+        }
+
         generated_tokens.push(next_tok);
         all_tokens.push(next_tok);
         let (logits, m) = engine.forward_step(next_tok, &mut state);
@@ -937,6 +1268,7 @@ pub fn run_infer_rwkv7(args: &InferRwkv7Args) -> Result<InferRwkv7Result> {
         record_metrics(m);
         last_logits = logits;
     }
+    let _ = stop_decoder.finish();
     let decode_secs = decode_start.elapsed().as_secs_f64();
     let tok_per_sec = if generated_tokens.is_empty() || decode_secs <= 0.0 {
         0.0
@@ -948,7 +1280,7 @@ pub fn run_infer_rwkv7(args: &InferRwkv7Args) -> Result<InferRwkv7Result> {
     let fire_rate = (fire_sum / denom) as f32;
     let w_zero = (w_zero_sum / denom) as f32;
     let eff_ops = (eff_ops_sum / denom) as f32;
-    let generated_text = tokenizer.decode(&generated_tokens);
+    let generated_text = stop_decoder.output().to_string();
 
     println!(
         "[infer-rwkv7] arch={} L={} D={} D_ffn={} H={}x{} V={} | quant_scope={} spike_mode={} \
@@ -986,6 +1318,293 @@ pub fn run_infer_rwkv7(args: &InferRwkv7Args) -> Result<InferRwkv7Result> {
     })
 }
 
+/// Interactive multi-turn chat mode for `snn-cli infer-rwkv7 --chat` using stdin/stdout.
+pub fn run_infer_rwkv7_chat(args: &InferRwkv7Args) -> Result<InferRwkv7ChatSummary> {
+    let interactive = io::stdin().is_terminal();
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    run_infer_rwkv7_chat_with_io(args, &mut reader, &mut writer, interactive)
+}
+
+/// Testable core for `snn-cli infer-rwkv7 --chat` preserving the `O(1)` `Rwkv7State` across turns.
+pub fn run_infer_rwkv7_chat_with_io<R: BufRead, W: Write>(
+    args: &InferRwkv7Args,
+    reader: &mut R,
+    writer: &mut W,
+    interactive: bool,
+) -> Result<InferRwkv7ChatSummary> {
+    validate_infer_rwkv7_args(args)?;
+
+    let threads = args.resolved_threads();
+    let engine = Rwkv7InferenceEngine::load(&args.snnp, threads)
+        .map_err(|e| anyhow!("failed to load SNNP0003 '{}': {e}", args.snnp.display()))?;
+    let hdr = engine.header().clone();
+    let tokenizer = RwkvWorldTokenizer::from_optional_path(args.vocab.as_deref(), hdr.vocab_size)?;
+
+    let mut state = engine.init_state();
+    let state_bytes_fp32 = state.state_bytes();
+    let state_bytes_fp16 = state.state_bytes_fp16();
+    let state_mb = state_bytes_fp32 as f64 / (1024.0 * 1024.0);
+    let stop_seqs = args.resolved_stop_sequences();
+
+    writeln!(
+        writer,
+        "[infer-rwkv7 chat] arch={} L={} D={} D_ffn={} H={}x{} V={} | quant_scope={} spike_mode={} \
+         lm_head_int8={} hadamard={} | O(1)_state={state_mb:.2} MiB ({state_bytes_fp32} B fp32, \
+         {state_bytes_fp16} B fp16) | no_think={} | stops={:?}",
+        hdr.arch_kind,
+        hdr.n_layers,
+        hdr.d_model,
+        hdr.d_ffn,
+        hdr.n_heads,
+        hdr.head_size,
+        hdr.vocab_size,
+        hdr.quant_scope.as_str(),
+        hdr.spike_mode.as_str(),
+        hdr.lm_head_int8,
+        hdr.hadamard_block_size,
+        args.no_think,
+        stop_seqs,
+    )?;
+    writeln!(writer, "Commands: /reset, /stats, /quit, /exit")?;
+    writer.flush()?;
+
+    let mut rng = StdRng::seed_from_u64(args.seed);
+    let mut raw_buf = Vec::new();
+    let mut turns: Vec<InferRwkv7ChatTurn> = Vec::new();
+    let mut resets = 0usize;
+    let mut has_history = false;
+    let mut last_fed_tail = String::new();
+    let mut all_tokens: Vec<usize> = Vec::new();
+    let mut total_prefill_tokens = 0usize;
+    let mut total_gen_tokens = 0usize;
+    let mut total_decode_secs = 0.0f64;
+    let mut total_fire_sum = 0.0f64;
+    let mut total_eff_ops_sum = 0.0f64;
+    let mut total_metric_steps = 0usize;
+    let mut tok_bytes = Vec::new();
+
+    loop {
+        if interactive {
+            write!(writer, "User> ")?;
+            writer.flush()?;
+        }
+        let Some(user_input) = read_line_lossy(reader, &mut raw_buf)? else {
+            break;
+        };
+        let trimmed = user_input.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/quit" || trimmed == "/exit" {
+            break;
+        }
+        if trimmed == "/reset" {
+            state.reset();
+            has_history = false;
+            last_fed_tail.clear();
+            all_tokens.clear();
+            resets += 1;
+            writeln!(
+                writer,
+                "[state reset | state_mb={state_mb:.2} ({state_bytes_fp32} B fp32, {state_bytes_fp16} B fp16)]"
+            )?;
+            writer.flush()?;
+            continue;
+        }
+        if trimmed == "/stats" {
+            let avg_tps = if total_gen_tokens == 0 || total_decode_secs <= 0.0 {
+                0.0
+            } else {
+                total_gen_tokens as f64 / total_decode_secs
+            };
+            let denom = total_metric_steps.max(1) as f64;
+            let avg_fire = total_fire_sum / denom;
+            let avg_eff = total_eff_ops_sum / denom;
+            writeln!(
+                writer,
+                "[stats] turns={} resets={} prefill_tokens={} gen_tokens={} avg_tok/s={avg_tps:.2} \
+                 avg_fire_rate={avg_fire:.4} avg_eff_ops={avg_eff:.4} state_mb={state_mb:.2} \
+                 ({state_bytes_fp32} B fp32, {state_bytes_fp16} B fp16)",
+                turns.len(),
+                resets,
+                total_prefill_tokens,
+                total_gen_tokens,
+            )?;
+            writer.flush()?;
+            continue;
+        }
+
+        // Format incremental user turn preserving O(1) Rwkv7State (zero state reset!)
+        let base_turn = format_rwkv7_chat_turn(trimmed, args.no_think);
+        let turn_prompt = if !has_history || last_fed_tail.ends_with("\n\n") {
+            base_turn
+        } else if last_fed_tail.ends_with('\n') {
+            format!("\n{base_turn}")
+        } else {
+            format!("\n\n{base_turn}")
+        };
+
+        let mut prefill_tokens = tokenizer.encode(&turn_prompt);
+        if prefill_tokens.is_empty() {
+            prefill_tokens.push(0);
+        }
+
+        let mut turn_fire_sum = 0.0f64;
+        let mut turn_eff_ops_sum = 0.0f64;
+        let mut turn_metric_steps = 0usize;
+        let mut turn_nans = 0usize;
+        let mut last_logits = Vec::new();
+
+        for &tok in &prefill_tokens {
+            let (logits, m) = engine.forward_step(tok, &mut state);
+            turn_nans += logits.iter().filter(|x| !x.is_finite()).count();
+            turn_fire_sum += m.fire_rate as f64;
+            turn_eff_ops_sum += m.eff_ops as f64;
+            turn_metric_steps += 1;
+            all_tokens.push(tok);
+            last_logits = logits;
+        }
+        total_prefill_tokens += prefill_tokens.len();
+
+        write!(writer, "Assistant: ")?;
+        writer.flush()?;
+
+        let mut stop_decoder = StopStreamDecoder::new(stop_seqs.clone());
+        let mut turn_generated_tokens = Vec::with_capacity(args.max_tokens);
+        let mut turn_fed_bytes: Vec<u8> = Vec::new();
+        let decode_start = Instant::now();
+
+        for _ in 0..args.max_tokens {
+            if args.repetition_penalty > 1.0
+                || args.presence_penalty > 0.0
+                || args.frequency_penalty > 0.0
+            {
+                apply_rwkv7_penalties(
+                    &mut last_logits,
+                    &all_tokens,
+                    &turn_generated_tokens,
+                    args.repetition_penalty,
+                    args.presence_penalty,
+                    args.frequency_penalty,
+                    args.penalty_window,
+                );
+            }
+            let (next_tok, nans) = sample_token_from_logits(
+                &last_logits,
+                args.temperature,
+                args.top_k,
+                args.top_p,
+                args.min_p,
+                &mut rng,
+            )?;
+            turn_nans += nans;
+
+            if tokenizer.is_eos_token(next_tok) {
+                break;
+            }
+
+            tok_bytes.clear();
+            tokenizer.extend_token_bytes(next_tok, &mut tok_bytes);
+            let (chunk, stopped) = stop_decoder.push_bytes(&tok_bytes);
+            if !chunk.is_empty() {
+                write!(writer, "{chunk}")?;
+                writer.flush()?;
+            }
+            if stopped {
+                break;
+            }
+
+            turn_generated_tokens.push(next_tok);
+            all_tokens.push(next_tok);
+            turn_fed_bytes.extend_from_slice(&tok_bytes);
+
+            let (logits, m) = engine.forward_step(next_tok, &mut state);
+            turn_nans += logits.iter().filter(|x| !x.is_finite()).count();
+            turn_fire_sum += m.fire_rate as f64;
+            turn_eff_ops_sum += m.eff_ops as f64;
+            turn_metric_steps += 1;
+            last_logits = logits;
+        }
+
+        let tail_chunk = stop_decoder.finish();
+        if !tail_chunk.is_empty() {
+            write!(writer, "{tail_chunk}")?;
+        }
+        writeln!(writer)?;
+
+        let decode_secs = decode_start.elapsed().as_secs_f64();
+        let turn_tps = if turn_generated_tokens.is_empty() || decode_secs <= 0.0 {
+            0.0
+        } else {
+            turn_generated_tokens.len() as f64 / decode_secs
+        };
+        let denom = turn_metric_steps.max(1) as f64;
+        let turn_fire_rate = (turn_fire_sum / denom) as f32;
+        let turn_eff_ops = (turn_eff_ops_sum / denom) as f32;
+
+        total_gen_tokens += turn_generated_tokens.len();
+        total_decode_secs += decode_secs;
+        total_fire_sum += turn_fire_sum;
+        total_eff_ops_sum += turn_eff_ops_sum;
+        total_metric_steps += turn_metric_steps;
+
+        // Keep penalty history bounded to maintain strict O(1) memory across unlimited turns
+        let keep_hist = args.penalty_window.max(256);
+        if all_tokens.len() > keep_hist {
+            let drain_n = all_tokens.len() - keep_hist;
+            all_tokens.drain(..drain_n);
+        }
+
+        has_history = true;
+        if turn_fed_bytes.is_empty() {
+            last_fed_tail = turn_prompt
+                .chars()
+                .rev()
+                .take(8)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+        } else {
+            let tail_start = turn_fed_bytes.len().saturating_sub(16);
+            last_fed_tail = String::from_utf8_lossy(&turn_fed_bytes[tail_start..]).into_owned();
+        }
+
+        let turn_idx = turns.len() + 1;
+        writeln!(
+            writer,
+            "[turn {turn_idx} | tok/s={turn_tps:.2} fire_rate={turn_fire_rate:.4} \
+             eff_ops={turn_eff_ops:.4} state_mb={state_mb:.2} gen_tokens={}]",
+            turn_generated_tokens.len(),
+        )?;
+        writer.flush()?;
+
+        turns.push(InferRwkv7ChatTurn {
+            user_input: trimmed.to_string(),
+            formatted_prompt: turn_prompt,
+            prefill_tokens: prefill_tokens.len(),
+            generated_tokens: turn_generated_tokens,
+            assistant_text: stop_decoder.output().to_string(),
+            matched_stop: stop_decoder.matched_stop().map(str::to_string),
+            tok_per_sec: turn_tps,
+            fire_rate: turn_fire_rate,
+            eff_ops: turn_eff_ops,
+            state_mb,
+            nan_count: turn_nans,
+        });
+    }
+
+    Ok(InferRwkv7ChatSummary {
+        turns,
+        resets,
+        state_bytes_fp32,
+        state_bytes_fp16,
+    })
+}
+
 /// Strip the subcommand token at index 1 while preserving `argv[0]` for `clap::Parser`.
 fn strip_subcommand_arg<I, T>(args_iter: I) -> Vec<OsString>
 where
@@ -1017,11 +1636,16 @@ where
     T: Into<OsString>,
 {
     let args = InferRwkv7Args::parse_from(strip_subcommand_arg(args_iter));
-    let _ = run_infer_rwkv7(&args)?;
+    if args.chat {
+        let _ = run_infer_rwkv7_chat(&args)?;
+    } else {
+        let _ = run_infer_rwkv7(&args)?;
+    }
     Ok(())
 }
 
-/// Direct `SNNP0003` dispatch helper when a user runs `snn-cli --generate --load-packed <v3.snnp>`.
+/// Direct `SNNP0003` dispatch helper when a user runs
+/// `snn-cli --generate --load-packed <v3.snnp>` or `snn-cli --chat --load-packed <v3.snnp>`.
 pub fn run_infer_rwkv7_from_load_packed(args: &CliArgs, snnp_path: &Path) -> Result<()> {
     let infer_args = InferRwkv7Args {
         snnp: snnp_path.to_path_buf(),
@@ -1042,8 +1666,15 @@ pub fn run_infer_rwkv7_from_load_packed(args: &CliArgs, snnp_path: &Path) -> Res
         penalty_window: crate::REP_PENALTY_WINDOW,
         seed: args.seed,
         threads: args.threads,
+        stop: Vec::new(),
+        chat: args.chat,
+        no_think: !args.show_think,
     };
-    let _ = run_infer_rwkv7(&infer_args)?;
+    if infer_args.chat {
+        let _ = run_infer_rwkv7_chat(&infer_args)?;
+    } else {
+        let _ = run_infer_rwkv7(&infer_args)?;
+    }
     Ok(())
 }
 
@@ -1307,5 +1938,308 @@ mod tests {
         let (tok, nans) = sample_token_from_logits(&logits, 0.7, 4, 0.8, 0.05, &mut rng).unwrap();
         assert_eq!(nans, 0);
         assert!(tok < logits.len());
+    }
+
+    #[test]
+    fn stop_sequence_unescape_and_arg_resolution_work() {
+        assert_eq!(unescape_stop_sequence(r"\nUser:"), "\nUser:");
+        assert_eq!(unescape_stop_sequence(r"\n\nUser:"), "\n\nUser:");
+        assert_eq!(unescape_stop_sequence(r"a\tb\r\nc\\d"), "a\tb\r\nc\\d");
+        assert_eq!(unescape_stop_sequence("\nUser:"), "\nUser:");
+        assert_eq!(unescape_stop_sequence(r"keep\xunknown\"), r"keep\xunknown\");
+
+        // Single-shot defaults to no stops
+        let single_default = InferRwkv7Args::parse_from(["snn-cli", "--snnp", "m.snnp"]);
+        assert!(single_default.resolved_stop_sequences().is_empty());
+
+        // Single-shot repeatable --stop unescapes and deduplicates
+        let single_stops = InferRwkv7Args::parse_from([
+            "snn-cli",
+            "--snnp",
+            "m.snnp",
+            "--stop",
+            "User:",
+            "--stop",
+            r"\nUser:",
+            "--stop",
+            "\nUser:",
+            "--stop",
+            "",
+        ]);
+        assert_eq!(
+            single_stops.resolved_stop_sequences(),
+            vec!["User:".to_string(), "\nUser:".to_string()]
+        );
+
+        // --chat automatically enables default chat stops
+        let chat_default = InferRwkv7Args::parse_from(["snn-cli", "--snnp", "m.snnp", "--chat"]);
+        assert_eq!(
+            chat_default.resolved_stop_sequences(),
+            vec![
+                "\nUser:".to_string(),
+                "User:".to_string(),
+                "\n\nUser:".to_string()
+            ]
+        );
+
+        // Explicit --stop overrides default chat stops
+        let chat_custom = InferRwkv7Args::parse_from([
+            "snn-cli",
+            "--snnp",
+            "m.snnp",
+            "--chat",
+            "--stop",
+            r"\nEND",
+        ]);
+        assert_eq!(
+            chat_custom.resolved_stop_sequences(),
+            vec!["\nEND".to_string()]
+        );
+    }
+
+    #[test]
+    fn no_think_prompt_formatting_works() {
+        assert_eq!(
+            format_rwkv7_chat_turn("  日本の首都は？  ", false),
+            "User: 日本の首都は？\n\nAssistant:"
+        );
+        assert_eq!(
+            format_rwkv7_chat_turn("  日本の首都は？  ", true),
+            "User: 日本の首都は？\n\nAssistant: <think>\n</think>\n"
+        );
+        assert_eq!(
+            format_rwkv7_single_prompt("Hello", false),
+            "Hello"
+        );
+        assert_eq!(
+            format_rwkv7_single_prompt("Hello", true),
+            "User: Hello\n\nAssistant: <think>\n</think>\n"
+        );
+        assert_eq!(
+            format_rwkv7_single_prompt("User: Hello\n\nAssistant:", true),
+            "User: Hello\n\nAssistant: <think>\n</think>\n"
+        );
+        assert_eq!(
+            format_rwkv7_single_prompt("User: Hello\n\nAssistant: <think>\n</think>\n", true),
+            "User: Hello\n\nAssistant: <think>\n</think>\n"
+        );
+    }
+
+    #[test]
+    fn stop_stream_decoder_multitoken_overlap_and_japanese_utf8_boundaries() {
+        // 1) Multi-token stop `\n\nUser:` vs `\nUser:` vs `User:` — picks earliest match,
+        //    emits zero bytes of the stop string.
+        let mut dec = StopStreamDecoder::new(vec![
+            "\nUser:".to_string(),
+            "User:".to_string(),
+            "\n\nUser:".to_string(),
+        ]);
+        let mut streamed = String::new();
+        let tokens: &[&[u8]] = &[
+            b"Hello ",
+            b"world!",
+            b"\n",
+            b"\n",
+            b"Use",
+            b"r:",
+            b" trailing should not appear",
+        ];
+        let mut stopped_at = None;
+        for (i, &tok) in tokens.iter().enumerate() {
+            let (chunk, stopped) = dec.push_bytes(tok);
+            streamed.push_str(&chunk);
+            if stopped {
+                stopped_at = Some(i);
+                break;
+            }
+        }
+        streamed.push_str(&dec.finish());
+        assert_eq!(stopped_at, Some(5));
+        assert_eq!(dec.matched_stop(), Some("\n\nUser:"));
+        assert_eq!(streamed, "Hello world!");
+        assert_eq!(dec.output(), "Hello world!");
+
+        // 2) Japanese multi-byte UTF-8 split across 1-byte/2-byte token boundaries,
+        //    with holdback landing mid-character + multi-token `\nUser:` stop.
+        let mut dec_ja = StopStreamDecoder::new(vec!["\nUser:".to_string()]);
+        let mut streamed_ja = String::new();
+        let ja_full = "東京は日本の首都です\nUser: 次の質問".as_bytes();
+        // Feed 1 byte at a time to stress-test every single UTF-8 & char-boundary edge!
+        let mut stopped_ja = false;
+        for &b in ja_full {
+            let (chunk, stopped) = dec_ja.push_bytes(&[b]);
+            streamed_ja.push_str(&chunk);
+            if stopped {
+                stopped_ja = true;
+                break;
+            }
+        }
+        streamed_ja.push_str(&dec_ja.finish());
+        assert!(stopped_ja);
+        assert_eq!(dec_ja.matched_stop(), Some("\nUser:"));
+        assert_eq!(streamed_ja, "東京は日本の首都です");
+        assert_eq!(dec_ja.output(), "東京は日本の首都です");
+        assert!(!streamed_ja.contains('\u{FFFD}'));
+
+        // 3) Japanese UTF-8 stop sequence itself
+        let mut dec_ja_stop = StopStreamDecoder::new(vec!["ユーザー:".to_string()]);
+        let mut streamed_ja_stop = String::new();
+        for chunk_bytes in "答えは42です。\nユーザー: ありがとう".as_bytes().chunks(2) {
+            let (chunk, stopped) = dec_ja_stop.push_bytes(chunk_bytes);
+            streamed_ja_stop.push_str(&chunk);
+            if stopped {
+                break;
+            }
+        }
+        streamed_ja_stop.push_str(&dec_ja_stop.finish());
+        assert_eq!(dec_ja_stop.matched_stop(), Some("ユーザー:"));
+        assert_eq!(streamed_ja_stop, "答えは42です。\n");
+
+        // 4) Non-matching partial suffix flushed cleanly on finish()
+        let mut dec_partial = StopStreamDecoder::new(vec!["User:".to_string()]);
+        let mut streamed_partial = String::new();
+        for tok in [b"Hi ".as_slice(), b"Use".as_slice()] {
+            let (chunk, stopped) = dec_partial.push_bytes(tok);
+            assert!(!stopped);
+            streamed_partial.push_str(&chunk);
+        }
+        streamed_partial.push_str(&dec_partial.finish());
+        assert_eq!(dec_partial.matched_stop(), None);
+        assert_eq!(streamed_partial, "Hi Use");
+        assert_eq!(dec_partial.output(), "Hi Use");
+    }
+
+    #[test]
+    fn infer_rwkv7_stop_and_chat_multiturn_o1_state_e2e() {
+        let tmp = unique_tmp_dir("stop_chat_e2e");
+        let st_path = tmp.join("mini_rwkv7.safetensors");
+        let snnp_path = tmp.join("mini_stage1.snnp");
+
+        write_synthetic_mini_rwkv7_safetensors(&st_path, 99)
+            .expect("write synthetic mini rwkv7 safetensors");
+        let conv_args = ConvertRwkv7Args::parse_from([
+            "snn-cli",
+            "--input",
+            st_path.to_str().unwrap(),
+            "--calib-samples",
+            "2",
+            "--calib-seq-len",
+            "16",
+            "--quant-scope",
+            "ffn-ternary",
+            "--threads",
+            "2",
+            "--output",
+            snnp_path.to_str().unwrap(),
+        ]);
+        run_convert_rwkv7(&conv_args).expect("convert mini rwkv7");
+
+        // 1) Single-shot baseline vs --stop truncation
+        let base_args = InferRwkv7Args::parse_from([
+            "snn-cli",
+            "--snnp",
+            snnp_path.to_str().unwrap(),
+            "--prompt",
+            "Hello",
+            "--max-tokens",
+            "16",
+            "--temperature",
+            "0.0",
+            "--seed",
+            "42",
+            "--threads",
+            "2",
+        ]);
+        let base_out = run_infer_rwkv7(&base_args).expect("baseline infer-rwkv7");
+        assert_eq!(base_out.generated_tokens.len(), 16);
+
+        // Pick a non-empty 2-char slice from the middle of baseline output as a stop sequence
+        let chars: Vec<char> = base_out.generated_text.chars().collect();
+        if chars.len() >= 6 {
+            let stop_pat: String = chars[3..5].iter().collect();
+            let expected_prefix = base_out
+                .generated_text
+                .split_once(&stop_pat)
+                .map(|(p, _)| p.to_string())
+                .unwrap();
+            let stop_args = InferRwkv7Args::parse_from([
+                "snn-cli",
+                "--snnp",
+                snnp_path.to_str().unwrap(),
+                "--prompt",
+                "Hello",
+                "--max-tokens",
+                "16",
+                "--temperature",
+                "0.0",
+                "--seed",
+                "42",
+                "--threads",
+                "2",
+                "--stop",
+                &stop_pat,
+            ]);
+            let stop_out = run_infer_rwkv7(&stop_args).expect("stopped infer-rwkv7");
+            assert!(stop_out.generated_tokens.len() < 16);
+            assert_eq!(stop_out.generated_text, expected_prefix);
+            assert!(!stop_out.generated_text.contains(&stop_pat));
+        }
+
+        // 2) Interactive --chat multi-turn preserving O(1) Rwkv7State, /stats, /reset, --no-think, /exit
+        let chat_args = InferRwkv7Args::parse_from([
+            "snn-cli",
+            "--snnp",
+            snnp_path.to_str().unwrap(),
+            "--chat",
+            "--no-think",
+            "--max-tokens",
+            "6",
+            "--temperature",
+            "0.0",
+            "--seed",
+            "42",
+            "--threads",
+            "2",
+        ]);
+        let script = "Hello\nSecond turn\n/stats\n/reset\nHello\n/exit\nignored\n";
+        let mut reader = io::Cursor::new(script.as_bytes());
+        let mut out_buf = Vec::new();
+        let summary = run_infer_rwkv7_chat_with_io(&chat_args, &mut reader, &mut out_buf, false)
+            .expect("chat session must succeed");
+
+        assert_eq!(summary.turns.len(), 3);
+        assert_eq!(summary.resets, 1);
+        assert!(summary.state_bytes_fp32 > 0);
+        assert_eq!(
+            summary.turns[0].formatted_prompt,
+            "User: Hello\n\nAssistant: <think>\n</think>\n"
+        );
+        assert!(
+            summary.turns[1]
+                .formatted_prompt
+                .ends_with("User: Second turn\n\nAssistant: <think>\n</think>\n")
+        );
+        // After /reset, Turn 3 has the exact same input from zeroed Rwkv7State as Turn 1,
+        // so deterministic greedy generation must match Turn 1 identically!
+        assert_eq!(
+            summary.turns[0].generated_tokens,
+            summary.turns[2].generated_tokens,
+            "/reset must restore identical zeroed O(1) Rwkv7State"
+        );
+        assert_eq!(summary.turns[0].nan_count, 0);
+        assert_eq!(summary.turns[1].nan_count, 0);
+        assert_eq!(summary.turns[2].nan_count, 0);
+
+        let transcript = String::from_utf8(out_buf).expect("valid utf8 chat transcript");
+        assert!(transcript.contains("[infer-rwkv7 chat]"));
+        assert!(transcript.contains("tok/s="));
+        assert!(transcript.contains("fire_rate="));
+        assert!(transcript.contains("eff_ops="));
+        assert!(transcript.contains("state_mb="));
+        assert!(transcript.contains("[stats] turns=2 resets=0"));
+        assert!(transcript.contains("[state reset | state_mb="));
+        assert!(!transcript.contains("ignored"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
