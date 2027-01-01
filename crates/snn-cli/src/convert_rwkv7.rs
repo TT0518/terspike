@@ -158,6 +158,30 @@ pub struct InferRwkv7Args {
     #[arg(long, default_value_t = 40)]
     pub top_k: usize,
 
+    /// Nucleus top-p cutoff when `temperature > 0.0` (`1.0` = disabled, e.g. `0.7`).
+    #[arg(long, default_value_t = 1.0)]
+    pub top_p: f32,
+
+    /// Min-p threshold relative to top probability when `temperature > 0.0` (`0.0` = disabled).
+    #[arg(long, default_value_t = 0.0)]
+    pub min_p: f32,
+
+    /// Keskar repetition penalty over recent tokens (`1.0` = disabled, e.g. `1.15`).
+    #[arg(long, alias = "rep-penalty", default_value_t = 1.0)]
+    pub repetition_penalty: f32,
+
+    /// RWKV-style additive presence penalty on already-generated tokens (`0.0` = disabled, e.g. `0.3`).
+    #[arg(long, default_value_t = 0.0)]
+    pub presence_penalty: f32,
+
+    /// RWKV-style additive frequency penalty per occurrence in generated window (`0.0` = disabled, e.g. `0.3`).
+    #[arg(long, default_value_t = 0.0)]
+    pub frequency_penalty: f32,
+
+    /// Number of most recent tokens considered for repetition/presence/frequency penalties (default `128`).
+    #[arg(long, default_value_t = 128)]
+    pub penalty_window: usize,
+
     /// Deterministic RNG seed (default `42`).
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -575,11 +599,52 @@ pub fn load_calib_sequences(
     Ok(sequences)
 }
 
+/// Apply Keskar repetition penalty plus RWKV-style presence/frequency penalties in place.
+fn apply_rwkv7_penalties(
+    logits: &mut [f32],
+    recent_all_tokens: &[usize],
+    generated_tokens: &[usize],
+    repetition_penalty: f32,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+    window: usize,
+) {
+    let win = window.max(1);
+    if repetition_penalty > 1.0 {
+        let start = recent_all_tokens.len().saturating_sub(win);
+        let mut seen = std::collections::HashSet::with_capacity(recent_all_tokens.len() - start);
+        for &tok in &recent_all_tokens[start..] {
+            if tok < logits.len() && seen.insert(tok) {
+                let v = &mut logits[tok];
+                if *v > 0.0 {
+                    *v /= repetition_penalty;
+                } else {
+                    *v *= repetition_penalty;
+                }
+            }
+        }
+    }
+    if presence_penalty > 0.0 || frequency_penalty > 0.0 {
+        let start = generated_tokens.len().saturating_sub(win);
+        let mut counts: HashMap<usize, u32> = HashMap::new();
+        for &tok in &generated_tokens[start..] {
+            if tok < logits.len() {
+                *counts.entry(tok).or_insert(0) += 1;
+            }
+        }
+        for (tok, cnt) in counts {
+            logits[tok] -= presence_penalty + frequency_penalty * (cnt as f32);
+        }
+    }
+}
+
 /// Sample next token from logits (`temperature <= 0.0` = deterministic greedy argmax).
 fn sample_token_from_logits(
     logits: &[f32],
     temperature: f32,
     top_k: usize,
+    top_p: f32,
+    min_p: f32,
     rng: &mut StdRng,
 ) -> Result<(usize, usize)> {
     if logits.is_empty() {
@@ -612,10 +677,8 @@ fn sample_token_from_logits(
         pairs.select_nth_unstable_by(top_k, |a, b| b.1.total_cmp(&a.1));
         pairs.truncate(top_k);
     }
-    let max_logit = pairs
-        .iter()
-        .map(|&(_, v)| v)
-        .fold(f32::NEG_INFINITY, f32::max);
+    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    let max_logit = pairs[0].1;
     let mut probs: Vec<f64> = Vec::with_capacity(pairs.len());
     let mut sum = 0.0f64;
     for &(_, v) in &pairs {
@@ -626,15 +689,36 @@ fn sample_token_from_logits(
     if sum <= 0.0 || !sum.is_finite() {
         return Ok((pairs[0].0, 0));
     }
-    let r: f64 = rng.random::<f64>() * sum;
+
+    // Apply min-p and/or top-p truncation on sorted probabilities (always keeping top-1)
+    let mut keep = pairs.len();
+    if min_p > 0.0 {
+        let thresh = probs[0] * (min_p as f64);
+        keep = probs.iter().take_while(|&&p| p >= thresh).count().max(1);
+    }
+    if top_p > 0.0 && top_p < 1.0 {
+        let target = sum * (top_p as f64);
+        let mut cum = 0.0f64;
+        let mut p_keep = 0usize;
+        for &p in &probs[..keep] {
+            cum += p;
+            p_keep += 1;
+            if cum >= target {
+                break;
+            }
+        }
+        keep = p_keep.max(1);
+    }
+    let kept_sum: f64 = probs[..keep].iter().sum();
+    let r: f64 = rng.random::<f64>() * kept_sum;
     let mut acc = 0.0f64;
-    for (i, &p) in probs.iter().enumerate() {
-        acc += p;
+    for i in 0..keep {
+        acc += probs[i];
         if r <= acc {
             return Ok((pairs[i].0, 0));
         }
     }
-    Ok((pairs.last().map(|p| p.0).unwrap_or(0), 0))
+    Ok((pairs[keep - 1].0, 0))
 }
 
 /// Core implementation of `snn-cli convert-rwkv7`.
@@ -764,6 +848,21 @@ pub fn run_infer_rwkv7(args: &InferRwkv7Args) -> Result<InferRwkv7Result> {
     if !args.temperature.is_finite() || args.temperature < 0.0 {
         bail!("--temperature must be finite and >= 0.0");
     }
+    if !args.repetition_penalty.is_finite() || args.repetition_penalty < 1.0 {
+        bail!("--repetition-penalty must be finite and >= 1.0");
+    }
+    if !args.presence_penalty.is_finite() || args.presence_penalty < 0.0 {
+        bail!("--presence-penalty must be finite and >= 0.0");
+    }
+    if !args.frequency_penalty.is_finite() || args.frequency_penalty < 0.0 {
+        bail!("--frequency-penalty must be finite and >= 0.0");
+    }
+    if !args.top_p.is_finite() || args.top_p <= 0.0 || args.top_p > 1.0 {
+        bail!("--top-p must be finite and in (0.0, 1.0]");
+    }
+    if !args.min_p.is_finite() || !(0.0..1.0).contains(&args.min_p) {
+        bail!("--min-p must be finite and in [0.0, 1.0)");
+    }
 
     let threads = args.resolved_threads();
     let engine = Rwkv7InferenceEngine::load(&args.snnp, threads)
@@ -805,12 +904,34 @@ pub fn run_infer_rwkv7(args: &InferRwkv7Args) -> Result<InferRwkv7Result> {
     // Autoregressive decode
     let mut rng = StdRng::seed_from_u64(args.seed);
     let mut generated_tokens = Vec::with_capacity(args.max_tokens);
+    let mut all_tokens = prompt_tokens.clone();
     let decode_start = Instant::now();
     for _ in 0..args.max_tokens {
-        let (next_tok, nans) =
-            sample_token_from_logits(&last_logits, args.temperature, args.top_k, &mut rng)?;
+        if args.repetition_penalty > 1.0
+            || args.presence_penalty > 0.0
+            || args.frequency_penalty > 0.0
+        {
+            apply_rwkv7_penalties(
+                &mut last_logits,
+                &all_tokens,
+                &generated_tokens,
+                args.repetition_penalty,
+                args.presence_penalty,
+                args.frequency_penalty,
+                args.penalty_window,
+            );
+        }
+        let (next_tok, nans) = sample_token_from_logits(
+            &last_logits,
+            args.temperature,
+            args.top_k,
+            args.top_p,
+            args.min_p,
+            &mut rng,
+        )?;
         total_nans += nans;
         generated_tokens.push(next_tok);
+        all_tokens.push(next_tok);
         let (logits, m) = engine.forward_step(next_tok, &mut state);
         total_nans += logits.iter().filter(|x| !x.is_finite()).count();
         record_metrics(m);
@@ -913,6 +1034,12 @@ pub fn run_infer_rwkv7_from_load_packed(args: &CliArgs, snnp_path: &Path) -> Res
         max_tokens: args.max_tokens,
         temperature: args.temperature,
         top_k: args.top_k,
+        top_p: 1.0,
+        min_p: 0.0,
+        repetition_penalty: args.rep_penalty,
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
+        penalty_window: crate::REP_PENALTY_WINDOW,
         seed: args.seed,
         threads: args.threads,
     };
@@ -1163,5 +1290,22 @@ mod tests {
         assert_eq!(tok.encode("ab\nA"), vec![2, 3, 4]);
         assert_eq!(tok.decode(&[2, 3, 4]), "ab\nA");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn infer_rwkv7_penalties_and_sampling_work() {
+        let mut logits = vec![4.0_f32, -2.0, 3.0, 1.0];
+        apply_rwkv7_penalties(&mut logits, &[0, 1, 0], &[0, 0], 2.0, 0.5, 0.25, 16);
+        // tok 0: 4.0 / 2.0 - (0.5 + 2*0.25) = 2.0 - 1.0 = 1.0
+        // tok 1: -2.0 * 2.0 = -4.0 (not in generated_tokens)
+        // tok 2: untouched = 3.0
+        assert!((logits[0] - 1.0).abs() < 1e-5, "got {}", logits[0]);
+        assert!((logits[1] + 4.0).abs() < 1e-5, "got {}", logits[1]);
+        assert!((logits[2] - 3.0).abs() < 1e-5, "got {}", logits[2]);
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let (tok, nans) = sample_token_from_logits(&logits, 0.7, 4, 0.8, 0.05, &mut rng).unwrap();
+        assert_eq!(nans, 0);
+        assert!(tok < logits.len());
     }
 }
