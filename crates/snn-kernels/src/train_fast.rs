@@ -8,6 +8,7 @@ use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 
 use burn::Tensor as BurnTensor;
+use burn::prelude::Device;
 use burn::tensor::{FloatDType, bf16};
 use cubecl::prelude::*;
 use cubecl::server::Handle;
@@ -25,6 +26,10 @@ pub const INT8_ACT_QMAX: f32 = 127.0;
 
 /// Block size for Blockwise 8-bit AdamW (`--optim-8bit`): 128 elements per block scale.
 pub const OPTIM_8BIT_BLOCK_SIZE: usize = 128;
+
+/// Block size for zero-extra-VRAM GPU blockwise symmetric INT8 gradient sync (`--ddp-int8-sync`):
+/// 256 elements per FP32 scale (`1 B/elem` payload + `4/256 = 0.015625 B/elem` FP32 scales).
+pub const DDP_INT8_BLOCK_SIZE: usize = 256;
 
 /// Maximum 1D workgroup count per dispatch dimension on Vulkan/WGPU (`65535`).
 const MAX_GRID_DIM: u32 = 65_535;
@@ -2698,11 +2703,17 @@ pub fn sparse_spike_dw_cpu(
     out
 }
 
-/// CubeCL 0.11.4 Sparse Spike `dW = S^T @ dY` GPU Kernel (`CubeDim = 32 × 8`).
+/// CubeCL 0.11.4 Coalesced Shared-Memory-Staged Sparse Spike `dW = S^T @ dY` GPU Kernel
+/// (`CubeDim = 32 × 8`, output tile `8 rows × 128 cols`, `T_TILE = 32`).
 ///
-/// Maps all 32 threads along `UNIT_POS_X` to consecutive `j` columns sharing the same `i` row,
-/// making `spikes[t * d_in + i] != 0.0` warp-uniform so entire warps skip loading `grad_y`
-/// for ~91% zero spikes while coalescing `grad_y` loads and `out` stores across `j`.
+/// - Maps all 32 threads along `UNIT_POS_X` to 4 coalesced 32-wide column strips (`j0..j3`,
+///   `128` consecutive `d_out` columns per workgroup) sharing the same `i` row (`UNIT_POS_Y`).
+/// - Cooperatively stages `32 × 8` tiles of `spikes` into 1 KiB shared memory using
+///   sector-coalesced loads (`8` contiguous `d_in` channels per token), cutting global `spikes`
+///   reads by `4×` across `d_out` and per-thread `spikes` load instructions by `32×`.
+/// - Broadcasts `s = shared_s[dt * 8 + ty]` across all 32 warp lanes with zero bank conflicts;
+///   `s != 0.0` is 100% warp-uniform so entire warps skip all 4 coalesced `grad_y` loads for
+///   ~91% zero spikes with zero warp divergence.
 #[cube(launch)]
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_spike_dw_kernel(
@@ -2714,28 +2725,86 @@ pub fn sparse_spike_dw_kernel(
     d_out: u32,
     tiles_i_y_stride: u32,
 ) {
-    let j = (CUBE_POS_X as usize) * 32usize + (UNIT_POS_X as usize);
-    let tile_i = (CUBE_POS_Y as usize) + (CUBE_POS_Z as usize) * (tiles_i_y_stride as usize);
-    let i = tile_i * 8usize + (UNIT_POS_Y as usize);
+    let mut shared_s = Shared::<[f32]>::new_slice(256usize); // 32 timesteps x 8 d_in rows
 
     let din = d_in as usize;
     let dout = d_out as usize;
-    if i >= din || j >= dout {
+    let n = n_tok as usize;
+
+    let col_base = (CUBE_POS_X as usize) * 128usize;
+    let tile_i = (CUBE_POS_Y as usize) + (CUBE_POS_Z as usize) * (tiles_i_y_stride as usize);
+    let row_base = tile_i * 8usize;
+
+    // Workgroup-uniform guard before any sync_cube().
+    if row_base >= din || col_base >= dout {
         terminate!();
     }
 
-    let n = n_tok as usize;
-    let zero_f = f32::new(0.0_f32);
-    let mut acc = zero_f;
+    let tx = UNIT_POS_X as usize; // 0..32 (warp lane along d_out)
+    let ty = UNIT_POS_Y as usize; // 0..8  (warp id along d_in)
+    let tid = ty * 32usize + tx; // 0..256
 
-    for t in 0..n {
-        let s = spikes[t * din + i];
-        if s != zero_f {
-            acc += s * grad_y[t * dout + j];
+    let load_t = tid / 8usize; // 0..32
+    let load_i = tid % 8usize; // 0..8
+    let g_i = row_base + load_i;
+
+    let i = row_base + ty;
+    let j0 = col_base + tx;
+    let j1 = j0 + 32usize;
+    let j2 = j0 + 64usize;
+    let j3 = j0 + 96usize;
+
+    let zero_f = f32::new(0.0_f32);
+    let mut acc0 = zero_f;
+    let mut acc1 = zero_f;
+    let mut acc2 = zero_f;
+    let mut acc3 = zero_f;
+
+    for t_base in range_stepped(0usize, n, 32usize) {
+        let g_t = t_base + load_t;
+        shared_s[tid] = if g_t < n && g_i < din {
+            spikes[g_t * din + g_i]
+        } else {
+            zero_f
+        };
+        sync_cube();
+
+        for dt in 0..32usize {
+            let s = shared_s[dt * 8usize + ty];
+            if s != zero_f {
+                let g_row = (t_base + dt) * dout;
+                if j0 < dout {
+                    acc0 += s * grad_y[g_row + j0];
+                }
+                if j1 < dout {
+                    acc1 += s * grad_y[g_row + j1];
+                }
+                if j2 < dout {
+                    acc2 += s * grad_y[g_row + j2];
+                }
+                if j3 < dout {
+                    acc3 += s * grad_y[g_row + j3];
+                }
+            }
         }
+        sync_cube();
     }
 
-    out[i * dout + j] = acc;
+    if i < din {
+        let out_row = i * dout;
+        if j0 < dout {
+            out[out_row + j0] = acc0;
+        }
+        if j1 < dout {
+            out[out_row + j1] = acc1;
+        }
+        if j2 < dout {
+            out[out_row + j2] = acc2;
+        }
+        if j3 < dout {
+            out[out_row + j3] = acc3;
+        }
+    }
 }
 
 /// Launches [`sparse_spike_dw_kernel`] on CubeCL GPU buffer handles, returning FP32 `[d_in, d_out]`.
@@ -2765,7 +2834,7 @@ pub fn launch_sparse_spike_dw(
         return out;
     }
 
-    let tiles_j = (d_out as u32).div_ceil(32).max(1);
+    let tiles_j = (d_out as u32).div_ceil(128).max(1);
     let tiles_i_total = (d_in as u32).div_ceil(8).max(1);
     let (tiles_i_y, tiles_i_z) = if tiles_i_total <= MAX_GRID_DIM {
         (tiles_i_total, 1u32)
@@ -3446,6 +3515,535 @@ pub fn compute_ternary_flip_rate_vec_cpu(
 }
 
 // ============================================================================
+// Pillar 10 — Zero-Extra-VRAM GPU Blockwise INT8 Gradient Sync (--ddp-int8-sync)
+// ============================================================================
+
+/// Host-side compressed blockwise symmetric INT8 gradient packet (`DDP_INT8_BLOCK_SIZE = 256`).
+///
+/// Payload size is `numel` bytes (`q_i8`) plus `ceil(numel / 256) * 4` bytes (`scales_f32`)
+/// (`~1.015625 B/elem`), halving PCIe traffic relative to BF16 while achieving higher SNR than
+/// per-tensor INT8 without any persistent per-parameter GPU Error-Feedback VRAM buffer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuInt8GradPacket {
+    /// Blockwise symmetric quantized INT8 gradient payload in `[-127, 127]` (`len == numel`).
+    pub q_i8: Vec<i8>,
+    /// Per-256-element FP32 scales `max(|block|) / 127.0` (`len == numel.div_ceil(DDP_INT8_BLOCK_SIZE)`).
+    pub scales_f32: Vec<f32>,
+    /// Exact number of gradient elements represented by this packet.
+    pub numel: usize,
+}
+
+#[inline]
+fn cube_count_for_blocks(num_blocks: usize) -> CubeCount {
+    let cubes = (num_blocks as u32).max(1);
+    if cubes <= MAX_GRID_DIM {
+        CubeCount::Static(cubes, 1, 1)
+    } else {
+        CubeCount::Static(MAX_GRID_DIM, cubes.div_ceil(MAX_GRID_DIM), 1)
+    }
+}
+
+/// Pure-Rust CPU blockwise symmetric INT8 gradient quantization (`DDP_INT8_BLOCK_SIZE = 256`).
+pub fn quantize_grad_blockwise_int8_cpu(grad: &[f32]) -> GpuInt8GradPacket {
+    let numel = grad.len();
+    let num_blocks = numel.div_ceil(DDP_INT8_BLOCK_SIZE);
+    let mut q_i8 = vec![0i8; numel];
+    let mut scales_f32 = vec![0.0_f32; num_blocks];
+
+    for (b, scale_slot) in scales_f32.iter_mut().enumerate() {
+        let base = b * DDP_INT8_BLOCK_SIZE;
+        let end = (base + DDP_INT8_BLOCK_SIZE).min(numel);
+        let src = &grad[base..end];
+        let dst = &mut q_i8[base..end];
+
+        let mut max_abs = 0.0_f32;
+        for &v in src {
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+
+        let scale = max_abs / 127.0_f32;
+        *scale_slot = scale;
+
+        if max_abs > 1e-35_f32 {
+            let inv_scale = 127.0_f32 / max_abs;
+            for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                *d = (v * inv_scale).round().clamp(-127.0_f32, 127.0_f32) as i8;
+            }
+        } else if scale > 0.0_f32 {
+            for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                *d = ((v / max_abs) * 127.0_f32)
+                    .round()
+                    .clamp(-127.0_f32, 127.0_f32) as i8;
+            }
+        }
+    }
+
+    GpuInt8GradPacket {
+        q_i8,
+        scales_f32,
+        numel,
+    }
+}
+
+/// Pure-Rust CPU blockwise symmetric INT8 gradient dequantization back to FP32.
+pub fn dequantize_grad_blockwise_int8_cpu(packet: &GpuInt8GradPacket) -> Vec<f32> {
+    let numel = packet.numel;
+    let num_blocks = numel.div_ceil(DDP_INT8_BLOCK_SIZE);
+    assert_eq!(
+        packet.q_i8.len(),
+        numel,
+        "GpuInt8GradPacket q_i8 len ({}) != numel ({numel})",
+        packet.q_i8.len()
+    );
+    assert_eq!(
+        packet.scales_f32.len(),
+        num_blocks,
+        "GpuInt8GradPacket scales_f32 len ({}) != num_blocks ({num_blocks})",
+        packet.scales_f32.len()
+    );
+
+    let mut out = vec![0.0_f32; numel];
+    for (b, &scale) in packet.scales_f32.iter().enumerate() {
+        if scale == 0.0_f32 {
+            continue;
+        }
+        let base = b * DDP_INT8_BLOCK_SIZE;
+        let end = (base + DDP_INT8_BLOCK_SIZE).min(numel);
+        let src = &packet.q_i8[base..end];
+        let dst = &mut out[base..end];
+        for (d, &q) in dst.iter_mut().zip(src.iter()) {
+            *d = (q as f32) * scale;
+        }
+    }
+    out
+}
+
+/// Averages all ranks' [`GpuInt8GradPacket`]s in FP32 per 256-element block and re-quantizes each
+/// block back to symmetric INT8, parallelized across up to 8 CPU threads with `std::thread::scope`
+/// (zero external crates).
+pub fn average_int8_grad_packets_parallel(packets: &[GpuInt8GradPacket]) -> GpuInt8GradPacket {
+    assert!(
+        !packets.is_empty(),
+        "average_int8_grad_packets_parallel requires at least one packet"
+    );
+
+    let numel = packets[0].numel;
+    let num_blocks = numel.div_ceil(DDP_INT8_BLOCK_SIZE);
+    for (rank, p) in packets.iter().enumerate() {
+        assert_eq!(
+            p.numel, numel,
+            "packet[{rank}] numel ({}) != packet[0] numel ({numel})",
+            p.numel
+        );
+        assert_eq!(
+            p.q_i8.len(),
+            numel,
+            "packet[{rank}] q_i8 len ({}) != numel ({numel})",
+            p.q_i8.len()
+        );
+        assert_eq!(
+            p.scales_f32.len(),
+            num_blocks,
+            "packet[{rank}] scales_f32 len ({}) != num_blocks ({num_blocks})",
+            p.scales_f32.len()
+        );
+    }
+
+    if numel == 0 {
+        return GpuInt8GradPacket {
+            q_i8: Vec::new(),
+            scales_f32: Vec::new(),
+            numel: 0,
+        };
+    }
+    if packets.len() == 1 {
+        return packets[0].clone();
+    }
+
+    let mut out_q = vec![0i8; numel];
+    let mut out_scales = vec![0.0_f32; num_blocks];
+    let inv_world = 1.0_f32 / (packets.len() as f32);
+
+    let process_chunk = |block_start: usize, scales_chunk: &mut [f32], q_chunk: &mut [i8]| {
+        let mut buf = [0.0_f32; DDP_INT8_BLOCK_SIZE];
+        if packets.len() == 2 {
+            let p0 = &packets[0];
+            let p1 = &packets[1];
+            for (local_b, scale_slot) in scales_chunk.iter_mut().enumerate() {
+                let b = block_start + local_b;
+                let global_base = b * DDP_INT8_BLOCK_SIZE;
+                let global_end = (global_base + DDP_INT8_BLOCK_SIZE).min(numel);
+                let count = global_end - global_base;
+                let local_base = local_b * DDP_INT8_BLOCK_SIZE;
+
+                let s0 = p0.scales_f32[b] * 0.5_f32;
+                let s1 = p1.scales_f32[b] * 0.5_f32;
+                if s0 == 0.0_f32 && s1 == 0.0_f32 {
+                    *scale_slot = 0.0_f32;
+                    continue;
+                }
+
+                let q0 = &p0.q_i8[global_base..global_end];
+                let q1 = &p1.q_i8[global_base..global_end];
+                let dst = &mut q_chunk[local_base..(local_base + count)];
+
+                let mut max_abs = 0.0_f32;
+                for i in 0..count {
+                    let v = (q0[i] as f32) * s0 + (q1[i] as f32) * s1;
+                    buf[i] = v;
+                    let a = v.abs();
+                    if a > max_abs {
+                        max_abs = a;
+                    }
+                }
+
+                let scale = max_abs / 127.0_f32;
+                *scale_slot = scale;
+                if max_abs > 1e-35_f32 {
+                    let inv_scale = 127.0_f32 / max_abs;
+                    for i in 0..count {
+                        dst[i] = (buf[i] * inv_scale)
+                            .round()
+                            .clamp(-127.0_f32, 127.0_f32) as i8;
+                    }
+                } else if scale > 0.0_f32 {
+                    for i in 0..count {
+                        dst[i] = ((buf[i] / max_abs) * 127.0_f32)
+                            .round()
+                            .clamp(-127.0_f32, 127.0_f32) as i8;
+                    }
+                }
+            }
+        } else {
+            for (local_b, scale_slot) in scales_chunk.iter_mut().enumerate() {
+                let b = block_start + local_b;
+                let global_base = b * DDP_INT8_BLOCK_SIZE;
+                let global_end = (global_base + DDP_INT8_BLOCK_SIZE).min(numel);
+                let count = global_end - global_base;
+                let local_base = local_b * DDP_INT8_BLOCK_SIZE;
+
+                buf[..count].fill(0.0_f32);
+                let mut any_nonzero = false;
+                for p in packets {
+                    let s = p.scales_f32[b] * inv_world;
+                    if s == 0.0_f32 {
+                        continue;
+                    }
+                    any_nonzero = true;
+                    let qp = &p.q_i8[global_base..global_end];
+                    for i in 0..count {
+                        buf[i] += (qp[i] as f32) * s;
+                    }
+                }
+                if !any_nonzero {
+                    *scale_slot = 0.0_f32;
+                    continue;
+                }
+
+                let mut max_abs = 0.0_f32;
+                for &v in &buf[..count] {
+                    let a = v.abs();
+                    if a > max_abs {
+                        max_abs = a;
+                    }
+                }
+
+                let scale = max_abs / 127.0_f32;
+                *scale_slot = scale;
+                let dst = &mut q_chunk[local_base..(local_base + count)];
+                if max_abs > 1e-35_f32 {
+                    let inv_scale = 127.0_f32 / max_abs;
+                    for i in 0..count {
+                        dst[i] = (buf[i] * inv_scale)
+                            .round()
+                            .clamp(-127.0_f32, 127.0_f32) as i8;
+                    }
+                } else if scale > 0.0_f32 {
+                    for i in 0..count {
+                        dst[i] = ((buf[i] / max_abs) * 127.0_f32)
+                            .round()
+                            .clamp(-127.0_f32, 127.0_f32) as i8;
+                    }
+                }
+            }
+        }
+    };
+
+    const MIN_BLOCKS_PER_THREAD: usize = 64;
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    let n_threads = if num_blocks < MIN_BLOCKS_PER_THREAD * 2 {
+        1
+    } else {
+        max_threads.min(num_blocks.div_ceil(MIN_BLOCKS_PER_THREAD)).max(1)
+    };
+
+    if n_threads == 1 {
+        process_chunk(0, &mut out_scales, &mut out_q);
+    } else {
+        let blocks_per_thread = num_blocks.div_ceil(n_threads);
+        let elems_per_thread = blocks_per_thread * DDP_INT8_BLOCK_SIZE;
+        std::thread::scope(|s| {
+            for (chunk_idx, (scales_chunk, q_chunk)) in out_scales
+                .chunks_mut(blocks_per_thread)
+                .zip(out_q.chunks_mut(elems_per_thread))
+                .enumerate()
+            {
+                let block_start = chunk_idx * blocks_per_thread;
+                s.spawn(move || {
+                    process_chunk(block_start, scales_chunk, q_chunk);
+                });
+            }
+        });
+    }
+
+    GpuInt8GradPacket {
+        q_i8: out_q,
+        scales_f32: out_scales,
+        numel,
+    }
+}
+
+/// CubeCL 0.11.4 GPU Blockwise Symmetric INT8 Gradient Quantization Kernel
+/// (`1 workgroup = 256 threads = 1 block of DDP_INT8_BLOCK_SIZE`).
+///
+/// Reads `F` (`f32` or `bf16`) directly on GPU (zero temporary FP32 cast allocation for BF16
+/// gradients), reduces `max(|block|)` in shared memory, writes `scale = max_abs / 127.0` in FP32,
+/// and packs 4 signed `i8` bytes per `u32` word (exact `~1 B/elem` D2H payload).
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_grad_blockwise_int8_kernel<F: Float>(
+    grad_in: &[F],
+    q_packed_out: &mut [u32],
+    scales_out: &mut [f32],
+    numel: u32,
+    num_blocks: u32,
+    packed_words: u32,
+) {
+    let mut shared_abs = Shared::<[f32]>::new_slice(256usize);
+    let mut shared_bytes = Shared::<[u32]>::new_slice(256usize);
+
+    let block_idx = CUBE_POS;
+    if block_idx >= num_blocks as usize {
+        terminate!();
+    }
+
+    let tid = UNIT_POS as usize; // 0..256
+    let total = numel as usize;
+    let elem_idx = block_idx * 256usize + tid;
+
+    let zero_f = f32::new(0.0_f32);
+    let val = if elem_idx < total {
+        f32::cast_from(grad_in[elem_idx])
+    } else {
+        zero_f
+    };
+
+    shared_abs[tid] = val.abs();
+    sync_cube();
+
+    if tid < 128usize {
+        let o = shared_abs[tid + 128usize];
+        let c = shared_abs[tid];
+        shared_abs[tid] = select(o > c, o, c);
+    }
+    sync_cube();
+    if tid < 64usize {
+        let o = shared_abs[tid + 64usize];
+        let c = shared_abs[tid];
+        shared_abs[tid] = select(o > c, o, c);
+    }
+    sync_cube();
+    if tid < 32usize {
+        let o = shared_abs[tid + 32usize];
+        let c = shared_abs[tid];
+        shared_abs[tid] = select(o > c, o, c);
+    }
+    sync_cube();
+    if tid < 16usize {
+        let o = shared_abs[tid + 16usize];
+        let c = shared_abs[tid];
+        shared_abs[tid] = select(o > c, o, c);
+    }
+    sync_cube();
+    if tid < 8usize {
+        let o = shared_abs[tid + 8usize];
+        let c = shared_abs[tid];
+        shared_abs[tid] = select(o > c, o, c);
+    }
+    sync_cube();
+    if tid < 4usize {
+        let o = shared_abs[tid + 4usize];
+        let c = shared_abs[tid];
+        shared_abs[tid] = select(o > c, o, c);
+    }
+    sync_cube();
+    if tid < 2usize {
+        let o = shared_abs[tid + 2usize];
+        let c = shared_abs[tid];
+        shared_abs[tid] = select(o > c, o, c);
+    }
+    sync_cube();
+    if tid < 1usize {
+        let o = shared_abs[1usize];
+        let c = shared_abs[0usize];
+        shared_abs[0usize] = select(o > c, o, c);
+    }
+    sync_cube();
+
+    let max_abs = shared_abs[0usize];
+    let q127 = f32::new(127.0_f32);
+    let neg_q127 = f32::new(-127.0_f32);
+    let scale = max_abs / q127;
+
+    if tid == 0usize {
+        scales_out[block_idx] = scale;
+    }
+
+    let q_i32 = if scale > zero_f && elem_idx < total {
+        i32::cast_from(((val / max_abs) * q127).round().clamp(neg_q127, q127))
+    } else {
+        i32::new(0)
+    };
+
+    let q_byte = select(
+        q_i32 < i32::new(0),
+        u32::cast_from(q_i32 + i32::new(256)),
+        u32::cast_from(q_i32),
+    ) & 0xFFu32;
+
+    shared_bytes[tid] = q_byte;
+    sync_cube();
+
+    if tid < 64usize {
+        let dst_word = block_idx * 64usize + tid;
+        if dst_word < (packed_words as usize) {
+            let base4 = tid * 4usize;
+            let packed = shared_bytes[base4]
+                | (shared_bytes[base4 + 1usize] << 8u32)
+                | (shared_bytes[base4 + 2usize] << 16u32)
+                | (shared_bytes[base4 + 3usize] << 24u32);
+            q_packed_out[dst_word] = packed;
+        }
+    }
+}
+
+/// CubeCL 0.11.4 GPU Blockwise Symmetric INT8 Gradient Dequantization Kernel
+/// (`1 workgroup = 256 threads = 1 block of DDP_INT8_BLOCK_SIZE`).
+///
+/// Unpacks 4× `i8` bytes per `u32` word and scales in FP32 (`(q as f32) * scales[block_idx]`),
+/// writing coalesced FP32 `grad_out[0..numel]` with zero persistent state.
+#[cube(launch)]
+pub fn dequantize_grad_blockwise_int8_kernel(
+    q_packed_in: &[u32],
+    scales_in: &[f32],
+    grad_out: &mut [f32],
+    numel: u32,
+    num_blocks: u32,
+) {
+    let block_idx = CUBE_POS;
+    if block_idx >= num_blocks as usize {
+        terminate!();
+    }
+
+    let tid = UNIT_POS as usize; // 0..256
+    let elem_idx = block_idx * 256usize + tid;
+    if elem_idx >= numel as usize {
+        terminate!();
+    }
+
+    let word_idx = block_idx * 64usize + (tid / 4usize);
+    let shift = u32::cast_from((tid % 4usize) * 8usize);
+    let word = q_packed_in[word_idx];
+    let byte = (word >> shift) & 0xFFu32;
+    let signed = select(
+        byte >= 128u32,
+        i32::cast_from(byte) - i32::new(256),
+        i32::cast_from(byte),
+    );
+    let scale = scales_in[block_idx];
+    grad_out[elem_idx] = f32::cast_from(signed) * scale;
+}
+
+/// Launches [`quantize_grad_blockwise_int8_kernel`] on CubeCL GPU handles, returning
+/// `(q_packed_u32_handle, scales_f32_handle, packed_words, num_blocks)`.
+pub fn launch_quantize_grad_blockwise_int8_typed<F: Float + CubeElement>(
+    client: &Client,
+    grad_handle: Handle,
+    numel: usize,
+) -> (Handle, Handle, usize, usize) {
+    assert!(
+        numel <= u32::MAX as usize,
+        "quantize_grad_blockwise_int8 numel ({numel}) exceeds u32::MAX"
+    );
+    let num_blocks = numel.div_ceil(DDP_INT8_BLOCK_SIZE);
+    let packed_words = numel.div_ceil(4);
+    let q_packed = client.empty(packed_words.max(1) * size_of::<u32>());
+    let scales = client.empty(num_blocks.max(1) * size_of::<f32>());
+    if numel == 0 {
+        return (q_packed, scales, 0, 0);
+    }
+
+    let cube_dim = CubeDim::new_1d(DDP_INT8_BLOCK_SIZE as u32);
+    let cube_count = cube_count_for_blocks(num_blocks);
+
+    quantize_grad_blockwise_int8_kernel::launch::<F>(
+        client,
+        cube_count,
+        cube_dim,
+        unsafe { BufferArg::from_raw_parts(grad_handle, numel) },
+        unsafe { BufferArg::from_raw_parts(q_packed.clone(), packed_words) },
+        unsafe { BufferArg::from_raw_parts(scales.clone(), num_blocks) },
+        numel as u32,
+        num_blocks as u32,
+        packed_words as u32,
+    );
+
+    (q_packed, scales, packed_words, num_blocks)
+}
+
+/// Launches [`dequantize_grad_blockwise_int8_kernel`] on CubeCL GPU handles, returning FP32
+/// `grad_out` handle of length `numel`.
+pub fn launch_dequantize_grad_blockwise_int8(
+    client: &Client,
+    q_packed_handle: Handle,
+    scales_handle: Handle,
+    numel: usize,
+) -> Handle {
+    assert!(
+        numel <= u32::MAX as usize,
+        "dequantize_grad_blockwise_int8 numel ({numel}) exceeds u32::MAX"
+    );
+    let grad_out = client.empty(numel.max(1) * size_of::<f32>());
+    if numel == 0 {
+        return grad_out;
+    }
+
+    let num_blocks = numel.div_ceil(DDP_INT8_BLOCK_SIZE);
+    let packed_words = numel.div_ceil(4);
+    let cube_dim = CubeDim::new_1d(DDP_INT8_BLOCK_SIZE as u32);
+    let cube_count = cube_count_for_blocks(num_blocks);
+
+    dequantize_grad_blockwise_int8_kernel::launch(
+        client,
+        cube_count,
+        cube_dim,
+        unsafe { BufferArg::from_raw_parts(q_packed_handle, packed_words) },
+        unsafe { BufferArg::from_raw_parts(scales_handle, num_blocks) },
+        unsafe { BufferArg::from_raw_parts(grad_out.clone(), numel) },
+        numel as u32,
+        num_blocks as u32,
+    );
+
+    grad_out
+}
+
+// ============================================================================
 // Burn 0.22.1 Zero-Copy Backend Extension + Autodiff Integration
 // ============================================================================
 
@@ -3529,6 +4127,32 @@ mod burn_bridge {
     #[derive(Clone)]
     pub(crate) struct StorageSlot(pub(crate) Arc<Mutex<Option<AdamW8BitStorage>>>);
 
+    #[derive(Clone)]
+    pub(crate) struct Int8PacketOutSlot(pub(crate) Arc<Mutex<Option<GpuInt8GradPacket>>>);
+
+    /// Synchronous zero-copy borrow wrapper for passing `&GpuInt8GradPacket` into Burn's
+    /// `#[backend_extension]` dispatch without cloning large host gradient buffers.
+    #[derive(Clone, Copy)]
+    pub(crate) struct PacketRef(*const GpuInt8GradPacket);
+
+    // SAFETY: `PacketRef` is only created inside `dequantize_grad_blockwise_int8_gpu` from a valid
+    // shared reference `&GpuInt8GradPacket` (`Sync`), used synchronously within that call on the
+    // calling thread, and never outlives the borrow.
+    unsafe impl Send for PacketRef {}
+    unsafe impl Sync for PacketRef {}
+
+    impl PacketRef {
+        #[inline]
+        pub(crate) fn new(packet: &GpuInt8GradPacket) -> Self {
+            Self(packet as *const GpuInt8GradPacket)
+        }
+
+        #[inline]
+        pub(crate) unsafe fn as_ref(&self) -> &GpuInt8GradPacket {
+            unsafe { &*self.0 }
+        }
+    }
+
     #[backend_extension(
         Flex: cfg(feature = "cpu"),
         Cube: cfg(any(feature = "cuda", feature = "vulkan", feature = "metal")),
@@ -3609,6 +4233,16 @@ mod burn_bridge {
             bias: FloatTensor<Self>,
             eps: f32,
         ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
+        fn quantize_grad_blockwise_int8_raw(
+            grad_1d: FloatTensor<Self>,
+            slot: Int8PacketOutSlot,
+        ) -> FloatTensor<Self>;
+
+        fn dequantize_grad_blockwise_int8_raw(
+            probe: FloatTensor<Self>,
+            packet: PacketRef,
+        ) -> FloatTensor<Self>;
     }
 
     #[cfg(feature = "cpu")]
@@ -4031,6 +4665,28 @@ mod burn_bridge {
                 flex_from_f32_with_dtype(u_vec, [b, t, d], &device, FloatDType::F32),
                 flex_from_f32_with_dtype(y_vec, [b, t, d], &device, FloatDType::F32),
             )
+        }
+
+        fn quantize_grad_blockwise_int8_raw(
+            grad_1d: FloatTensor<Self>,
+            slot: Int8PacketOutSlot,
+        ) -> FloatTensor<Self> {
+            let device = grad_1d.device();
+            let g_vec = flex_to_f32_vec(grad_1d);
+            let packet = quantize_grad_blockwise_int8_cpu(&g_vec);
+            *slot.0.lock().expect("Int8PacketOutSlot mutex poisoned") = Some(packet);
+            Flex::float_empty(Shape::new([0]), &device, FloatDType::F32)
+        }
+
+        fn dequantize_grad_blockwise_int8_raw(
+            probe: FloatTensor<Self>,
+            packet: PacketRef,
+        ) -> FloatTensor<Self> {
+            let device = probe.device();
+            // SAFETY: `packet` is a live shared reference for the synchronous duration of this call.
+            let pkt = unsafe { packet.as_ref() };
+            let out_vec = dequantize_grad_blockwise_int8_cpu(pkt);
+            flex_from_f32_with_dtype(out_vec, [pkt.numel], &device, FloatDType::F32)
         }
     }
 
@@ -4600,6 +5256,103 @@ mod burn_bridge {
                 cube_tensor_from_handle(client, device, shape, y_h, FloatDType::F32),
             )
         }
+
+        fn quantize_grad_blockwise_int8_raw(
+            grad_1d: FloatTensor<Self>,
+            slot: Int8PacketOutSlot,
+        ) -> FloatTensor<Self> {
+            let is_bf16 = grad_1d.dtype == DType::BF16;
+            let grad = ensure_contiguous_cube(
+                grad_1d,
+                if is_bf16 {
+                    FloatDType::BF16
+                } else {
+                    FloatDType::F32
+                },
+            );
+            let [numel] = grad.shape().dims();
+            let client = grad.client.clone();
+            let device = grad.device.clone();
+
+            let packet = if numel == 0 {
+                GpuInt8GradPacket {
+                    q_i8: Vec::new(),
+                    scales_f32: Vec::new(),
+                    numel: 0,
+                }
+            } else {
+                let (q_packed_h, scales_h, _packed_words, num_blocks) = if is_bf16 {
+                    launch_quantize_grad_blockwise_int8_typed::<bf16>(&client, grad.handle, numel)
+                } else {
+                    launch_quantize_grad_blockwise_int8_typed::<f32>(&client, grad.handle, numel)
+                };
+
+                // Exact ~1 B/elem (packed u32) + 4 B/256-elem (FP32 scales) D2H transfers.
+                let q_bytes = client
+                    .read_one(q_packed_h)
+                    .expect("failed to download GPU INT8 quantized gradients");
+                let scale_bytes = client
+                    .read_one(scales_h)
+                    .expect("failed to download GPU INT8 block scales");
+
+                let q_i8: Vec<i8> = if cfg!(target_endian = "little") {
+                    q_bytes[..numel].iter().map(|&b| b as i8).collect()
+                } else {
+                    let words = u32::from_bytes(&q_bytes);
+                    let mut out = Vec::with_capacity(numel);
+                    for (w_idx, &w) in words.iter().enumerate() {
+                        let base = w_idx * 4;
+                        for lane in 0..4 {
+                            if base + lane < numel {
+                                out.push(((w >> (lane * 8)) & 0xFF) as u8 as i8);
+                            }
+                        }
+                    }
+                    out
+                };
+                let scales_f32 = f32::from_bytes(&scale_bytes)[..num_blocks].to_vec();
+
+                GpuInt8GradPacket {
+                    q_i8,
+                    scales_f32,
+                    numel,
+                }
+            };
+
+            *slot.0.lock().expect("Int8PacketOutSlot mutex poisoned") = Some(packet);
+            Cube::float_empty(Shape::new([0]), &device, FloatDType::F32)
+        }
+
+        fn dequantize_grad_blockwise_int8_raw(
+            probe: FloatTensor<Self>,
+            packet: PacketRef,
+        ) -> FloatTensor<Self> {
+            let client = probe.client.clone();
+            let device = probe.device.clone();
+            // SAFETY: `packet` is a live shared reference for the synchronous duration of this call.
+            let pkt = unsafe { packet.as_ref() };
+            let numel = pkt.numel;
+            if numel == 0 {
+                return Cube::float_empty(Shape::new([0]), &device, FloatDType::F32);
+            }
+
+            let packed_words = numel.div_ceil(4);
+            // Exact ~1 B/elem (packed u32) + 4 B/256-elem (FP32 scales) H2D transfers.
+            let q_packed_h = if cfg!(target_endian = "little") && numel.is_multiple_of(4) {
+                client.create_from_slice(i8::as_bytes(&pkt.q_i8))
+            } else {
+                let mut words = vec![0u32; packed_words];
+                for (idx, &q) in pkt.q_i8.iter().enumerate() {
+                    words[idx / 4] |= ((q as u8) as u32) << ((idx % 4) * 8);
+                }
+                client.create_from_slice(u32::as_bytes(&words))
+            };
+            let scales_h = client.create_from_slice(f32::as_bytes(&pkt.scales_f32));
+
+            let out_h =
+                launch_dequantize_grad_blockwise_int8(&client, q_packed_h, scales_h, numel);
+            cube_tensor_from_handle(client, device, Shape::new([numel]), out_h, FloatDType::F32)
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -5158,6 +5911,26 @@ mod burn_bridge {
             };
 
             (u_ad, y_ad)
+        }
+
+        fn quantize_grad_blockwise_int8_raw(
+            grad_1d: FloatTensor<Self>,
+            slot: Int8PacketOutSlot,
+        ) -> FloatTensor<Self> {
+            Self::from_inner(B::quantize_grad_blockwise_int8_raw(
+                grad_1d.into_primitive(),
+                slot,
+            ))
+        }
+
+        fn dequantize_grad_blockwise_int8_raw(
+            probe: FloatTensor<Self>,
+            packet: PacketRef,
+        ) -> FloatTensor<Self> {
+            Self::from_inner(B::dequantize_grad_blockwise_int8_raw(
+                probe.into_primitive(),
+                packet,
+            ))
         }
     }
 
@@ -5730,6 +6503,79 @@ pub fn fused_residual_layernorm(
     )
 }
 
+/// Quantizes a flattened 1D gradient tensor on its active device (`CUDA`/`Vulkan`/`Flex`) into a
+/// blockwise symmetric INT8 [`GpuInt8GradPacket`] (`DDP_INT8_BLOCK_SIZE = 256`) with **zero
+/// persistent GPU state**.
+///
+/// Transfers only `~1 B/elem` (`q_i8` packed as `u32`) + `4 B / 256 elems` (`scales_f32`) over
+/// PCIe D2H, reading `BF16` or `F32` gradients directly on GPU without allocating an extra FP32
+/// cast copy for BF16 gradients.
+pub fn quantize_grad_blockwise_int8_gpu(grad_flat: BurnTensor<1>) -> GpuInt8GradPacket {
+    use burn::backend::Dispatch;
+    use burn_bridge::{Int8PacketOutSlot, TrainFastBackend};
+
+    let [numel] = grad_flat.dims();
+    if numel == 0 {
+        return GpuInt8GradPacket {
+            q_i8: Vec::new(),
+            scales_f32: Vec::new(),
+            numel: 0,
+        };
+    }
+
+    let slot = Int8PacketOutSlot(Arc::new(Mutex::new(None)));
+    let _ = <Dispatch as TrainFastBackend>::quantize_grad_blockwise_int8_raw(
+        grad_flat.without_autodiff().into_dispatch(),
+        slot.clone(),
+    );
+    slot.0
+        .lock()
+        .expect("Int8PacketOutSlot mutex poisoned")
+        .take()
+        .expect("quantize_grad_blockwise_int8_raw must populate Int8PacketOutSlot")
+}
+
+/// Uploads a compressed [`GpuInt8GradPacket`] (`~1 B/elem` payload + `4 B / 256 elems` FP32 scales)
+/// to `device` and dequantizes it on-device back to an FP32 `BurnTensor<1>` of length
+/// `packet.numel` with **zero persistent GPU state**.
+pub fn dequantize_grad_blockwise_int8_gpu(
+    packet: &GpuInt8GradPacket,
+    device: &Device,
+) -> BurnTensor<1> {
+    use burn::backend::Dispatch;
+    use burn_bridge::{PacketRef, TrainFastBackend};
+
+    let expected_blocks = packet.numel.div_ceil(DDP_INT8_BLOCK_SIZE);
+    assert_eq!(
+        packet.q_i8.len(),
+        packet.numel,
+        "GpuInt8GradPacket q_i8 len ({}) != numel ({})",
+        packet.q_i8.len(),
+        packet.numel
+    );
+    assert_eq!(
+        packet.scales_f32.len(),
+        expected_blocks,
+        "GpuInt8GradPacket scales_f32 len ({}) != expected blocks ({expected_blocks})",
+        packet.scales_f32.len()
+    );
+
+    if packet.numel == 0 {
+        return BurnTensor::<1>::empty([0], device).cast(FloatDType::F32);
+    }
+
+    let probe = BurnTensor::<1>::empty([1], device);
+    let was_ad = probe.is_autodiff();
+    let strat = probe.gradient_checkpointing_strategy();
+
+    let out = <Dispatch as TrainFastBackend>::dequantize_grad_blockwise_int8_raw(
+        probe.without_autodiff().into_dispatch(),
+        PacketRef::new(packet),
+    );
+
+    restore_autodiff_state!(BurnTensor::<1>::from_dispatch(out), was_ad, strat)
+}
+
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -5737,6 +6583,7 @@ pub fn fused_residual_layernorm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burn::prelude::Device;
     use burn::prelude::Tensor;
     use burn::prelude::*;
     use burn::tensor::DType;
@@ -6901,5 +7748,207 @@ mod tests {
             0.0_f32
         );
         assert_eq!(sentinel, vec![-1, -1, 1, 1, -1, 0, 1, -1]);
+    }
+
+    #[test]
+    fn ddp_gpu_int8_blockwise_quant_average_dequant_roundtrip_and_edge_cases() {
+        let device = test_device();
+        let ad_dev = device.clone().autodiff();
+
+        let rel_l2_err = |got: &[f32], reference: &[f32]| -> f32 {
+            assert_eq!(got.len(), reference.len());
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            for (&g, &r) in got.iter().zip(reference.iter()) {
+                let d = (g as f64) - (r as f64);
+                num += d * d;
+                den += (r as f64) * (r as f64);
+            }
+            if den == 0.0 {
+                num.sqrt() as f32
+            } else {
+                (num.sqrt() / den.sqrt()) as f32
+            }
+        };
+
+        // 1. Empty tensor edge case
+        let empty_t = Tensor::<1>::empty([0], &device);
+        let empty_pkt = quantize_grad_blockwise_int8_gpu(empty_t);
+        assert_eq!(empty_pkt.numel, 0);
+        assert!(empty_pkt.q_i8.is_empty());
+        assert!(empty_pkt.scales_f32.is_empty());
+        let empty_avg = average_int8_grad_packets_parallel(&[empty_pkt.clone(), empty_pkt]);
+        assert_eq!(empty_avg.numel, 0);
+        let empty_deq = dequantize_grad_blockwise_int8_gpu(&empty_avg, &device);
+        assert_eq!(empty_deq.dims(), [0]);
+        assert_eq!(empty_deq.dtype(), DType::F32);
+
+        // 2. Exact multiples & non-multiples of DDP_INT8_BLOCK_SIZE (256), including large
+        //    length (> 32K elems) that exercises multi-threaded std::thread::scope averaging.
+        for &numel in &[1usize, 3, 7, 255, 256, 257, 777, 4096, 40_003] {
+            let g0 = deterministic_f32(numel, 0xD1D1_0000 ^ (numel as u64), 0.75);
+            let g1 = deterministic_f32(numel, 0xD2D2_0000 ^ (numel as u64), 0.65);
+
+            let t0 = Tensor::<1>::from_data(TensorData::new(g0.clone(), [numel]), &device);
+            let t1 = Tensor::<1>::from_data(TensorData::new(g1.clone(), [numel]), &device);
+
+            let pkt0 = quantize_grad_blockwise_int8_gpu(t0);
+            let pkt1 = quantize_grad_blockwise_int8_gpu(t1);
+
+            assert_eq!(pkt0.numel, numel);
+            assert_eq!(pkt0.q_i8.len(), numel);
+            assert_eq!(pkt0.scales_f32.len(), numel.div_ceil(DDP_INT8_BLOCK_SIZE));
+            assert!(pkt0.q_i8.iter().all(|&q| (-127..=127).contains(&q)));
+
+            // Single-rank round-trip accuracy < 1.5%
+            let deq0 = dequantize_grad_blockwise_int8_gpu(&pkt0, &device);
+            assert_eq!(deq0.dims(), [numel]);
+            assert_eq!(deq0.dtype(), DType::F32);
+            let got0 = tensor_to_f32_vec(&deq0);
+            let err0 = rel_l2_err(&got0, &g0);
+            assert!(
+                err0 < 0.015,
+                "single-rank roundtrip rel_l2_err={err0:.5} >= 1.5% for numel={numel}"
+            );
+
+            // Single-packet parallel average identity
+            let avg1 = average_int8_grad_packets_parallel(std::slice::from_ref(&pkt0));
+            assert_eq!(avg1, pkt0);
+
+            // 2-rank parallel averaging parity vs exact FP32 mean (< 1.5%)
+            let avg2 = average_int8_grad_packets_parallel(&[pkt0, pkt1]);
+            assert_eq!(avg2.numel, numel);
+            assert_eq!(avg2.q_i8.len(), numel);
+            assert_eq!(avg2.scales_f32.len(), numel.div_ceil(DDP_INT8_BLOCK_SIZE));
+            let deq_avg2 = dequantize_grad_blockwise_int8_gpu(&avg2, &device);
+            assert_eq!(deq_avg2.dims(), [numel]);
+            assert_eq!(deq_avg2.dtype(), DType::F32);
+            let got_avg2 = tensor_to_f32_vec(&deq_avg2);
+            let ref_avg2: Vec<f32> = g0
+                .iter()
+                .zip(g1.iter())
+                .map(|(&a, &b)| 0.5_f32 * (a + b))
+                .collect();
+            let err_avg2 = rel_l2_err(&got_avg2, &ref_avg2);
+            assert!(
+                err_avg2 < 0.015,
+                "2-rank averaged rel_l2_err={err_avg2:.5} >= 1.5% for numel={numel}"
+            );
+        }
+
+        // 3. Multi-rank (world_size = 4) averaging parity vs FP32 mean across multiple threads
+        let numel_4r = 35_011usize;
+        let ranks_f32: Vec<Vec<f32>> = (0..4u64)
+            .map(|r| deterministic_f32(numel_4r, 0x4444_0000 ^ (r * 0x101), 0.5 + 0.1 * r as f32))
+            .collect();
+        let rank_pkts: Vec<GpuInt8GradPacket> = ranks_f32
+            .iter()
+            .map(|g| {
+                quantize_grad_blockwise_int8_gpu(Tensor::<1>::from_data(
+                    TensorData::new(g.clone(), [numel_4r]),
+                    &device,
+                ))
+            })
+            .collect();
+        let avg4 = average_int8_grad_packets_parallel(&rank_pkts);
+        let got_avg4 = tensor_to_f32_vec(&dequantize_grad_blockwise_int8_gpu(&avg4, &device));
+        let ref_avg4: Vec<f32> = (0..numel_4r)
+            .map(|i| {
+                (ranks_f32[0][i] + ranks_f32[1][i] + ranks_f32[2][i] + ranks_f32[3][i]) * 0.25_f32
+            })
+            .collect();
+        let err_avg4 = rel_l2_err(&got_avg4, &ref_avg4);
+        assert!(
+            err_avg4 < 0.015,
+            "4-rank averaged rel_l2_err={err_avg4:.5} >= 1.5%"
+        );
+
+        // 4. All-zero blocks mixed with active blocks + exact cancellation to zero
+        let mix_len = DDP_INT8_BLOCK_SIZE * 3 + 19;
+        let mut g_pos = vec![0.0_f32; mix_len];
+        let mut g_neg = vec![0.0_f32; mix_len];
+        // Block 0: all zeros on both ranks
+        // Block 1: active on rank 0, exact opposite on rank 1 -> mean is exact zero
+        for i in DDP_INT8_BLOCK_SIZE..(2 * DDP_INT8_BLOCK_SIZE) {
+            let v = ((i as f32) * 0.17).sin() * 2.5_f32;
+            g_pos[i] = v;
+            g_neg[i] = -v;
+        }
+        // Block 2 + tail: active on rank 0, zeros on rank 1
+        for (i, slot) in g_pos
+            .iter_mut()
+            .enumerate()
+            .skip(2 * DDP_INT8_BLOCK_SIZE)
+        {
+            *slot = ((i as f32) * 0.23).cos() * 0.4_f32;
+        }
+        let p_pos = quantize_grad_blockwise_int8_gpu(Tensor::<1>::from_data(
+            TensorData::new(g_pos.clone(), [mix_len]),
+            &device,
+        ));
+        let p_neg = quantize_grad_blockwise_int8_gpu(Tensor::<1>::from_data(
+            TensorData::new(g_neg.clone(), [mix_len]),
+            &device,
+        ));
+        assert_eq!(p_pos.scales_f32[0], 0.0_f32);
+        assert!(p_pos.q_i8[..DDP_INT8_BLOCK_SIZE].iter().all(|&q| q == 0));
+
+        let p_mix_avg = average_int8_grad_packets_parallel(&[p_pos, p_neg]);
+        assert_eq!(p_mix_avg.scales_f32[0], 0.0_f32);
+        assert_eq!(p_mix_avg.scales_f32[1], 0.0_f32);
+        assert!(p_mix_avg.q_i8[..(2 * DDP_INT8_BLOCK_SIZE)]
+            .iter()
+            .all(|&q| q == 0));
+
+        let mix_deq = tensor_to_f32_vec(&dequantize_grad_blockwise_int8_gpu(&p_mix_avg, &device));
+        assert!(mix_deq[..(2 * DDP_INT8_BLOCK_SIZE)]
+            .iter()
+            .all(|&v| v == 0.0_f32));
+        let mix_ref: Vec<f32> = g_pos
+            .iter()
+            .zip(g_neg.iter())
+            .map(|(&a, &b)| 0.5_f32 * (a + b))
+            .collect();
+        assert!(
+            rel_l2_err(&mix_deq, &mix_ref) < 0.015,
+            "mixed zero/active block rel_l2_err >= 1.5%"
+        );
+
+        // 5. BF16 input + Autodiff device preservation
+        let ad_len = 600usize;
+        let g_ad_raw = deterministic_f32(ad_len, 0xBF16_AD00, 1.25);
+        let g_bf16 = Tensor::<1>::from_data(TensorData::new(g_ad_raw.clone(), [ad_len]), &ad_dev)
+            .cast(FloatDType::BF16);
+        let pkt_bf16 = quantize_grad_blockwise_int8_gpu(g_bf16);
+        let deq_ad = dequantize_grad_blockwise_int8_gpu(&pkt_bf16, &ad_dev);
+        assert!(deq_ad.is_autodiff(), "autodiff device status must be preserved");
+        assert_eq!(deq_ad.dtype(), DType::F32);
+        assert_eq!(deq_ad.dims(), [ad_len]);
+        let bf16_err = rel_l2_err(&tensor_to_f32_vec(&deq_ad), &g_ad_raw);
+        assert!(
+            bf16_err < 0.015,
+            "BF16+Autodiff roundtrip rel_l2_err={bf16_err:.5} >= 1.5%"
+        );
+
+        // 6. Larger non-aligned shape for sparse_spike_dw (> 128 d_out columns & > 32 tokens)
+        let (nt, di, do_wide) = (71usize, 19usize, 263usize);
+        let mut rng = 0x5A1C_E263u64;
+        let wide_spikes: Vec<f32> = (0..(nt * di))
+            .map(|_| {
+                rng = splitmix64_mix(rng);
+                if rng.is_multiple_of(10) { 1.0_f32 } else { 0.0_f32 }
+            })
+            .collect();
+        let wide_gy = deterministic_f32(nt * do_wide, 0x6A1D_0263, 0.7);
+        let wide_ref = sparse_spike_dw_cpu(&wide_spikes, &wide_gy, nt, di, do_wide);
+        let wide_got = sparse_spike_dw(
+            Tensor::<2>::from_data(TensorData::new(wide_spikes, [nt, di]), &device),
+            Tensor::<2>::from_data(TensorData::new(wide_gy, [nt, do_wide]), &device),
+        );
+        assert_eq!(wide_got.dims(), [di, do_wide]);
+        assert!(
+            max_abs_diff(&tensor_to_f32_vec(&wide_got), &wide_ref) < 1e-4,
+            "wide sparse_spike_dw diff >= 1e-4"
+        );
     }
 }

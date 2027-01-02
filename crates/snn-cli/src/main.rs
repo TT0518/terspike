@@ -251,9 +251,11 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false)]
     pub ddp_overlap: bool,
 
-    /// Enable symmetric INT8 gradient wire compression + per-rank Error-Feedback residual during
-    /// Multi-GPU Sync-DDP all-reduce for large 2D weight gradients (`numel > 4096`), cutting PCIe
-    /// wire bytes 2x vs BF16 (4x vs FP32) while keeping 1D/small parameters in exact FP32.
+    /// Enable GPU-side blockwise symmetric INT8 gradient wire compression (256-element blocks,
+    /// `~1.015 B/param` PCIe D2H/H2D, zero extra persistent GPU VRAM, parallel CPU averaging)
+    /// during Multi-GPU Sync-DDP all-reduce for large 2D weight gradients (`numel > 4096`),
+    /// cutting PCIe wire bytes ~2x vs BF16 (~4x vs FP32) while keeping 1D/small parameters in
+    /// exact FP32 + FP64 deterministic averaging.
     #[arg(long, default_value_t = false)]
     pub ddp_int8_sync: bool,
 
@@ -3385,6 +3387,7 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
             master_bf16_sr: args.master_bf16_sr,
             optim_muon: args.optim_muon,
             flip_dampen_thresh: args.flip_dampen_thresh,
+            sparse_spike_dw: args.sparse_spike_dw,
             ..ddp::DdpFastOptions::default()
         };
         return ddp::run_train_ddp_with_options(args, &devices, ddp_fast_opts);
