@@ -302,8 +302,6 @@ class Rwkv7EvalBlock:
         ffn_out = F.linear(h.to(dtype), self.ffn_value).float()
         if self.ffn_is_ternary and spike_mode != "relu2":
             ffn_out = ffn_out * self.out_scale
-        if self.had_bs > 0:
-            ffn_out = fwht_block(ffn_out, self.had_bs)
         x = x + ffn_out
         return x, v_first, fire
 
@@ -392,8 +390,6 @@ class Rwkv7EvalBlock:
         ffn_out = F.linear(h.to(dtype), self.ffn_value).float()
         if self.ffn_is_ternary and spike_mode != "relu2":
             ffn_out = ffn_out * self.out_scale
-        if self.had_bs > 0:
-            ffn_out = fwht_block(ffn_out, self.had_bs)
         x = x + ffn_out
         return x, v_first, new_att_prev, new_ffn_prev, wkv_state
 
@@ -930,12 +926,17 @@ def run_self_test() -> None:
             assert bf16_diff < 1e-4, f"BF16 eval parity drift: {bf16_diff}"
             print(f"[self-test] BF16 eval vs Teacher parity: max_logit_diff={bf16_diff:.2e} (PASS)")
 
-        # 2. Export SNNP0003 and verify standalone SNNP0003 eval loader matches!
+        # 2. Export SNNP0003 and verify standalone SNNP0003 eval loader matches Student forward!
         export_snnp_v3_direct(ref_model, snnp_path, lm_head_int8=True)
         snnp_eval = load_snnp_v3_as_eval_model(snnp_path, dev, torch.float32)
         snnp_logits, fr = snnp_eval.forward_logits(inp)
         assert torch.isfinite(snnp_logits).all(), "Non-finite SNNP0003 eval logits"
-        print(f"[self-test] Standalone SNNP0003 load & forward OK: shape={list(snnp_logits.shape)}, fire={fr*100:.2f}% (PASS)")
+        with torch.no_grad():
+            sh_ref, _ = ref_model.forward_student_hidden(inp, lam_w=1.0, lam_spike=1.0, use_grad_checkpoint=False)
+            ref_snnp_logits = F.linear(sh_ref, ref_model.head_w).float()
+            snnp_vs_student_diff = float((snnp_logits - ref_snnp_logits).abs().max().item())
+            assert snnp_vs_student_diff < 0.05, f"SNNP0003 vs QAT Student parity drift: {snnp_vs_student_diff}"
+        print(f"[self-test] Standalone SNNP0003 vs QAT Student parity: max_logit_diff={snnp_vs_student_diff:.2e}, fire={fr*100:.2f}% (PASS)")
 
         # 3. Verify batched O(1) recurrent step_batch matches parallel forward_logits!
         inp2 = torch.tensor([[1, 5, 12, 7], [2, 8, 4, 6]], dtype=torch.long)
