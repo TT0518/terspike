@@ -283,28 +283,166 @@ pub fn extract_model_params(model: &SpikingRwkv) -> Result<Vec<(Vec<usize>, Vec<
 /// `time_decay_raw`, LoRA biases, scales) always synchronize in exact FP32 + FP64 averaging.
 pub const DDP_BF16_SYNC_MIN_ELEMS: usize = 4096;
 
+/// Minimum parameter element count (`numel > 4096`) eligible for symmetric INT8 + Error-Feedback
+/// wire compression during Multi-GPU Sync-DDP all-reduce (`--ddp-int8-sync`).
+/// All 1D parameters and small tensors (`numel <= 4096`) stay in exact FP32 + FP64 averaging.
+pub const DDP_INT8_SYNC_MIN_ELEMS: usize = DDP_BF16_SYNC_MIN_ELEMS;
+
 /// Minimum tensor length for parallelizing CPU all-reduce across threads via `std::thread::scope`.
 const PARALLEL_REDUCE_MIN_ELEMS: usize = 262_144;
 
-/// Host-side gradient wire buffer carrying raw `TensorData` bytes straight from `try_into_data()`
-/// without extra `Vec` copies.
+/// Quantizes a gradient slice symmetrically to `i8` (`[-127, 127]`) with FP32 scale
+/// `s = max(|g + e_t|) / 127.0`, updating `residual` in-place to `e_{t+1} = (g + e_t) - s * q_i8`.
+///
+/// Preserves the telescoping conservation identity across steps:
+/// `sum_{t=0}^{T-1} (s_t * q_t) = (sum_{t=0}^{T-1} g_t) + e_0 - e_T`,
+/// ensuring zero gradient signal is permanently lost due to quantization rounding.
+pub fn quantize_grad_int8_with_ef(grad: &[f32], residual: &mut Vec<f32>) -> (Vec<i8>, f32) {
+    let n = grad.len();
+    if residual.len() != n {
+        residual.clear();
+        residual.resize(n, 0.0f32);
+    }
+    if n == 0 {
+        return (Vec::new(), 0.0f32);
+    }
+
+    let mut max_abs = 0.0f32;
+    for (&g, &e) in grad.iter().zip(residual.iter()) {
+        let a = (g + e).abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+
+    if max_abs == 0.0f32 || !max_abs.is_finite() {
+        if max_abs == 0.0f32 {
+            residual.fill(0.0f32);
+        }
+        return (vec![0i8; n], 0.0f32);
+    }
+
+    let scale = max_abs / 127.0f32;
+    let inv_scale = 127.0f32 / max_abs;
+    let mut q = Vec::with_capacity(n);
+    for (&g, e) in grad.iter().zip(residual.iter_mut()) {
+        let g_tilde = g + *e;
+        let q_i8 = (g_tilde * inv_scale)
+            .round()
+            .clamp(-127.0f32, 127.0f32) as i8;
+        q.push(q_i8);
+        *e = g_tilde - (q_i8 as f32) * scale;
+    }
+
+    (q, scale)
+}
+
+/// Dequantizes a symmetric INT8 gradient payload `(q, scale)` back into FP32.
+pub fn dequantize_grad_int8(q: &[i8], scale: f32) -> Vec<f32> {
+    q.iter().map(|&v| (v as f32) * scale).collect()
+}
+
+/// Per-rank host-RAM Error-Feedback residual map for `--ddp-int8-sync`.
+///
+/// Tracks `e_t = g_tilde - s * q_i8` per large 2D parameter (`numel > 4096`) with zero extra
+/// GPU VRAM consumption.
+#[derive(Debug, Default)]
+pub struct DdpInt8ErrorFeedback {
+    residuals: HashMap<ParamId, Vec<f32>>,
+}
+
+impl DdpInt8ErrorFeedback {
+    /// Creates an empty Error-Feedback residual tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds previous residual `e_t` to `grad`, symmetrically quantizes to `i8` (`[-127, 127]`)
+    /// with FP32 scale `s = max(|g + e_t|) / 127.0`, and updates `e_{t+1}` in-place.
+    pub fn compress_param(&mut self, param_id: ParamId, grad: &[f32]) -> (Vec<i8>, f32) {
+        let residual = self.residuals.entry(param_id).or_default();
+        quantize_grad_int8_with_ef(grad, residual)
+    }
+
+    /// Returns the stored residual buffer for `param_id`, if any.
+    pub fn residual(&self, param_id: &ParamId) -> Option<&[f32]> {
+        self.residuals.get(param_id).map(Vec::as_slice)
+    }
+
+    /// Clears all stored Error-Feedback residuals.
+    pub fn clear(&mut self) {
+        self.residuals.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GradWireKind {
+    Fp32,
+    Bf16,
+    Int8,
+}
+
+impl GradWireKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp32 => "FP32",
+            Self::Bf16 => "BF16",
+            Self::Int8 => "INT8",
+        }
+    }
+}
+
+/// Symmetric INT8 compressed gradient payload (`1 B/elem + 4 B` FP32 scale).
+#[derive(Clone, Debug)]
+struct Int8GradWire {
+    q: Vec<i8>,
+    scale: f32,
+    shape: Vec<usize>,
+}
+
+impl Int8GradWire {
+    #[cfg(test)]
+    #[inline]
+    fn wire_bytes(&self) -> usize {
+        self.q.len() + std::mem::size_of::<f32>()
+    }
+}
+
+/// Host-side gradient wire buffer carrying raw `TensorData` or symmetric INT8 bytes.
 enum GradWire {
     /// Exact FP32 wire (`4 B/elem`), averaged in deterministic FP64.
     Fp32(TensorData),
     /// Compressed BF16 wire (`2 B/elem`, cast on GPU before D2H & after H2D), averaged in FP32.
     Bf16(TensorData),
+    /// Compressed symmetric INT8 wire (`1 B/elem + 4 B scale`, with per-rank Error-Feedback),
+    /// dequantized & averaged in FP32 across ranks.
+    Int8(Int8GradWire),
 }
 
 impl GradWire {
     #[inline]
-    fn is_bf16(&self) -> bool {
-        matches!(self, Self::Bf16(_))
+    fn kind(&self) -> GradWireKind {
+        match self {
+            Self::Fp32(_) => GradWireKind::Fp32,
+            Self::Bf16(_) => GradWireKind::Bf16,
+            Self::Int8(_) => GradWireKind::Int8,
+        }
     }
 
     #[inline]
     fn num_elements(&self) -> usize {
         match self {
             Self::Fp32(d) | Self::Bf16(d) => d.num_elements(),
+            Self::Int8(w) => w.q.len(),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn wire_bytes(&self) -> usize {
+        match self {
+            Self::Fp32(d) | Self::Bf16(d) => d.bytes().len(),
+            Self::Int8(w) => w.wire_bytes(),
         }
     }
 }
@@ -512,7 +650,42 @@ fn avg_two_fp32_exact_in_place(s0: &mut [f32], s1: &mut [f32], reduce_threads: u
     }
 }
 
+/// Element-wise dequantized FP32 average of two symmetric INT8 gradient payloads.
+fn avg_two_int8_to_fp32(
+    q0: &[i8],
+    s0: f32,
+    q1: &[i8],
+    s1: f32,
+    reduce_threads: usize,
+) -> Vec<f32> {
+    let n = q0.len();
+    let mut out = vec![0.0f32; n];
+    if n >= PARALLEL_REDUCE_MIN_ELEMS && reduce_threads > 1 {
+        let chunk_size = n.div_ceil(reduce_threads);
+        thread::scope(|scope| {
+            for ((dst, c0), c1) in out
+                .chunks_mut(chunk_size)
+                .zip(q0.chunks(chunk_size))
+                .zip(q1.chunks(chunk_size))
+            {
+                scope.spawn(move || {
+                    for ((d, &a), &b) in dst.iter_mut().zip(c0.iter()).zip(c1.iter()) {
+                        *d = ((a as f32) * s0 + (b as f32) * s1) * 0.5f32;
+                    }
+                });
+            }
+        });
+    } else {
+        for ((d, &a), &b) in out.iter_mut().zip(q0.iter()).zip(q1.iter()) {
+            *d = ((a as f32) * s0 + (b as f32) * s1) * 0.5f32;
+        }
+    }
+    out
+}
+
 /// Deterministically averages per-rank gradient buffers in-place inside `slot`:
+/// - `GradWire::Int8`: dequantizes each rank's `(q_i8, scale)` in FP32, averages by `1 / world_size`,
+///   and returns bit-identical `GradWire::Fp32` outputs preserving the exact Error-Feedback telescoping sum.
 /// - `GradWire::Bf16`: sums in FP32, averages by `1 / world_size`, converts back to BF16.
 /// - `GradWire::Fp32`: sums in exact FP64 in fixed rank order `0..world_size`, rounds to FP32.
 ///
@@ -526,19 +699,19 @@ fn reduce_slot_in_place(
         .incoming
         .iter()
         .flatten()
-        .map(|w| (w.is_bf16(), w.num_elements()))
+        .map(|w| (w.kind(), w.num_elements()))
         .next();
-    let Some((is_bf16, expected_len)) = first_meta else {
+    let Some((wire_kind, expected_len)) = first_meta else {
         return Ok(());
     };
 
     for (r, item) in slot.incoming.iter().enumerate() {
         if let Some(w) = item {
-            if w.is_bf16() != is_bf16 {
+            if w.kind() != wire_kind {
                 bail!(
                     "DDP gradient wire dtype mismatch on rank {r}: expected {}, got {}",
-                    if is_bf16 { "BF16" } else { "FP32" },
-                    if w.is_bf16() { "BF16" } else { "FP32" }
+                    wire_kind.as_str(),
+                    w.kind().as_str()
                 );
             }
             if w.num_elements() != expected_len {
@@ -550,7 +723,67 @@ fn reduce_slot_in_place(
         }
     }
 
-    if is_bf16 {
+    if wire_kind == GradWireKind::Int8 {
+        if world_size == 2 {
+            match (slot.incoming[0].take(), slot.incoming[1].take()) {
+                (Some(GradWire::Int8(w0)), Some(GradWire::Int8(w1))) => {
+                    let avg = avg_two_int8_to_fp32(
+                        &w0.q,
+                        w0.scale,
+                        &w1.q,
+                        w1.scale,
+                        reduce_threads,
+                    );
+                    let data = TensorData::new(avg, w0.shape);
+                    slot.outputs[0] = Some(GradWire::Fp32(data.clone()));
+                    slot.outputs[1] = Some(GradWire::Fp32(data));
+                    return Ok(());
+                }
+                (Some(GradWire::Int8(w)), None) | (None, Some(GradWire::Int8(w))) => {
+                    let half_s = w.scale * 0.5f32;
+                    let avg: Vec<f32> = w.q.iter().map(|&v| (v as f32) * half_s).collect();
+                    let data = TensorData::new(avg, w.shape);
+                    slot.outputs[0] = Some(GradWire::Fp32(data.clone()));
+                    slot.outputs[1] = Some(GradWire::Fp32(data));
+                    return Ok(());
+                }
+                _ => unreachable!("first_meta was Some(int8)"),
+            }
+        }
+
+        // General world_size > 2 deterministic INT8 -> FP32 reduction.
+        slot.scratch_f32.clear();
+        slot.scratch_f32.resize(expected_len, 0.0f32);
+        let mut shape: Option<Vec<usize>> = None;
+        for item in &mut slot.incoming {
+            match item.take() {
+                Some(GradWire::Int8(w)) => {
+                    if shape.is_none() {
+                        shape = Some(w.shape);
+                    }
+                    let s = w.scale;
+                    for (acc, &qv) in slot.scratch_f32.iter_mut().zip(w.q.iter()) {
+                        *acc += (qv as f32) * s;
+                    }
+                }
+                None => {}
+                Some(GradWire::Bf16(_) | GradWire::Fp32(_)) => unreachable!("validated INT8 dtype"),
+            }
+        }
+        let inv_w = 1.0f32 / (world_size as f32);
+        let avg: Vec<f32> = slot.scratch_f32.iter().map(|&sum| sum * inv_w).collect();
+        let data = TensorData::new(avg, shape.expect("at least one rank had INT8 grad"));
+        for r in 0..world_size {
+            if r + 1 == world_size {
+                slot.outputs[r] = Some(GradWire::Fp32(data));
+                break;
+            }
+            slot.outputs[r] = Some(GradWire::Fp32(data.clone()));
+        }
+        return Ok(());
+    }
+
+    if wire_kind == GradWireKind::Bf16 {
         // Zero-allocation, zero-clone fast path for 2-GPU Sync-DDP (e.g. 2x RTX 5060 Ti).
         if world_size == 2 {
             match (slot.incoming[0].take(), slot.incoming[1].take()) {
@@ -601,7 +834,7 @@ fn reduce_slot_in_place(
                     has_missing = true;
                     rank_data.push(None);
                 }
-                Some(GradWire::Fp32(_)) => unreachable!("validated BF16 dtype"),
+                Some(GradWire::Fp32(_) | GradWire::Int8(_)) => unreachable!("validated BF16 dtype"),
             }
         }
         let inv_w = 1.0f32 / (world_size as f32);
@@ -679,7 +912,7 @@ fn reduce_slot_in_place(
                 has_missing = true;
                 rank_data.push(None);
             }
-            Some(GradWire::Bf16(_)) => unreachable!("validated FP32 dtype"),
+            Some(GradWire::Bf16(_) | GradWire::Int8(_)) => unreachable!("validated FP32 dtype"),
         }
     }
     let inv_w = 1.0f64 / (world_size as f64);
@@ -754,6 +987,9 @@ struct AllReduceVisitor<'a> {
     inner_device: &'a Device,
     bf16_sync: bool,
     bf16_min_elems: usize,
+    int8_sync: bool,
+    int8_min_elems: usize,
+    int8_ef: &'a mut DdpInt8ErrorFeedback,
     local_grads: GradientsParams,
     avg_grads: GradientsParams,
     error: Option<anyhow::Error>,
@@ -779,9 +1015,39 @@ impl ModuleVisitor for AllReduceVisitor<'_> {
         let (grad_device, local_wire) = match removed {
             Some(grad_tensor) => {
                 let dev = grad_tensor.device();
-                let use_bf16_wire =
-                    self.bf16_sync && grad_tensor.shape().num_elements() > self.bf16_min_elems;
-                let wire_res = if use_bf16_wire {
+                let numel = grad_tensor.shape().num_elements();
+                let shape = grad_tensor.dims().to_vec();
+                let use_int8_wire = self.int8_sync && D >= 2 && numel > self.int8_min_elems;
+                let use_bf16_wire = !use_int8_wire
+                    && self.bf16_sync
+                    && numel > self.bf16_min_elems;
+                let wire_res = if use_int8_wire {
+                    let f32_tensor = if grad_tensor.dtype() == DType::F32 {
+                        grad_tensor
+                    } else {
+                        grad_tensor.cast(FloatDType::F32)
+                    };
+                    f32_tensor
+                        .try_into_data()
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "rank {} failed reading FP32 gradient for INT8+EF param {:?}: {e:?}",
+                                self.rank,
+                                param.id
+                            )
+                        })
+                        .and_then(|data| {
+                            let slice = data.as_slice::<f32>().map_err(|e| {
+                                anyhow::anyhow!(
+                                    "rank {} FP32 slice error for INT8+EF param {:?}: {e:?}",
+                                    self.rank,
+                                    param.id
+                                )
+                            })?;
+                            let (q, scale) = self.int8_ef.compress_param(param.id, slice);
+                            Ok(GradWire::Int8(Int8GradWire { q, scale, shape }))
+                        })
+                } else if use_bf16_wire {
                     grad_tensor
                         .cast(FloatDType::BF16)
                         .try_into_data()
@@ -833,6 +1099,14 @@ impl ModuleVisitor for AllReduceVisitor<'_> {
                 let avg_tensor = Tensor::<D>::from_data(avg_data, (&grad_device, DType::F32));
                 self.avg_grads.register::<D>(param.id, avg_tensor);
             }
+            Ok(Some(GradWire::Int8(w))) => {
+                let avg = dequantize_grad_int8(&w.q, w.scale);
+                let avg_tensor = Tensor::<D>::from_data(
+                    TensorData::new(avg, w.shape),
+                    (&grad_device, DType::F32),
+                );
+                self.avg_grads.register::<D>(param.id, avg_tensor);
+            }
             Ok(None) => {}
             Err(e) => {
                 self.bus.abort(e.to_string());
@@ -852,6 +1126,9 @@ fn sync_gradients_streaming(
     inner_device: &Device,
     bf16_sync: bool,
     bf16_min_elems: usize,
+    int8_sync: bool,
+    int8_min_elems: usize,
+    int8_ef: &mut DdpInt8ErrorFeedback,
 ) -> Result<(GradientsParams, f64)> {
     let sync_start = Instant::now();
     let mut visitor = AllReduceVisitor {
@@ -861,6 +1138,9 @@ fn sync_gradients_streaming(
         inner_device,
         bf16_sync,
         bf16_min_elems,
+        int8_sync,
+        int8_min_elems,
+        int8_ef,
         local_grads,
         avg_grads: GradientsParams::new(),
         error: None,
@@ -884,21 +1164,32 @@ pub const DEFAULT_DDP_OVERLAP_BUCKET_BYTES: usize = 16 * 1024 * 1024;
 /// and background async reduction worker.
 const OVERLAP_IN_FLIGHT_BUCKETS: usize = 4;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BucketWireKind {
+    Fp32,
+    Bf16,
+    Int8,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct BucketParamMeta {
     id: ParamId,
     offset: usize,
     len: usize,
-    is_bf16: bool,
+    wire_kind: BucketWireKind,
+    scale_idx: usize,
 }
 
-/// Contiguous bucket of BF16 and exact-FP32 gradient slices dispatched asynchronously
+/// Contiguous bucket of INT8+EF, BF16, and exact-FP32 gradient slices dispatched asynchronously
 /// from a rank's GPU worker thread to its persistent background [`RankBucketReducer`].
 #[derive(Debug, Default)]
 struct GradBucket {
     entries: Vec<BucketParamMeta>,
     bf16_buf: Vec<bf16>,
     fp32_buf: Vec<f32>,
+    int8_buf: Vec<i8>,
+    int8_scales: Vec<f32>,
+    int8_reduced_f32: Vec<f32>,
 }
 
 impl GradBucket {
@@ -913,7 +1204,10 @@ impl GradBucket {
 
     #[inline]
     fn wire_bytes(&self) -> usize {
-        self.bf16_buf.len() * 2 + self.fp32_buf.len() * 4
+        self.bf16_buf.len() * 2
+            + self.fp32_buf.len() * 4
+            + self.int8_buf.len()
+            + self.int8_scales.len() * std::mem::size_of::<f32>()
     }
 }
 
@@ -1087,6 +1381,8 @@ fn reduce_bucket_slot_in_place(
     let expected_entries = first.entries.len();
     let expected_bf16 = first.bf16_buf.len();
     let expected_fp32 = first.fp32_buf.len();
+    let expected_int8 = first.int8_buf.len();
+    let expected_int8_scales = first.int8_scales.len();
 
     for (r, b_opt) in slot.incoming.iter().enumerate() {
         let b = b_opt
@@ -1095,12 +1391,16 @@ fn reduce_bucket_slot_in_place(
         if b.entries.len() != expected_entries
             || b.bf16_buf.len() != expected_bf16
             || b.fp32_buf.len() != expected_fp32
+            || b.int8_buf.len() != expected_int8
+            || b.int8_scales.len() != expected_int8_scales
         {
             bail!(
-                "DDP bucket layout mismatch on rank {r}: got (entries={}, bf16={}, fp32={}), expected ({expected_entries}, {expected_bf16}, {expected_fp32})",
+                "DDP bucket layout mismatch on rank {r}: got (entries={}, bf16={}, fp32={}, int8={}, scales={}), expected ({expected_entries}, {expected_bf16}, {expected_fp32}, {expected_int8}, {expected_int8_scales})",
                 b.entries.len(),
                 b.bf16_buf.len(),
-                b.fp32_buf.len()
+                b.fp32_buf.len(),
+                b.int8_buf.len(),
+                b.int8_scales.len(),
             );
         }
     }
@@ -1113,6 +1413,24 @@ fn reduce_bucket_slot_in_place(
         }
         if expected_fp32 > 0 {
             avg_two_fp32_exact_in_place(&mut b0.fp32_buf, &mut b1.fp32_buf, reduce_threads);
+        }
+        if expected_int8 > 0 {
+            let mut reduced = vec![0.0f32; expected_int8];
+            for entry in &b0.entries {
+                if entry.wire_kind == BucketWireKind::Int8 && entry.len > 0 {
+                    let s0 = b0.int8_scales[entry.scale_idx];
+                    let s1 = b1.int8_scales[entry.scale_idx];
+                    let range = entry.offset..entry.offset + entry.len;
+                    let q0 = &b0.int8_buf[range.clone()];
+                    let q1 = &b1.int8_buf[range.clone()];
+                    let avg = avg_two_int8_to_fp32(q0, s0, q1, s1, reduce_threads);
+                    reduced[range].copy_from_slice(&avg);
+                }
+            }
+            b0.int8_buf.clear();
+            b1.int8_buf.clear();
+            b1.int8_reduced_f32 = reduced.clone();
+            b0.int8_reduced_f32 = reduced;
         }
         slot.outputs[0] = Some(b0);
         slot.outputs[1] = Some(b1);
@@ -1155,6 +1473,36 @@ fn reduce_bucket_slot_in_place(
             for (dst, &sum) in b.fp32_buf.iter_mut().zip(slot.scratch_f64.iter()) {
                 *dst = (sum * inv_w) as f32;
             }
+        }
+    }
+
+    if expected_int8 > 0 {
+        slot.scratch_f32.clear();
+        slot.scratch_f32.resize(expected_int8, 0.0f32);
+        let entries_snapshot = buckets[0].entries.clone();
+        for b in &buckets {
+            for entry in &entries_snapshot {
+                if entry.wire_kind == BucketWireKind::Int8 && entry.len > 0 {
+                    let s = b.int8_scales[entry.scale_idx];
+                    let range = entry.offset..entry.offset + entry.len;
+                    for (acc, &qv) in slot.scratch_f32[range.clone()]
+                        .iter_mut()
+                        .zip(b.int8_buf[range].iter())
+                    {
+                        *acc += (qv as f32) * s;
+                    }
+                }
+            }
+        }
+        let inv_w = 1.0f32 / (world_size as f32);
+        let reduced: Vec<f32> = slot.scratch_f32.iter().map(|&sum| sum * inv_w).collect();
+        for (idx, b) in buckets.iter_mut().enumerate() {
+            b.int8_buf.clear();
+            if idx + 1 == world_size {
+                b.int8_reduced_f32 = reduced;
+                break;
+            }
+            b.int8_reduced_f32 = reduced.clone();
         }
     }
 
@@ -1243,19 +1591,30 @@ fn upload_reduced_bucket_to_device(
         if entry.len == 0 {
             continue;
         }
-        let tensor_1d = if entry.is_bf16 {
-            let slice = bucket.bf16_buf[entry.offset..entry.offset + entry.len].to_vec();
-            Tensor::<1>::from_data(
-                TensorData::new(slice, [entry.len]),
-                (inner_device, DType::BF16),
-            )
-            .cast(FloatDType::F32)
-        } else {
-            let slice = bucket.fp32_buf[entry.offset..entry.offset + entry.len].to_vec();
-            Tensor::<1>::from_data(
-                TensorData::new(slice, [entry.len]),
-                (inner_device, DType::F32),
-            )
+        let tensor_1d = match entry.wire_kind {
+            BucketWireKind::Bf16 => {
+                let slice = bucket.bf16_buf[entry.offset..entry.offset + entry.len].to_vec();
+                Tensor::<1>::from_data(
+                    TensorData::new(slice, [entry.len]),
+                    (inner_device, DType::BF16),
+                )
+                .cast(FloatDType::F32)
+            }
+            BucketWireKind::Fp32 => {
+                let slice = bucket.fp32_buf[entry.offset..entry.offset + entry.len].to_vec();
+                Tensor::<1>::from_data(
+                    TensorData::new(slice, [entry.len]),
+                    (inner_device, DType::F32),
+                )
+            }
+            BucketWireKind::Int8 => {
+                let slice =
+                    bucket.int8_reduced_f32[entry.offset..entry.offset + entry.len].to_vec();
+                Tensor::<1>::from_data(
+                    TensorData::new(slice, [entry.len]),
+                    (inner_device, DType::F32),
+                )
+            }
         };
         out_map.insert(entry.id, tensor_1d);
     }
@@ -1272,11 +1631,14 @@ fn sync_gradients_bucketed_overlap(
     inner_device: &Device,
     bf16_sync: bool,
     bf16_min_elems: usize,
+    int8_sync: bool,
+    int8_min_elems: usize,
+    int8_ef: &mut DdpInt8ErrorFeedback,
     bucket_cap_bytes: usize,
 ) -> Result<(GradientsParams, f64)> {
     struct ExtractFlatGradsVisitor {
         local_grads: GradientsParams,
-        items: Vec<(ParamId, usize, Option<Tensor<1>>)>,
+        items: Vec<(ParamId, usize, usize, Option<Tensor<1>>)>,
     }
 
     impl ModuleVisitor for ExtractFlatGradsVisitor {
@@ -1290,7 +1652,7 @@ fn sync_gradients_bucketed_overlap(
                 .local_grads
                 .remove::<D>(param.id)
                 .map(|g| g.reshape([numel]));
-            self.items.push((param.id, numel, flat));
+            self.items.push((param.id, D, numel, flat));
         }
     }
 
@@ -1327,19 +1689,52 @@ fn sync_gradients_bucketed_overlap(
     let mut cur_bucket = GradBucket::new();
     let mut in_flight = 0usize;
 
-    for (id, numel, flat_opt) in extractor.items {
+    for (id, param_rank, numel, flat_opt) in extractor.items {
         let Some(grad_1d) = flat_opt else {
             cur_bucket.entries.push(BucketParamMeta {
                 id,
                 offset: 0,
                 len: 0,
-                is_bf16: false,
+                wire_kind: BucketWireKind::Fp32,
+                scale_idx: 0,
             });
             continue;
         };
 
-        let use_bf16_wire = bf16_sync && numel > bf16_min_elems;
-        if use_bf16_wire {
+        let use_int8_wire = int8_sync && param_rank >= 2 && numel > int8_min_elems;
+        let use_bf16_wire = !use_int8_wire && bf16_sync && numel > bf16_min_elems;
+        if use_int8_wire {
+            let f32_t = if grad_1d.dtype() == DType::F32 {
+                grad_1d
+            } else {
+                grad_1d.cast(FloatDType::F32)
+            };
+            let data = f32_t.try_into_data().map_err(|e| {
+                let err = anyhow::anyhow!(
+                    "rank {rank} failed reading FP32 gradient for INT8+EF param {id:?}: {e:?}"
+                );
+                bucket_bus.abort(err.to_string());
+                err
+            })?;
+            let slice = data.as_slice::<f32>().map_err(|e| {
+                let err = anyhow::anyhow!("rank {rank} FP32 slice error for INT8+EF {id:?}: {e:?}");
+                bucket_bus.abort(err.to_string());
+                err
+            })?;
+            let (q, scale) = int8_ef.compress_param(id, slice);
+            let offset = cur_bucket.int8_buf.len();
+            let scale_idx = cur_bucket.int8_scales.len();
+            let q_len = q.len();
+            cur_bucket.int8_buf.extend_from_slice(&q);
+            cur_bucket.int8_scales.push(scale);
+            cur_bucket.entries.push(BucketParamMeta {
+                id,
+                offset,
+                len: q_len,
+                wire_kind: BucketWireKind::Int8,
+                scale_idx,
+            });
+        } else if use_bf16_wire {
             let data = grad_1d.cast(FloatDType::BF16).try_into_data().map_err(|e| {
                 let err = anyhow::anyhow!(
                     "rank {rank} failed reading BF16 gradient for param {id:?}: {e:?}"
@@ -1358,7 +1753,8 @@ fn sync_gradients_bucketed_overlap(
                 id,
                 offset,
                 len: slice.len(),
-                is_bf16: true,
+                wire_kind: BucketWireKind::Bf16,
+                scale_idx: 0,
             });
         } else {
             let f32_t = if grad_1d.dtype() == DType::F32 {
@@ -1384,7 +1780,8 @@ fn sync_gradients_bucketed_overlap(
                 id,
                 offset,
                 len: slice.len(),
-                is_bf16: false,
+                wire_kind: BucketWireKind::Fp32,
+                scale_idx: 0,
             });
         }
 
@@ -1454,6 +1851,16 @@ pub struct DdpFastOptions {
     pub ce_chunk_tokens: usize,
     /// Collect per-step stage timings for `--profile-train`.
     pub profile_train: bool,
+    /// Enable symmetric INT8 gradient compression with per-rank Error-Feedback (`--ddp-int8-sync`).
+    pub int8_sync: bool,
+    /// Enable Host-RAM optimizer state offload (`--optim-cpu-offload`).
+    pub optim_cpu_offload: bool,
+    /// Enable BF16 + Stochastic Rounding master weights for 2D linear parameters (`--master-bf16-sr`).
+    pub master_bf16_sr: bool,
+    /// Enable Muon Newton-Schulz orthogonalization on 2D hidden linear weights (`--optim-muon`).
+    pub optim_muon: bool,
+    /// Enable ternary sign flip-rate LR dampening threshold (`--flip-dampen-thresh`, `0.0` disables).
+    pub flip_dampen_thresh: f32,
 }
 
 impl Default for DdpFastOptions {
@@ -1465,6 +1872,11 @@ impl Default for DdpFastOptions {
             optim_8bit: false,
             ce_chunk_tokens: 1024,
             profile_train: false,
+            int8_sync: false,
+            optim_cpu_offload: false,
+            master_bf16_sr: false,
+            optim_muon: false,
+            flip_dampen_thresh: 0.0,
         }
     }
 }
@@ -1503,6 +1915,8 @@ pub struct DdpInitInfo {
     pub ddp_bf16_sync: bool,
     /// True if `--ddp-bf16-sync` was requested but a device lacked `DType::BF16` support.
     pub ddp_bf16_sync_fallback: bool,
+    /// Whether symmetric INT8 + Error-Feedback wire compression (`--ddp-int8-sync`) is active.
+    pub ddp_int8_sync: bool,
     /// Whether bucketed overlap All-Reduce (`--ddp-overlap`) is active.
     pub ddp_overlap: bool,
 }
@@ -1661,12 +2075,15 @@ impl DdpEngine {
             );
         }
 
-        // All ranks must agree on wire dtype: enable BF16 wire only when every device supports it.
+        // All ranks must agree on wire dtype: INT8+EF takes priority over BF16 wire;
+        // otherwise enable BF16 wire only when every device supports it.
         let all_devices_support_bf16 = explicit_devices
             .iter()
             .all(|(dev, _)| dev.supports_dtype(FloatDType::BF16));
-        let effective_bf16_sync = ddp_bf16_sync && all_devices_support_bf16;
-        let bf16_sync_fallback = ddp_bf16_sync && !all_devices_support_bf16;
+        let effective_bf16_sync =
+            !fast_opts.int8_sync && ddp_bf16_sync && all_devices_support_bf16;
+        let bf16_sync_fallback =
+            !fast_opts.int8_sync && ddp_bf16_sync && !all_devices_support_bf16;
 
         let bus = AllReduceBus::new(world_size);
         let bucket_bus = fast_opts
@@ -2208,6 +2625,7 @@ fn run_worker_thread(
                 migrated_anchored_decay,
                 ddp_bf16_sync,
                 ddp_bf16_sync_fallback,
+                ddp_int8_sync: fast_opts.int8_sync,
                 ddp_overlap: fast_opts.ddp_overlap,
             })
         } else {
@@ -2254,7 +2672,12 @@ fn run_worker_thread(
         None => None,
     };
 
-    let use_fast_optim = fast_opts.train_fast || fast_opts.optim_8bit;
+    let use_fast_optim = fast_opts.train_fast
+        || fast_opts.optim_8bit
+        || fast_opts.optim_cpu_offload
+        || fast_opts.master_bf16_sr
+        || fast_opts.optim_muon
+        || fast_opts.flip_dampen_thresh > 0.0;
     let mut fast_optim: Option<FastAdamWOptimizer> = use_fast_optim.then(|| {
         let mode = if fast_opts.optim_8bit {
             FastOptimMode::Blockwise8Bit
@@ -2265,6 +2688,10 @@ fn run_worker_thread(
             .with_weight_decay(weight_decay)
             .with_grad_clip(grad_clip)
             .with_anchored_decay(model.config().anchored_decay)
+            .with_cpu_offload(fast_opts.optim_cpu_offload)
+            .with_master_bf16_sr(fast_opts.master_bf16_sr)
+            .with_muon(fast_opts.optim_muon)
+            .with_flip_dampen_thresh(fast_opts.flip_dampen_thresh)
             .init()
     });
 
@@ -2277,6 +2704,7 @@ fn run_worker_thread(
     let mut grad_accumulator = GradientsAccumulator::<SpikingRwkv>::new();
     let mut gen_counter = 0u64;
     let mut bucket_gen_counter = 0u64;
+    let mut int8_ef = DdpInt8ErrorFeedback::new();
     let mut fast_weight_cache = snn_model::train_fast_ctx::StepWeightCache::new();
     let mut fast_metrics_acc = snn_model::train_fast_ctx::DeviceMetricsAccumulator::new();
     let mut last_synced_metrics = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -2413,6 +2841,9 @@ fn run_worker_thread(
                                 &eval_device,
                                 ddp_bf16_sync,
                                 DDP_BF16_SYNC_MIN_ELEMS,
+                                fast_opts.int8_sync,
+                                DDP_INT8_SYNC_MIN_ELEMS,
+                                &mut int8_ef,
                                 fast_opts.overlap_bucket_bytes,
                             )?
                         } else {
@@ -2425,6 +2856,9 @@ fn run_worker_thread(
                                 &eval_device,
                                 ddp_bf16_sync,
                                 DDP_BF16_SYNC_MIN_ELEMS,
+                                fast_opts.int8_sync,
+                                DDP_INT8_SYNC_MIN_ELEMS,
+                                &mut int8_ef,
                             )?
                         };
                         timings.ddp_sync_ms = sync_ms;
@@ -2641,6 +3075,9 @@ fn run_worker_thread(
                             &eval_device,
                             ddp_bf16_sync,
                             DDP_BF16_SYNC_MIN_ELEMS,
+                            fast_opts.int8_sync,
+                            DDP_INT8_SYNC_MIN_ELEMS,
+                            &mut int8_ef,
                             fast_opts.overlap_bucket_bytes,
                         )?
                     } else {
@@ -2653,6 +3090,9 @@ fn run_worker_thread(
                             &eval_device,
                             ddp_bf16_sync,
                             DDP_BF16_SYNC_MIN_ELEMS,
+                            fast_opts.int8_sync,
+                            DDP_INT8_SYNC_MIN_ELEMS,
+                            &mut int8_ef,
                         )?
                     };
                     timings.ddp_sync_ms = sync_ms;
@@ -2798,19 +3238,58 @@ fn run_worker_thread(
 /// Executes Multi-GPU Synchronous DDP training from parsed [`CliArgs`] across `device_ids`
 /// (called by `run_train` when `--devices` specifies `>= 2` GPUs).
 pub fn run_train_ddp(args: &CliArgs, device_ids: &[usize]) -> Result<TrainSummary> {
+    let fast_opts = DdpFastOptions {
+        ddp_overlap: args.ddp_overlap,
+        overlap_bucket_bytes: DEFAULT_DDP_OVERLAP_BUCKET_BYTES,
+        train_fast: args.train_fast,
+        optim_8bit: args.optim_8bit,
+        ce_chunk_tokens: args.ce_chunk_tokens,
+        profile_train: args.profile_train,
+        ..DdpFastOptions::default()
+    };
+    run_train_ddp_with_options(args, device_ids, fast_opts)
+}
+
+/// Executes Multi-GPU Synchronous DDP training with explicit [`DdpFastOptions`]
+/// (e.g. `--ddp-int8-sync`, `--optim-cpu-offload`, `--master-bf16-sr`, `--optim-muon`,
+/// `--flip-dampen-thresh`).
+pub fn run_train_ddp_with_options(
+    args: &CliArgs,
+    device_ids: &[usize],
+    fast_opts: DdpFastOptions,
+) -> Result<TrainSummary> {
     let explicit_devices: Vec<(Device, &'static str)> = device_ids
         .iter()
         .map(|&dev_id| select_inference_device_at(dev_id))
         .collect();
-    run_train_ddp_on_devices(args, device_ids, explicit_devices)
+    run_train_ddp_on_devices_with_options(args, device_ids, explicit_devices, fast_opts)
 }
 
 /// Internal entrypoint allowing tests to pass explicit Burn [`Device`] targets (e.g., 2 replicas
 /// on `Device::flex()` or 2 replicas on `Device::cuda(0)` on a single-GPU machine).
+#[cfg(test)]
 pub(crate) fn run_train_ddp_on_devices(
     args: &CliArgs,
     device_ids: &[usize],
     explicit_devices: Vec<(Device, &'static str)>,
+) -> Result<TrainSummary> {
+    let fast_opts = DdpFastOptions {
+        ddp_overlap: args.ddp_overlap,
+        overlap_bucket_bytes: DEFAULT_DDP_OVERLAP_BUCKET_BYTES,
+        train_fast: args.train_fast,
+        optim_8bit: args.optim_8bit,
+        ce_chunk_tokens: args.ce_chunk_tokens,
+        profile_train: args.profile_train,
+        ..DdpFastOptions::default()
+    };
+    run_train_ddp_on_devices_with_options(args, device_ids, explicit_devices, fast_opts)
+}
+
+pub(crate) fn run_train_ddp_on_devices_with_options(
+    args: &CliArgs,
+    device_ids: &[usize],
+    explicit_devices: Vec<(Device, &'static str)>,
+    fast_opts: DdpFastOptions,
 ) -> Result<TrainSummary> {
     let world_size = explicit_devices.len();
     if world_size < 2 {
@@ -3045,14 +3524,6 @@ pub(crate) fn run_train_ddp_on_devices(
     if args.ce_chunk_tokens == 0 {
         bail!("--ce-chunk-tokens must be >= 1");
     }
-    let fast_opts = DdpFastOptions {
-        ddp_overlap: args.ddp_overlap,
-        overlap_bucket_bytes: DEFAULT_DDP_OVERLAP_BUCKET_BYTES,
-        train_fast: args.train_fast,
-        optim_8bit: args.optim_8bit,
-        ce_chunk_tokens: args.ce_chunk_tokens,
-        profile_train: args.profile_train,
-    };
 
     let mut engine = DdpEngine::spawn_with_options(
         device_ids,
@@ -3116,7 +3587,9 @@ pub(crate) fn run_train_ddp_on_devices(
         world_size,
         global_eff_batch,
     );
-    let ddp_sync_label = if init_info.ddp_bf16_sync {
+    let ddp_sync_label = if init_info.ddp_int8_sync {
+        format!("int8-ef(>{DDP_INT8_SYNC_MIN_ELEMS})+fp32(<={DDP_INT8_SYNC_MIN_ELEMS})")
+    } else if init_info.ddp_bf16_sync {
         format!("bf16(>{DDP_BF16_SYNC_MIN_ELEMS})+fp32(<={DDP_BF16_SYNC_MIN_ELEMS})")
     } else {
         "fp32".to_string()
@@ -4347,6 +4820,7 @@ mod tests {
                 optim_8bit,
                 ce_chunk_tokens: 7,
                 profile_train: true,
+                ..DdpFastOptions::default()
             };
             let mut engine = DdpEngine::spawn_with_options(
                 &[0, 1],
@@ -4621,5 +5095,440 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ddp_int8_sync_roundtrip_wire_halving_and_10step_error_feedback_convergence() {
+        let n = DDP_INT8_SYNC_MIN_ELEMS + 256; // 4352 > 4096
+
+        // Construct a realistic heavy-tailed gradient (one large outlier + small signal entries
+        // below 0.5 * scale) where naive INT8 without Error-Feedback drops small entries to 0!
+        let mut base_grad = vec![0.0f32; n];
+        base_grad[0] = 1.0f32; // forces scale = 1.0 / 127 ~= 0.007874
+        for (i, v) in base_grad.iter_mut().enumerate().skip(1) {
+            // Magnitudes in [-0.003, +0.003]: strictly < 0.5 * scale, so naive INT8 rounds them to 0!
+            let sign = if i % 2 == 0 { 1.0f32 } else { -1.0f32 };
+            *v = sign * (0.0008f32 + ((i % 23) as f32) * 0.0001f32);
+        }
+
+        // (a) Single-step round-trip & wire byte halving vs BF16 (and 4x vs FP32).
+        let mut ef_single = DdpInt8ErrorFeedback::new();
+        let pid = ParamId::new();
+        let (q, scale) = ef_single.compress_param(pid, &base_grad);
+        assert_eq!(q.len(), n);
+        assert!(scale > 0.0 && scale.is_finite());
+        let wire_int8 = GradWire::Int8(Int8GradWire {
+            q: q.clone(),
+            scale,
+            shape: vec![64, n / 64],
+        });
+        let bf16_bytes = n * 2;
+        let fp32_bytes = n * 4;
+        assert_eq!(wire_int8.wire_bytes(), n + 4);
+        assert!(
+            wire_int8.wire_bytes() < bf16_bytes / 2 + 16,
+            "INT8 wire bytes ({}) must be ~half of BF16 ({bf16_bytes})",
+            wire_int8.wire_bytes()
+        );
+        assert!(
+            wire_int8.wire_bytes() * 3 < fp32_bytes,
+            "INT8 wire bytes ({}) must be ~1/4 of FP32 ({fp32_bytes})",
+            wire_int8.wire_bytes()
+        );
+        let deq = dequantize_grad_int8(&q, scale);
+        let resid = ef_single.residual(&pid).expect("residual must be tracked");
+        for i in 0..n {
+            // Exact conservation: deq[i] + residual[i] == base_grad[i]
+            assert!(
+                ((deq[i] + resid[i]) - base_grad[i]).abs() < 1e-6,
+                "single-step EF conservation failed at {i}: deq={} resid={} g={}",
+                deq[i],
+                resid[i],
+                base_grad[i]
+            );
+        }
+
+        // (b) 10-step cumulative gradient sum with Error-Feedback vs without Error-Feedback
+        //     (tested across a 2-rank AllReduceBus!).
+        let bus = AllReduceBus::new(2);
+        let mut ef_r0 = DdpInt8ErrorFeedback::new();
+        let mut ef_r1 = DdpInt8ErrorFeedback::new();
+        let pid_r0 = ParamId::new();
+        let pid_r1 = ParamId::new();
+
+        let mut exact_cum = vec![0.0f32; n];
+        let mut ef_cum = vec![0.0f32; n];
+        let mut no_ef_cum = vec![0.0f32; n];
+
+        for step in 0..10u64 {
+            // Slightly different per-rank gradients every step
+            let g0: Vec<f32> = base_grad
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| if i == 0 { v } else { v * (1.0 + 0.02 * (step as f32)) })
+                .collect();
+            let g1: Vec<f32> = base_grad
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| if i == 0 { v * 0.95 } else { v * (0.9 + 0.02 * (step as f32)) })
+                .collect();
+
+            for i in 0..n {
+                exact_cum[i] += 0.5 * (g0[i] + g1[i]);
+            }
+
+            // Without Error-Feedback: fresh zero residual every step
+            let mut tmp0 = Vec::new();
+            let mut tmp1 = Vec::new();
+            let (nq0, ns0) = quantize_grad_int8_with_ef(&g0, &mut tmp0);
+            let (nq1, ns1) = quantize_grad_int8_with_ef(&g1, &mut tmp1);
+            for i in 0..n {
+                no_ef_cum[i] += 0.5 * ((nq0[i] as f32) * ns0 + (nq1[i] as f32) * ns1);
+            }
+
+            // With persistent per-rank Error-Feedback across 2-rank AllReduceBus
+            let (q0, s0) = ef_r0.compress_param(pid_r0, &g0);
+            let (q1, s1) = ef_r1.compress_param(pid_r1, &g1);
+            let w0 = GradWire::Int8(Int8GradWire {
+                q: q0,
+                scale: s0,
+                shape: vec![n],
+            });
+            let w1 = GradWire::Int8(Int8GradWire {
+                q: q1,
+                scale: s1,
+                shape: vec![n],
+            });
+            let (out0, out1) = thread::scope(|scope| {
+                let b0 = Arc::clone(&bus);
+                let b1 = Arc::clone(&bus);
+                let h0 = scope.spawn(move || b0.all_reduce_param(0, step, Some(w0)));
+                let h1 = scope.spawn(move || b1.all_reduce_param(1, step, Some(w1)));
+                (
+                    h0.join().unwrap().unwrap().unwrap(),
+                    h1.join().unwrap().unwrap().unwrap(),
+                )
+            });
+            let (GradWire::Fp32(d0), GradWire::Fp32(d1)) = (out0, out1) else {
+                panic!("expected reduced FP32 output from INT8 AllReduceBus");
+            };
+            let s0_out = d0.as_slice::<f32>().unwrap();
+            let s1_out = d1.as_slice::<f32>().unwrap();
+            assert_eq!(s0_out, s1_out, "rank 0 and rank 1 reduced INT8+EF outputs must be bit-identical");
+            for i in 0..n {
+                ef_cum[i] += s0_out[i];
+            }
+        }
+
+        let max_err_ef = exact_cum
+            .iter()
+            .zip(ef_cum.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_err_no_ef = exact_cum
+            .iter()
+            .zip(no_ef_cum.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+
+        assert!(
+            max_err_ef < max_err_no_ef * 0.25,
+            "10-step cumulative error with EF ({max_err_ef:.6}) must be strictly smaller than without EF ({max_err_no_ef:.6})"
+        );
+        // Bounded by a single quantization half-step (~0.5 * 1.0/127 ~= 0.004)
+        assert!(
+            max_err_ef < 0.005,
+            "10-step cumulative error with EF ({max_err_ef:.6}) must stay bounded by <= 0.5*scale"
+        );
+    }
+
+    #[test]
+    fn ddp_int8_sync_small_and_1d_stay_exact_fp32_and_e2e_overlap_parity() {
+        let (base_device, backend_name) = select_inference_device_at(0);
+
+        // (c) Verify small/1D params (numel <= 4096) and 1D params (> 4096) bypass INT8+EF
+        //     and remain exact FP32 + FP64 deterministic averaging (0 ULP diff).
+        {
+            let cfg_small_large = SpikingRwkvConfig::new(64, 96, 1)
+                .with_ffn_mult(2)
+                .with_lif(LifConfig::default().with_max_spike_level(2))
+                .with_bitlinear_all(true)
+                .with_dynamic_decay(true)
+                .with_decay_lora_rank(16)
+                .with_anchored_decay(true);
+            let dev = base_device.clone().autodiff();
+            dev.seed(301);
+            let model = cfg_small_large.init(&dev);
+
+            // Build exact deterministic synthetic gradients for every trainable parameter on rank 0 & rank 1.
+            struct SynthGrads {
+                g0: GradientsParams,
+                g1: GradientsParams,
+                small_expected: HashMap<ParamId, Vec<f32>>,
+                large_ids: Vec<ParamId>,
+            }
+            impl ModuleVisitor for SynthGrads {
+                fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+                    if !param.is_require_grad() {
+                        return;
+                    }
+                    let val = param.val().inner();
+                    let dims = val.dims();
+                    let n = val.shape().num_elements();
+                    let dev = val.device();
+                    let v0: Vec<f32> = (0..n).map(|i| 1.0 + (i as f32) * 1.13e-6).collect();
+                    let v1: Vec<f32> = (0..n).map(|i| 1.0 + (i as f32) * 1.79e-6).collect();
+                    if D == 1 || n <= DDP_INT8_SYNC_MIN_ELEMS {
+                        let exp: Vec<f32> = v0
+                            .iter()
+                            .zip(v1.iter())
+                            .map(|(&a, &b)| (((a as f64) + (b as f64)) * 0.5f64) as f32)
+                            .collect();
+                        self.small_expected.insert(param.id, exp);
+                    } else {
+                        self.large_ids.push(param.id);
+                    }
+                    self.g0.register::<D>(
+                        param.id,
+                        Tensor::<D>::from_data(TensorData::new(v0, dims), &dev),
+                    );
+                    self.g1.register::<D>(
+                        param.id,
+                        Tensor::<D>::from_data(TensorData::new(v1, dims), &dev),
+                    );
+                }
+            }
+            let mut synth = SynthGrads {
+                g0: GradientsParams::new(),
+                g1: GradientsParams::new(),
+                small_expected: HashMap::new(),
+                large_ids: Vec::new(),
+            };
+            model.visit(&mut synth);
+            assert!(!synth.small_expected.is_empty());
+            assert!(!synth.large_ids.is_empty());
+
+            let bus = AllReduceBus::new(2);
+            let model0 = model.clone();
+            let model1 = model.clone();
+            let dev0 = base_device.clone();
+            let dev1 = base_device.clone();
+            let g0 = synth.g0;
+            let g1 = synth.g1;
+
+            let ((avg0, ef0), (_avg1, _ef1)) = thread::scope(|scope| {
+                let b0 = Arc::clone(&bus);
+                let b1 = Arc::clone(&bus);
+                let h0 = scope.spawn(move || {
+                    let mut gc = 0u64;
+                    let mut ef = DdpInt8ErrorFeedback::new();
+                    let (avg, _) = sync_gradients_streaming(
+                        0,
+                        &b0,
+                        &mut gc,
+                        &model0,
+                        g0,
+                        &dev0,
+                        false,
+                        DDP_BF16_SYNC_MIN_ELEMS,
+                        true,
+                        DDP_INT8_SYNC_MIN_ELEMS,
+                        &mut ef,
+                    )
+                    .unwrap();
+                    (avg, ef)
+                });
+                let h1 = scope.spawn(move || {
+                    let mut gc = 0u64;
+                    let mut ef = DdpInt8ErrorFeedback::new();
+                    let (avg, _) = sync_gradients_streaming(
+                        1,
+                        &b1,
+                        &mut gc,
+                        &model1,
+                        g1,
+                        &dev1,
+                        false,
+                        DDP_BF16_SYNC_MIN_ELEMS,
+                        true,
+                        DDP_INT8_SYNC_MIN_ELEMS,
+                        &mut ef,
+                    )
+                    .unwrap();
+                    (avg, ef)
+                });
+                (h0.join().unwrap(), h1.join().unwrap())
+            });
+
+            // Every large 2D param (> 4096) got compressed via INT8+EF; every small/1D param did NOT
+            // and matches exact FP64->FP32 average bit-for-bit!
+            for lid in &synth.large_ids {
+                assert!(
+                    ef0.residual(lid).is_some(),
+                    "large 2D param {lid:?} must have an INT8 Error-Feedback residual"
+                );
+            }
+            struct VerifyExactSmall {
+                avg: GradientsParams,
+                small_expected: HashMap<ParamId, Vec<f32>>,
+                ef: DdpInt8ErrorFeedback,
+            }
+            impl ModuleVisitor for VerifyExactSmall {
+                fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+                    if let Some(exp) = self.small_expected.get(&param.id) {
+                        assert!(
+                            self.ef.residual(&param.id).is_none(),
+                            "small/1D param {:?} (rank={D}, len={}) must NOT use INT8 compression",
+                            param.id,
+                            exp.len()
+                        );
+                        let got = self
+                            .avg
+                            .remove::<D>(param.id)
+                            .expect("small/1D param avg grad present")
+                            .into_data()
+                            .try_to_vec::<f32>()
+                            .unwrap();
+                        assert_eq!(
+                            got.as_slice(),
+                            exp.as_slice(),
+                            "small/1D param {:?} must stay exact FP32 + FP64 deterministic average",
+                            param.id
+                        );
+                    }
+                }
+            }
+            let mut verifier = VerifyExactSmall {
+                avg: avg0,
+                small_expected: synth.small_expected,
+                ef: ef0,
+            };
+            model.visit(&mut verifier);
+        }
+
+        // (d) End-to-end 2-rank DdpEngine with `int8_sync: true`:
+        //     streaming vs `--ddp-overlap` must produce bit-identical weights and finite decreasing loss.
+        {
+            let model_cfg = SpikingRwkvConfig::new(64, 96, 1)
+                .with_ffn_mult(2)
+                .with_lif(LifConfig::default().with_max_spike_level(2))
+                .with_bitlinear_all(true)
+                .with_dynamic_decay(true)
+                .with_decay_lora_rank(16)
+                .with_anchored_decay(true);
+
+            let seed = 2041u64;
+            let lr = 3e-3f64;
+            base_device.seed(seed);
+            let init_dev = base_device.clone().autodiff();
+            init_dev.seed(seed);
+            let init_model = model_cfg.init(&init_dev);
+            let mut init_store = SafetensorsStore::from_bytes(None);
+            init_model
+                .valid()
+                .save_into(&mut init_store)
+                .expect("serialize init weights");
+            let init_bytes = Arc::new(init_store.get_bytes().expect("read init bytes"));
+
+            let mut data_rng = StdRng::seed_from_u64(seed + 11);
+            let mut step_batches = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let mut mk = || {
+                    let mut inputs = Vec::with_capacity(16);
+                    let mut targets = Vec::with_capacity(16);
+                    for _ in 0..16 {
+                        inputs.push(data_rng.random_range(0..model_cfg.vocab_size as i64));
+                        targets.push(data_rng.random_range(0..model_cfg.vocab_size as i64));
+                    }
+                    MicroBatch::Lm {
+                        batch_size: 2,
+                        seq_len: 8,
+                        inputs,
+                        targets,
+                    }
+                };
+                step_batches.push((mk(), mk()));
+            }
+
+            let stream_opts = DdpFastOptions {
+                int8_sync: true,
+                ..DdpFastOptions::default()
+            };
+            let mut stream_eng = DdpEngine::spawn_with_options(
+                &[0, 1],
+                vec![
+                    (base_device.clone(), backend_name),
+                    (base_device.clone(), backend_name),
+                ],
+                model_cfg.clone(),
+                DdpInitWeights::SafetensorsBytes(Arc::clone(&init_bytes)),
+                seed,
+                0.01,
+                1.0,
+                true,
+                stream_opts,
+                None,
+                None,
+                None,
+            )
+            .expect("spawn streaming INT8+EF DdpEngine");
+            assert!(stream_eng.init_info().ddp_int8_sync);
+            assert!(!stream_eng.init_info().ddp_bf16_sync);
+
+            for (b0, b1) in &step_batches {
+                let stats = stream_eng
+                    .step(vec![vec![b0.clone()], vec![b1.clone()]], lr, None)
+                    .expect("streaming INT8+EF DDP step");
+                assert!(stats.train_loss.is_finite());
+            }
+            let sr0 = stream_eng.extract_rank_params(0).unwrap();
+            let sr1 = stream_eng.extract_rank_params(1).unwrap();
+            stream_eng.shutdown().unwrap();
+            assert_eq!(max_param_diff(&sr0, &sr1), 0.0);
+
+            let overlap_opts = DdpFastOptions {
+                ddp_overlap: true,
+                overlap_bucket_bytes: 2048,
+                int8_sync: true,
+                ..DdpFastOptions::default()
+            };
+            let mut overlap_eng = DdpEngine::spawn_with_options(
+                &[0, 1],
+                vec![
+                    (base_device.clone(), backend_name),
+                    (base_device, backend_name),
+                ],
+                model_cfg,
+                DdpInitWeights::SafetensorsBytes(init_bytes),
+                seed,
+                0.01,
+                1.0,
+                true,
+                overlap_opts,
+                None,
+                None,
+                None,
+            )
+            .expect("spawn overlap INT8+EF DdpEngine");
+            assert!(overlap_eng.init_info().ddp_int8_sync);
+            assert!(overlap_eng.init_info().ddp_overlap);
+
+            for (b0, b1) in step_batches {
+                let stats = overlap_eng
+                    .step(vec![vec![b0], vec![b1]], lr, None)
+                    .expect("overlap INT8+EF DDP step");
+                assert!(stats.train_loss.is_finite());
+            }
+            let or0 = overlap_eng.extract_rank_params(0).unwrap();
+            let or1 = overlap_eng.extract_rank_params(1).unwrap();
+            overlap_eng.shutdown().unwrap();
+
+            assert_eq!(max_param_diff(&or0, &or1), 0.0);
+            assert_eq!(
+                max_param_diff(&or0, &sr0),
+                0.0,
+                "Bucketed --ddp-overlap + --ddp-int8-sync must be bit-identical to streaming --ddp-int8-sync"
+            );
+        }
     }
 }

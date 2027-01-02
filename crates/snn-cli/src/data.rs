@@ -979,6 +979,43 @@ impl TokenStorage {
             Self::U32(v) => TokenSlice::U32(v.as_slice()),
         }
     }
+
+    #[inline]
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::U16(v) => v.len().saturating_mul(std::mem::size_of::<u16>()),
+            Self::U32(v) => v.len().saturating_mul(std::mem::size_of::<u32>()),
+        }
+    }
+
+    /// Eagerly touches one element per 4 KiB OS memory page (plus the final element) so all
+    /// anonymous pages are faulted into physical RAM cleanly without being optimized away.
+    fn touch_pages(&self) -> usize {
+        const PAGE_BYTES: usize = 4096;
+        let mut acc: u64 = 0;
+        match self {
+            Self::U16(v) => {
+                let stride = (PAGE_BYTES / std::mem::size_of::<u16>()).max(1);
+                for idx in (0..v.len()).step_by(stride) {
+                    acc = acc.wrapping_add(u64::from(v[idx]));
+                }
+                if let Some(&last) = v.last() {
+                    acc = acc.wrapping_add(u64::from(last));
+                }
+            }
+            Self::U32(v) => {
+                let stride = (PAGE_BYTES / std::mem::size_of::<u32>()).max(1);
+                for idx in (0..v.len()).step_by(stride) {
+                    acc = acc.wrapping_add(u64::from(v[idx]));
+                }
+                if let Some(&last) = v.last() {
+                    acc = acc.wrapping_add(u64::from(last));
+                }
+            }
+        }
+        std::hint::black_box(acc);
+        self.byte_len()
+    }
 }
 
 /// Borrowed view over compact (`u16`) or full (`u32`) token IDs.
@@ -1268,6 +1305,40 @@ impl TokenDataset {
         };
 
         Ok((dataset, vocab_size))
+    }
+
+    /// Loads a pre-tokenized `.bin` dataset and, when `ram_resident` is `true`, eagerly
+    /// touches every 4 KiB page of both `train` and `val` token buffers into physical RAM
+    /// (`--ram-resident`). Returns `(dataset, vocab_size, loaded_mib)`.
+    pub fn from_bin_file_with_ram_resident(
+        path: &Path,
+        val_ratio: f32,
+        ram_resident: bool,
+    ) -> Result<(Self, usize, f64)> {
+        let (dataset, vocab_size) = Self::from_bin_file(path, val_ratio)?;
+        let loaded_mib = if ram_resident {
+            dataset.preload_ram_resident()
+        } else {
+            (dataset.resident_bytes() as f64) / (1024.0 * 1024.0)
+        };
+        Ok((dataset, vocab_size, loaded_mib))
+    }
+
+    /// Total payload size in bytes currently held in host RAM across `train` and `val`.
+    #[inline]
+    pub fn resident_bytes(&self) -> usize {
+        self.train.byte_len().saturating_add(self.val.byte_len())
+    }
+
+    /// Eagerly touches every 4 KiB OS page of the loaded `train` and `val` token buffers so
+    /// the dataset is faulted into physical RAM prior to the training loop (`--ram-resident`).
+    /// Returns the total MiB preloaded into RAM.
+    pub fn preload_ram_resident(&self) -> f64 {
+        let touched_bytes = self
+            .train
+            .touch_pages()
+            .saturating_add(self.val.touch_pages());
+        (touched_bytes as f64) / (1024.0 * 1024.0)
     }
 
     /// Convenience loader for byte-level datasets using the default 90%/10% split.
@@ -3513,6 +3584,50 @@ mod tests {
             );
         }
         drop(sft_prefetcher);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ram_resident_preload_touches_u16_and_u32_bin_datasets() {
+        let dir = std::env::temp_dir().join(format!(
+            "snn_cli_ram_resident_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let txt_path = dir.join("corpus.txt");
+        let bin_v1 = dir.join("corpus_v1.bin");
+        let bin_v2 = dir.join("corpus_v2.bin");
+        // > 8192 bytes so multiple 4 KiB pages are touched across train & val splits.
+        let text = "Spiking-RWKV BitNet b1.58 zero-stall RAM resident preloading!\n".repeat(400);
+        fs::write(&txt_path, &text).expect("write temp corpus");
+
+        let tok = TextTokenizer::byte();
+        prepare_binary_dataset_with_format(&txt_path, &tok, &bin_v1, BinDatasetFormat::Snnt0001)
+            .expect("prepare SNNT0001");
+        prepare_binary_dataset_with_format(&txt_path, &tok, &bin_v2, BinDatasetFormat::Snnt0002)
+            .expect("prepare SNNT0002");
+
+        let (ds_v1, vocab_v1, mib_v1) =
+            TokenDataset::from_bin_file_with_ram_resident(&bin_v1, 0.1, true)
+                .expect("load SNNT0001 ram-resident");
+        let (ds_v2, vocab_v2, mib_v2) =
+            TokenDataset::from_bin_file_with_ram_resident(&bin_v2, 0.1, true)
+                .expect("load SNNT0002 ram-resident");
+
+        assert_eq!(vocab_v1, 256);
+        assert_eq!(vocab_v2, 256);
+        assert_eq!(ds_v1.total_len(), text.len());
+        assert_eq!(ds_v2.total_len(), text.len());
+        assert_eq!(ds_v1.resident_bytes(), text.len() * 4);
+        assert_eq!(ds_v2.resident_bytes(), text.len() * 2);
+        let expected_v1_mib = (text.len() * 4) as f64 / (1024.0 * 1024.0);
+        let expected_v2_mib = (text.len() * 2) as f64 / (1024.0 * 1024.0);
+        assert!((mib_v1 - expected_v1_mib).abs() < 1e-12);
+        assert!((mib_v2 - expected_v2_mib).abs() < 1e-12);
+        assert!((ds_v2.preload_ram_resident() - expected_v2_mib).abs() < 1e-12);
 
         let _ = fs::remove_dir_all(&dir);
     }

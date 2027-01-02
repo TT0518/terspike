@@ -21,6 +21,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -51,6 +53,10 @@ use snn_model::gpu_fast_engine::{
 use snn_model::presets::{
     FastVramOptions, estimate_memory_with_fast, format_vram_report_with_ddp,
     format_vram_report_with_ddp_and_fast,
+};
+use snn_model::topology::{
+    FFN_CHANNEL_ALIGN, align_up_32, grow_depth, grow_ffn_width, min_ffn_width_for_model,
+    refresh_or_invalidate_step_cache,
 };
 use snn_model::train_fast_ctx::{
     DEFAULT_CE_CHUNK_TOKENS, DeviceMetricsAccumulator, StepWeightCache,
@@ -245,6 +251,12 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false)]
     pub ddp_overlap: bool,
 
+    /// Enable symmetric INT8 gradient wire compression + per-rank Error-Feedback residual during
+    /// Multi-GPU Sync-DDP all-reduce for large 2D weight gradients (`numel > 4096`), cutting PCIe
+    /// wire bytes 2x vs BF16 (4x vs FP32) while keeping 1D/small parameters in exact FP32.
+    #[arg(long, default_value_t = false)]
+    pub ddp_int8_sync: bool,
+
     /// Enable fast training engine (`StepWeightCache` 1x/step quantization, lossless INT8×ternary
     /// forward + lightweight 1-node STE backward, Chunked Fused `Linear + CrossEntropy`,
     /// `DeviceMetricsAccumulator`, `FastAdamWOptimizer`, and Double-Buffered Prefetch DataLoader).
@@ -256,6 +268,27 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false)]
     pub optim_8bit: bool,
 
+    /// Keep `FastAdamWOptimizer` moment states (`m`, `v`) in host RAM instead of GPU VRAM,
+    /// streaming gradients one parameter at a time through CPU AdamW updates (zero persistent
+    /// optimizer VRAM; unblocks 3B training on 16–24 GB GPUs).
+    #[arg(long, default_value_t = false)]
+    pub optim_cpu_offload: bool,
+
+    /// Enable BF16 + Stochastic Rounding master weight updates for 2D linear parameters in
+    /// `FastAdamWOptimizer` (1D/sensitive parameters stay exact FP32; unbiased `E[SR(w')] == w'`).
+    #[arg(long, default_value_t = false)]
+    pub master_bf16_sr: bool,
+
+    /// Enable Muon Newton-Schulz orthogonalization (5-step quintic iteration) on 2D hidden linear
+    /// weights in `FastAdamWOptimizer` (exempts 1D params, embeddings, and `lm_head`).
+    #[arg(long, default_value_t = false)]
+    pub optim_muon: bool,
+
+    /// Ternary weight sign flip-rate dampening threshold (`0.0` disables; e.g. `0.02` dampens any
+    /// layer whose ternary sign flip rate exceeds `2%` by `0.5x` LR for that step and logs `flip_rate`).
+    #[arg(long, default_value_t = 0.0)]
+    pub flip_dampen_thresh: f32,
+
     /// Token chunk size `C` for Chunked Fused `Linear + CrossEntropy` under `--train-fast`
     /// (default `1024`; bounds peak logit VRAM to `C * vocab_size`).
     #[arg(long, default_value_t = DEFAULT_CE_CHUNK_TOKENS)]
@@ -265,6 +298,29 @@ pub struct CliArgs {
     /// `ce_loss_ms`, `backward_ms`, `ddp_sync_ms`, `optim_step_ms`, `tok/s`).
     #[arg(long, default_value_t = false)]
     pub profile_train: bool,
+
+    /// Save checkpoints asynchronously on a single background OS thread (bounded channel capacity 1,
+    /// atomic `.tmp -> rename`, joining before the next save and cleanly flushing on training end /
+    /// Drop) to eliminate disk-I/O training stalls (default `false` for backward compatibility).
+    #[arg(long, default_value_t = false)]
+    pub async_save: bool,
+
+    /// Eagerly touch/fault all loaded dataset token pages into physical host RAM before training
+    /// starts and report resident MiB loaded (eliminates mid-run OS page-fault stalls).
+    #[arg(long, default_value_t = false)]
+    pub ram_resident: bool,
+
+    /// Curriculum sequence-length schedule as comma-separated `<seq_len>:<progress_fraction>`
+    /// stages, e.g. `"256:0.4,512:0.75,1024:1.0"` (`seq_len >= 16`, fractions strictly increasing
+    /// in `(0.0, 1.0]`).
+    #[arg(long)]
+    pub curriculum_seq: Option<String>,
+
+    /// Progressive growing pretraining schedule as comma-separated events, e.g.
+    /// `"step=100:width+64,step=200:depth+1"` or `"100:width:64,200:depth:1"`.
+    /// Uses identity-preserving `grow_ffn_width` / `grow_depth` + optimizer moment migration.
+    #[arg(long)]
+    pub progressive_grow: Option<String>,
 
     /// Training / evaluation batch size (per micro-batch when `--grad-accum > 1`, and
     /// **per-GPU** when `--devices` specifies `>= 2` GPUs, e.g., `--devices 0,1 --batch-size 4 --grad-accum 8`
@@ -440,6 +496,17 @@ pub struct CliArgs {
     /// `--dry-run-vram` without manually editing `config.json`).
     #[arg(long, default_value_t = false, conflicts_with = "grad_checkpoint")]
     pub no_grad_checkpoint: bool,
+
+    /// Selective gradient checkpointing interval `N` (checkpoint layers where `layer_idx % N == 0`).
+    /// `0` falls back to `--grad-checkpoint` boolean behavior; `1` checkpoints every layer;
+    /// `2` checkpoints every 2nd layer (~50% less recompute); `3` checkpoints every 3rd layer.
+    #[arg(long)]
+    pub grad_checkpoint_every: Option<usize>,
+
+    /// Enable sparse spike `dW = S^T @ dY` kernel for `BitLinear` backward under `--train-fast`
+    /// (skips ~91% zero spikes while preserving exact `dX` and FP32 `gamma`).
+    #[arg(long, default_value_t = false)]
+    pub sparse_spike_dw: bool,
 
     /// Enable BF16 Mixed Precision (Autocast) during training/forward passes (shorthand for
     /// `--precision bf16`). Master weights, AdamW moments, LayerNorm, AbsMean/AbsMax scales,
@@ -1145,6 +1212,15 @@ impl CliArgs {
         }
     }
 
+    /// Resolves `--grad-checkpoint-every` for fresh model configs and `--dry-run-vram` (`0` = fallback to `grad_checkpoint`).
+    pub fn resolved_grad_checkpoint_every(&self) -> usize {
+        if self.no_grad_checkpoint {
+            0
+        } else {
+            self.grad_checkpoint_every.unwrap_or(0)
+        }
+    }
+
     /// Builds a validated [`SpikingRwkvConfig`] applying `--preset` defaults and all explicit CLI overrides.
     pub fn build_model_config(
         &self,
@@ -1164,6 +1240,12 @@ impl CliArgs {
         if self.grad_checkpoint && self.no_grad_checkpoint {
             bail!(
                 "--grad-checkpoint and --no-grad-checkpoint are mutually exclusive; specify only one"
+            );
+        }
+        if self.no_grad_checkpoint && self.grad_checkpoint_every.is_some_and(|n| n >= 1) {
+            bail!(
+                "--grad-checkpoint-every {} and --no-grad-checkpoint are mutually exclusive; specify only one",
+                self.grad_checkpoint_every.unwrap_or(0)
             );
         }
         if vocab_size == 0 {
@@ -1200,6 +1282,7 @@ impl CliArgs {
             .with_decay_lora_rank(decay_lora_rank)
             .with_tie_embeddings(self.resolved_tie_embeddings())
             .with_grad_checkpoint(self.resolved_grad_checkpoint())
+            .with_grad_checkpoint_every(self.resolved_grad_checkpoint_every())
             .with_dense_baseline(self.dense_rwkv)
             .with_no_spike_ternary(self.no_spike_ternary)
             .with_anchored_decay(self.resolved_anchored_decay())
@@ -1277,6 +1360,8 @@ pub struct TrainStepTimings {
 pub struct TrainProfileAccumulator {
     steps: usize,
     tokens_per_step: u64,
+    #[serde(default)]
+    total_tokens: u64,
     sum_weight_quant_ms: f64,
     sum_forward_ms: f64,
     sum_ce_loss_ms: f64,
@@ -1300,7 +1385,12 @@ impl TrainProfileAccumulator {
     }
 
     pub fn record_step(&mut self, t: TrainStepTimings, wall_ms: f64) {
+        self.record_step_with_tokens(t, wall_ms, self.tokens_per_step);
+    }
+
+    pub fn record_step_with_tokens(&mut self, t: TrainStepTimings, wall_ms: f64, step_tokens: u64) {
         self.steps += 1;
+        self.total_tokens = self.total_tokens.saturating_add(step_tokens);
         self.sum_weight_quant_ms += t.weight_quant_ms.max(0.0);
         self.sum_forward_ms += t.forward_ms.max(0.0);
         self.sum_ce_loss_ms += t.ce_loss_ms.max(0.0);
@@ -1329,7 +1419,12 @@ impl TrainProfileAccumulator {
         if self.steps == 0 || self.sum_wall_ms <= 0.0 {
             return 0.0;
         }
-        ((self.steps as f64) * (self.tokens_per_step as f64) * 1000.0) / self.sum_wall_ms
+        let tokens = if self.total_tokens > 0 {
+            self.total_tokens as f64
+        } else {
+            (self.steps as f64) * (self.tokens_per_step as f64)
+        };
+        (tokens * 1000.0) / self.sum_wall_ms
     }
 
     pub fn format_report(&self, label: &str) -> String {
@@ -2007,6 +2102,474 @@ pub fn save_trainer_state_atomic(ckpt_dir: &Path, state: &TrainerState) -> Resul
         )
     })?;
     Ok(())
+}
+
+/// Pre-serialized host-memory checkpoint snapshot written atomically on a background OS thread
+/// by [`AsyncCheckpointWriter`] (`--async-save`).
+#[derive(Debug, Clone)]
+pub struct AsyncCheckpointSnapshot {
+    pub ckpt_dir: PathBuf,
+    pub weights_bytes: Vec<u8>,
+    pub weights_filename: String,
+    pub weights_tmp_filename: String,
+    pub ckpt_cfg: CheckpointConfig,
+    pub write_config_if_missing_only: bool,
+    pub trainer_state: Option<TrainerState>,
+}
+
+/// Serializes `model` into an in-memory `.safetensors` byte buffer on host RAM so disk I/O
+/// can be offloaded to a background OS thread without holding references to live training tensors.
+fn serialize_model_weights_bytes(model: &SpikingRwkv) -> Result<Vec<u8>> {
+    let mut mem_store = SafetensorsStore::from_bytes(None);
+    model
+        .save_into(&mut mem_store)
+        .map_err(|err| anyhow::anyhow!("SafetensorsStore host snapshot failed: {err}"))?;
+    mem_store
+        .get_bytes()
+        .map_err(|err| anyhow::anyhow!("SafetensorsStore extract bytes failed: {err}"))
+}
+
+fn write_snapshot_atomic(snap: &AsyncCheckpointSnapshot) -> Result<()> {
+    fs::create_dir_all(&snap.ckpt_dir).with_context(|| {
+        format!(
+            "failed to create checkpoint directory '{}'",
+            snap.ckpt_dir.display()
+        )
+    })?;
+
+    let tmp_weights = snap.ckpt_dir.join(&snap.weights_tmp_filename);
+    let final_weights = snap.ckpt_dir.join(&snap.weights_filename);
+    if tmp_weights.exists() {
+        fs::remove_file(&tmp_weights).with_context(|| {
+            format!(
+                "failed to remove stale temp checkpoint '{}'",
+                tmp_weights.display()
+            )
+        })?;
+    }
+    fs::write(&tmp_weights, &snap.weights_bytes).with_context(|| {
+        format!(
+            "failed to write temporary checkpoint '{}'",
+            tmp_weights.display()
+        )
+    })?;
+    fs::rename(&tmp_weights, &final_weights).with_context(|| {
+        format!(
+            "failed to atomically rename '{}' to '{}'",
+            tmp_weights.display(),
+            final_weights.display()
+        )
+    })?;
+
+    if !snap.write_config_if_missing_only || !snap.ckpt_dir.join(CONFIG_FILENAME).exists() {
+        save_config_atomic(&snap.ckpt_dir, &snap.ckpt_cfg)?;
+    }
+    if let Some(ref state) = snap.trainer_state {
+        save_trainer_state_atomic(&snap.ckpt_dir, state)?;
+    }
+    Ok(())
+}
+
+/// Zero-stall asynchronous checkpoint writer backed by a single background OS thread and a
+/// bounded channel of capacity `1` (`--async-save`).
+///
+/// Guarantees:
+/// - Every checkpoint write uses atomic `*.tmp.* -> std::fs::rename` (zero partial files).
+/// - Submitting a new snapshot waits for any in-flight save to complete first (joining/draining
+///   before the next save so host snapshot memory stays bounded to 1x and zero file races occur).
+/// - [`Self::finish`] and [`Drop`] cleanly close the channel, wait for all pending writes, and
+///   join the background OS thread before returning.
+pub struct AsyncCheckpointWriter {
+    tx: Option<SyncSender<AsyncCheckpointSnapshot>>,
+    done_rx: Receiver<Result<()>>,
+    pending: usize,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AsyncCheckpointWriter {
+    /// Spawns a single background OS thread with a bounded channel of capacity `1`.
+    pub fn new() -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<AsyncCheckpointSnapshot>(1);
+        let (done_tx, done_rx) = mpsc::channel::<Result<()>>();
+        let worker = thread::Builder::new()
+            .name("snn-async-ckpt".to_string())
+            .spawn(move || {
+                while let Ok(snapshot) = rx.recv() {
+                    let res = write_snapshot_atomic(&snapshot);
+                    if done_tx.send(res).is_err() {
+                        break;
+                    }
+                }
+            })
+            .context("failed to spawn AsyncCheckpointWriter background thread")?;
+
+        Ok(Self {
+            tx: Some(tx),
+            done_rx,
+            pending: 0,
+            worker: Some(worker),
+        })
+    }
+
+    fn wait_pending(&mut self) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
+        while self.pending > 0 {
+            match self.done_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!(
+                            "AsyncCheckpointWriter background thread terminated unexpectedly"
+                        ));
+                    }
+                    self.pending = 0;
+                    break;
+                }
+            }
+            self.pending -= 1;
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Waits for any previous in-flight write, then enqueues a pre-serialized host snapshot.
+    pub fn submit_snapshot(&mut self, snapshot: AsyncCheckpointSnapshot) -> Result<()> {
+        self.wait_pending()?;
+        let tx = self
+            .tx
+            .as_ref()
+            .context("AsyncCheckpointWriter has already been closed")?;
+        tx.send(snapshot)
+            .map_err(|_| anyhow::anyhow!("AsyncCheckpointWriter background thread exited"))?;
+        self.pending += 1;
+        Ok(())
+    }
+
+    /// Captures an in-memory safetensors host snapshot of `model` and enqueues an atomic
+    /// `latest.safetensors` + `config.json` (+ optional `trainer_state.json`) background save.
+    pub fn submit_checkpoint(
+        &mut self,
+        ckpt_dir: PathBuf,
+        model: &SpikingRwkv,
+        ckpt_cfg: CheckpointConfig,
+        trainer_state: Option<TrainerState>,
+    ) -> Result<()> {
+        self.wait_pending()?;
+        let weights_bytes = serialize_model_weights_bytes(model)?;
+        self.submit_snapshot(AsyncCheckpointSnapshot {
+            ckpt_dir,
+            weights_bytes,
+            weights_filename: WEIGHTS_FILENAME.to_string(),
+            weights_tmp_filename: WEIGHTS_TMP_FILENAME.to_string(),
+            ckpt_cfg,
+            write_config_if_missing_only: false,
+            trainer_state,
+        })
+    }
+
+    /// Captures an in-memory safetensors host snapshot of `model` and enqueues an atomic
+    /// `best.safetensors` background save.
+    pub fn submit_best_checkpoint(
+        &mut self,
+        ckpt_dir: PathBuf,
+        model: &SpikingRwkv,
+        ckpt_cfg: CheckpointConfig,
+    ) -> Result<()> {
+        self.wait_pending()?;
+        let weights_bytes = serialize_model_weights_bytes(model)?;
+        self.submit_snapshot(AsyncCheckpointSnapshot {
+            ckpt_dir,
+            weights_bytes,
+            weights_filename: BEST_WEIGHTS_FILENAME.to_string(),
+            weights_tmp_filename: BEST_WEIGHTS_TMP_FILENAME.to_string(),
+            ckpt_cfg,
+            write_config_if_missing_only: true,
+            trainer_state: None,
+        })
+    }
+
+    /// Blocks until any currently in-flight background save finishes and propagates its error.
+    pub fn flush(&mut self) -> Result<()> {
+        self.wait_pending()
+    }
+
+    /// Cleanly flushes pending writes, closes the channel, and joins the background OS thread.
+    pub fn finish(mut self) -> Result<()> {
+        drop(self.tx.take());
+        let res = self.wait_pending();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        res
+    }
+}
+
+impl Drop for AsyncCheckpointWriter {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        let _ = self.wait_pending();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Minimum allowed sequence length for [`CurriculumSeqSchedule`] stages.
+pub const CURRICULUM_MIN_SEQ_LEN: usize = 16;
+
+/// Single milestone stage in a [`CurriculumSeqSchedule`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CurriculumSeqStage {
+    pub seq_len: usize,
+    pub up_to_fraction: f64,
+}
+
+/// Curriculum sequence-length schedule (`--curriculum-seq "256:0.4,512:0.75,1024:1.0"`).
+///
+/// Strictly validates that every stage has `seq_len >= 16` and strictly increasing progress
+/// fractions in `(0.0, 1.0]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CurriculumSeqSchedule {
+    stages: Vec<CurriculumSeqStage>,
+}
+
+impl CurriculumSeqSchedule {
+    /// Parses and strictly validates a comma-separated `<seq_len>:<progress_fraction>` schedule.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            bail!(
+                "--curriculum-seq must be a non-empty comma-separated list of <seq_len>:<progress_fraction> stages (e.g. \"256:0.4,512:0.75,1024:1.0\")"
+            );
+        }
+
+        let mut stages = Vec::new();
+        let mut prev_frac = 0.0f64;
+        for (idx, raw_entry) in trimmed.split(',').enumerate() {
+            let entry = raw_entry.trim();
+            if entry.is_empty() {
+                bail!("--curriculum-seq contains empty stage at index {idx} in '{spec}'");
+            }
+            let (seq_raw, frac_raw) = entry.split_once(':').ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--curriculum-seq stage '{entry}' must have format <seq_len>:<progress_fraction>"
+                )
+            })?;
+            if frac_raw.contains(':') {
+                bail!(
+                    "--curriculum-seq stage '{entry}' has too many ':' separators (expected <seq_len>:<progress_fraction>)"
+                );
+            }
+            let seq_len: usize = seq_raw.trim().parse().with_context(|| {
+                format!(
+                    "--curriculum-seq stage '{entry}' has invalid seq_len '{}'",
+                    seq_raw.trim()
+                )
+            })?;
+            if seq_len < CURRICULUM_MIN_SEQ_LEN {
+                bail!(
+                    "--curriculum-seq stage '{entry}' seq_len ({seq_len}) must be >= {CURRICULUM_MIN_SEQ_LEN}"
+                );
+            }
+            let frac: f64 = frac_raw.trim().parse().with_context(|| {
+                format!(
+                    "--curriculum-seq stage '{entry}' has invalid progress fraction '{}'",
+                    frac_raw.trim()
+                )
+            })?;
+            if !frac.is_finite() || frac <= 0.0 || frac > 1.0 {
+                bail!(
+                    "--curriculum-seq stage '{entry}' progress fraction ({frac}) must be finite and in (0.0, 1.0]"
+                );
+            }
+            if frac <= prev_frac {
+                bail!(
+                    "--curriculum-seq progress fractions must be strictly increasing (got {frac} after {prev_frac} in '{spec}')"
+                );
+            }
+            prev_frac = frac;
+            stages.push(CurriculumSeqStage {
+                seq_len,
+                up_to_fraction: frac,
+            });
+        }
+
+        Ok(Self { stages })
+    }
+
+    /// Returns the active sequence length for `step` out of `total_steps`.
+    pub fn seq_len_for_step(&self, step: usize, total_steps: usize) -> usize {
+        let progress = if total_steps == 0 {
+            if step == 0 { 0.0 } else { 1.0 }
+        } else {
+            ((step as f64) / (total_steps as f64)).clamp(0.0, 1.0)
+        };
+        for stage in &self.stages {
+            if progress <= stage.up_to_fraction + 1e-12 {
+                return stage.seq_len;
+            }
+        }
+        self.stages
+            .last()
+            .expect("CurriculumSeqSchedule always has at least one stage")
+            .seq_len
+    }
+
+    /// Ordered stages of this curriculum schedule.
+    #[inline]
+    pub fn stages(&self) -> &[CurriculumSeqStage] {
+        &self.stages
+    }
+
+    /// Maximum sequence length across all stages.
+    #[inline]
+    pub fn max_seq_len(&self) -> usize {
+        self.stages
+            .iter()
+            .map(|s| s.seq_len)
+            .max()
+            .expect("CurriculumSeqSchedule always has at least one stage")
+    }
+}
+
+/// Structural growth operation scheduled by [`ProgressiveGrowSchedule`] (`--progressive-grow`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressiveGrowAction {
+    /// Expand ChannelMix FFN width across every block by `delta_ch` (positive multiple of 32).
+    Width { delta_ch: usize },
+    /// Insert `count` identity-initialized Spiking-RWKV blocks (`count >= 1`).
+    Depth { count: usize },
+}
+
+/// Single step-triggered growth event inside [`ProgressiveGrowSchedule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressiveGrowEvent {
+    pub step: usize,
+    pub action: ProgressiveGrowAction,
+}
+
+/// Progressive growing pretraining schedule (`--progressive-grow`).
+///
+/// Accepts comma-separated events in either syntax:
+/// - `"step=100:width+64,step=200:depth+1"`
+/// - `"100:width:64,200:depth:1"`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressiveGrowSchedule {
+    events: Vec<ProgressiveGrowEvent>,
+}
+
+impl ProgressiveGrowSchedule {
+    /// Parses and validates a progressive-growing schedule specification.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            bail!(
+                "--progressive-grow must be a non-empty comma-separated schedule (e.g. \"step=100:width+64,step=200:depth+1\" or \"100:width:64,200:depth:1\")"
+            );
+        }
+
+        let mut events = Vec::new();
+        let mut prev_step = 0usize;
+        for (idx, raw_entry) in trimmed.split(',').enumerate() {
+            let entry = raw_entry.trim();
+            if entry.is_empty() {
+                bail!("--progressive-grow contains empty event at index {idx} in '{spec}'");
+            }
+            let (step_raw, action_raw) = entry.split_once(':').ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--progressive-grow event '{entry}' must have format step=<N>:<width|depth>+<M> or <N>:<width|depth>:<M>"
+                )
+            })?;
+            let step_clean = step_raw.trim();
+            let step_num_str = if step_clean.len() >= 5
+                && step_clean[..5].eq_ignore_ascii_case("step=")
+            {
+                &step_clean[5..]
+            } else {
+                step_clean
+            };
+            let step: usize = step_num_str.trim().parse().with_context(|| {
+                format!(
+                    "--progressive-grow event '{entry}' has invalid step '{}'",
+                    step_num_str.trim()
+                )
+            })?;
+            if step == 0 {
+                bail!("--progressive-grow event '{entry}' step must be >= 1");
+            }
+            if step < prev_step {
+                bail!(
+                    "--progressive-grow event steps must be non-decreasing (got step {step} after {prev_step} in '{spec}')"
+                );
+            }
+            prev_step = step;
+
+            let action_trim = action_raw.trim();
+            let (kind_raw, amount_raw) = if let Some(pair) = action_trim.split_once('+') {
+                pair
+            } else if let Some(pair) = action_trim.split_once(':') {
+                pair
+            } else {
+                bail!(
+                    "--progressive-grow event '{entry}' action '{action_trim}' must be width+<N>, width:<N>, depth+<N>, or depth:<N>"
+                );
+            };
+            let amount: usize = amount_raw.trim().parse().with_context(|| {
+                format!(
+                    "--progressive-grow event '{entry}' has invalid growth amount '{}'",
+                    amount_raw.trim()
+                )
+            })?;
+            let action = match kind_raw.trim().to_ascii_lowercase().as_str() {
+                "width" => {
+                    if amount == 0 || !amount.is_multiple_of(FFN_CHANNEL_ALIGN) {
+                        bail!(
+                            "--progressive-grow width delta ({amount}) in '{entry}' must be a positive multiple of {FFN_CHANNEL_ALIGN}"
+                        );
+                    }
+                    ProgressiveGrowAction::Width { delta_ch: amount }
+                }
+                "depth" => {
+                    if amount == 0 {
+                        bail!(
+                            "--progressive-grow depth count ({amount}) in '{entry}' must be >= 1"
+                        );
+                    }
+                    ProgressiveGrowAction::Depth { count: amount }
+                }
+                other => {
+                    bail!(
+                        "--progressive-grow event '{entry}' has unsupported action '{other}' (expected 'width' or 'depth')"
+                    );
+                }
+            };
+            events.push(ProgressiveGrowEvent { step, action });
+        }
+
+        Ok(Self { events })
+    }
+
+    /// All scheduled growth events in execution order.
+    #[inline]
+    pub fn events(&self) -> &[ProgressiveGrowEvent] {
+        &self.events
+    }
+
+    /// Returns all growth events scheduled to trigger at `step`.
+    pub fn events_at_step(&self, step: usize) -> Vec<ProgressiveGrowEvent> {
+        self.events
+            .iter()
+            .copied()
+            .filter(|ev| ev.step == step)
+            .collect()
+    }
 }
 
 /// Loads `trainer_state.json` from `ckpt_dir` if present; returns `Ok(None)` if absent.
@@ -2789,10 +3352,42 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
             "--train-fast cannot be combined with --kd-teacher (Chunked Fused CE avoids materializing full [B, T, V] logits required by logit KL distillation)"
         );
     }
+    let curriculum_seq: Option<CurriculumSeqSchedule> = args
+        .curriculum_seq
+        .as_deref()
+        .map(CurriculumSeqSchedule::parse)
+        .transpose()?;
+    let progressive_grow: Option<ProgressiveGrowSchedule> = args
+        .progressive_grow
+        .as_deref()
+        .map(ProgressiveGrowSchedule::parse)
+        .transpose()?;
+    if !args.flip_dampen_thresh.is_finite() || !(0.0..=1.0).contains(&args.flip_dampen_thresh) {
+        bail!(
+            "--flip-dampen-thresh must be finite and in [0.0, 1.0], got {}",
+            args.flip_dampen_thresh
+        );
+    }
+    if curriculum_seq.is_some() && is_sft {
+        bail!("--curriculum-seq is only supported for LM pretraining (not --sft)");
+    }
     let precision_override = resolve_precision_override(args)?;
     let devices = ddp::resolve_devices(args.devices.as_deref())?;
     if devices.len() >= 2 {
-        return ddp::run_train_ddp(args, &devices);
+        let ddp_fast_opts = ddp::DdpFastOptions {
+            ddp_overlap: args.ddp_overlap,
+            train_fast: args.train_fast,
+            optim_8bit: args.optim_8bit,
+            ce_chunk_tokens: args.ce_chunk_tokens,
+            profile_train: args.profile_train,
+            int8_sync: args.ddp_int8_sync,
+            optim_cpu_offload: args.optim_cpu_offload,
+            master_bf16_sr: args.master_bf16_sr,
+            optim_muon: args.optim_muon,
+            flip_dampen_thresh: args.flip_dampen_thresh,
+            ..ddp::DdpFastOptions::default()
+        };
+        return ddp::run_train_ddp_with_options(args, &devices, ddp_fast_opts);
     }
 
     let (eval_device, backend_name) = select_inference_device_at(devices[0]);
@@ -2800,7 +3395,7 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
 
     let (
         tokenizer,
-        model_cfg,
+        mut model_cfg,
         mut model,
         train_device,
         start_step,
@@ -2829,12 +3424,23 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
         let mut model_cfg = prev_cfg.model;
         if let Some(gc) = args.resolve_grad_checkpoint_override()? {
             model_cfg.grad_checkpoint = gc;
+            if !gc {
+                model_cfg.grad_checkpoint_every = 0;
+            }
+        }
+        if let Some(every) = args.grad_checkpoint_every {
+            if args.no_grad_checkpoint && every >= 1 {
+                bail!(
+                    "--grad-checkpoint-every {every} and --no-grad-checkpoint are mutually exclusive; specify only one"
+                );
+            }
+            model_cfg.grad_checkpoint_every = every;
         }
         if let Some(mode) = precision_override {
             model_cfg.mixed_precision_bf16 = mode.is_bf16();
         }
         model_cfg.validate();
-        let train_device = if model_cfg.grad_checkpoint {
+        let train_device = if model_cfg.uses_grad_checkpoint() {
             eval_device.clone().autodiff().gradient_checkpointing()
         } else {
             eval_device.clone().autodiff()
@@ -2884,12 +3490,23 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
         let mut model_cfg = src_cfg.model;
         if let Some(gc) = args.resolve_grad_checkpoint_override()? {
             model_cfg.grad_checkpoint = gc;
+            if !gc {
+                model_cfg.grad_checkpoint_every = 0;
+            }
+        }
+        if let Some(every) = args.grad_checkpoint_every {
+            if args.no_grad_checkpoint && every >= 1 {
+                bail!(
+                    "--grad-checkpoint-every {every} and --no-grad-checkpoint are mutually exclusive; specify only one"
+                );
+            }
+            model_cfg.grad_checkpoint_every = every;
         }
         if let Some(mode) = precision_override {
             model_cfg.mixed_precision_bf16 = mode.is_bf16();
         }
         model_cfg.validate();
-        let train_device = if model_cfg.grad_checkpoint {
+        let train_device = if model_cfg.uses_grad_checkpoint() {
             eval_device.clone().autodiff().gradient_checkpointing()
         } else {
             eval_device.clone().autodiff()
@@ -2924,7 +3541,7 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
         let tokenizer = TextTokenizer::from_optional_file(args.tokenizer.as_deref())?;
         let precision = precision_override.unwrap_or(PrecisionMode::Fp32);
         let model_cfg = args.build_model_config(tokenizer.vocab_size(), precision)?;
-        let train_device = if model_cfg.grad_checkpoint {
+        let train_device = if model_cfg.uses_grad_checkpoint() {
             eval_device.clone().autodiff().gradient_checkpointing()
         } else {
             eval_device.clone().autodiff()
@@ -2955,7 +3572,11 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
         let can_eval = sft_ds.val_len() > 0 && args.eval_batches > 0;
         (TrainingDataset::Sft(sft_ds), "sft-jsonl", counts, can_eval)
     } else if use_bin_loader {
-        let (ds, bin_vocab_size) = TokenDataset::from_bin_file(data_path, args.val_ratio as f32)?;
+        let (ds, bin_vocab_size, loaded_mib) = TokenDataset::from_bin_file_with_ram_resident(
+            data_path,
+            args.val_ratio as f32,
+            args.ram_resident,
+        )?;
         if bin_vocab_size != tokenizer.vocab_size() {
             bail!(
                 "binary dataset '{}' has vocab_size={}, which does not match active tokenizer '{}' vocab_size={}; pass matching --tokenizer <path>",
@@ -2963,6 +3584,13 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
                 bin_vocab_size,
                 tokenizer.kind_name(),
                 tokenizer.vocab_size()
+            );
+        }
+        if args.ram_resident {
+            println!(
+                "[ram-resident] preloaded bin dataset into RAM: {:.2} MiB ({} tokens)",
+                loaded_mib,
+                ds.total_len()
             );
         }
         let counts = format!(
@@ -2975,6 +3603,14 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
         (TrainingDataset::Lm(ds), "bin", counts, can_eval)
     } else {
         let ds = TokenDataset::from_file(data_path, &tokenizer, args.val_ratio)?;
+        if args.ram_resident {
+            let loaded_mib = ds.preload_ram_resident();
+            println!(
+                "[ram-resident] preloaded text dataset into RAM: {:.2} MiB ({} tokens)",
+                loaded_mib,
+                ds.total_len()
+            );
+        }
         let counts = format!(
             "tokens={} (train={}, val={})",
             ds.total_len(),
@@ -2986,7 +3622,17 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
     };
     let data_load_secs = data_load_start.elapsed().as_secs_f64();
 
-    let ckpt_cfg = CheckpointConfig {
+    if let (Some(curr), TrainingDataset::Lm(lm_ds)) = (&curriculum_seq, &dataset) {
+        let max_curr_seq = curr.max_seq_len();
+        if lm_ds.train_len() <= max_curr_seq {
+            bail!(
+                "--curriculum-seq max seq_len ({max_curr_seq}) requires train split > {max_curr_seq} tokens, got {}",
+                lm_ds.train_len()
+            );
+        }
+    }
+
+    let mut ckpt_cfg = CheckpointConfig {
         model: model_cfg.clone(),
         tokenizer: tokenizer.metadata(),
     };
@@ -3030,7 +3676,13 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
         None
     };
 
-    let use_fast_optim = args.train_fast || args.optim_8bit;
+    let use_fast_optim = args.train_fast
+        || args.optim_8bit
+        || args.optim_cpu_offload
+        || args.master_bf16_sr
+        || args.optim_muon
+        || args.flip_dampen_thresh > 0.0
+        || progressive_grow.is_some();
     let mut fast_optim: Option<FastAdamWOptimizer> = use_fast_optim.then(|| {
         let mode = if args.optim_8bit {
             FastOptimMode::Blockwise8Bit
@@ -3041,6 +3693,10 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
             .with_weight_decay(args.weight_decay)
             .with_grad_clip(args.grad_clip)
             .with_anchored_decay(model_cfg.anchored_decay)
+            .with_cpu_offload(args.optim_cpu_offload)
+            .with_master_bf16_sr(args.master_bf16_sr)
+            .with_muon(args.optim_muon)
+            .with_flip_dampen_thresh(args.flip_dampen_thresh)
             .init()
     });
     let mut optim_cfg = AdamWConfig::new().with_weight_decay(args.weight_decay);
@@ -3129,26 +3785,44 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
 
     let rng_seed = args.seed.wrapping_add(start_step as u64);
     let mut train_rng = StdRng::seed_from_u64(rng_seed);
-    let prefetcher = if args.train_fast {
-        let cap = (args.grad_accum * 2).max(2);
-        let src = match &dataset {
-            TrainingDataset::Lm(lm_ds) => PrefetchDatasetSource::Lm(Arc::new(lm_ds.clone())),
-            TrainingDataset::Sft(sft_ds) => PrefetchDatasetSource::Sft(Arc::new(sft_ds.clone())),
-        };
+    let prefetch_src: Option<PrefetchDatasetSource> = args.train_fast.then(|| match &dataset {
+        TrainingDataset::Lm(lm_ds) => PrefetchDatasetSource::Lm(Arc::new(lm_ds.clone())),
+        TrainingDataset::Sft(sft_ds) => PrefetchDatasetSource::Sft(Arc::new(sft_ds.clone())),
+    });
+    let prefetch_cap = (args.grad_accum * 2).max(2);
+    let initial_sched_step = if args.total_steps.is_some() {
+        start_step + 1
+    } else {
+        1
+    };
+    let mut active_seq_len = curriculum_seq
+        .as_ref()
+        .map(|c| c.seq_len_for_step(initial_sched_step, schedule_total_steps))
+        .unwrap_or(seq_len);
+    let mut prefetcher = if let Some(ref src) = prefetch_src {
         Some(PrefetchBatchSampler::with_capacity(
-            src, batch_size, seq_len, rng_seed, cap,
+            src.clone(),
+            batch_size,
+            active_seq_len,
+            rng_seed,
+            prefetch_cap,
         )?)
     } else {
         None
     };
+    let mut async_ckpt_writer = if args.async_save {
+        Some(AsyncCheckpointWriter::new()?)
+    } else {
+        None
+    };
     let mut step_weight_cache = StepWeightCache::new();
+    step_weight_cache.set_sparse_spike_dw(args.sparse_spike_dw);
     let mut dev_metrics_acc = DeviceMetricsAccumulator::new();
     let mut train_profiler = args
         .profile_train
         .then(|| TrainProfileAccumulator::new(tokens_per_step_u64));
 
     let vocab_size = model_cfg.vocab_size;
-    let tokens_per_step = tokens_per_step_u64 as f64;
     let log_every = if args.eval_every > 0 {
         args.eval_every.clamp(1, 50)
     } else {
@@ -3158,7 +3832,8 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
     let mut grad_accumulator = GradientsAccumulator::<SpikingRwkv>::new();
     let train_start = Instant::now();
     let mut window_start = Instant::now();
-    let mut window_steps = 0usize;
+    let mut window_tokens: u64 = 0;
+    let mut cumulative_tokens_seen = start_tokens_seen;
 
     let mut final_train_loss = 0.0f32;
     let mut final_val_loss = None;
@@ -3170,8 +3845,125 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
     for local_step in 1..=args.steps {
         let step_wall_t0 = Instant::now();
         let global_step = start_step + local_step;
-        let tokens_seen =
-            start_tokens_seen.saturating_add((local_step as u64).saturating_mul(tokens_per_step_u64));
+
+        // Phase C-2: Progressive Growing Pretraining milestone execution.
+        if let Some(ref grow_sched) = progressive_grow {
+            let grow_events = grow_sched.events_at_step(global_step);
+            if !grow_events.is_empty() {
+                let params_before = model.num_params();
+                for (ev_idx, ev) in grow_events.into_iter().enumerate() {
+                    let ev_seed = args
+                        .seed
+                        .wrapping_add((global_step as u64).wrapping_mul(100_003))
+                        .wrapping_add(ev_idx as u64);
+                    match ev.action {
+                        ProgressiveGrowAction::Width { delta_ch } => {
+                            let n_layers = model.blocks.len();
+                            for layer_idx in 0..n_layers {
+                                let layer_seed = ev_seed.wrapping_add(layer_idx as u64);
+                                let (grown, rep) =
+                                    grow_ffn_width(model, layer_idx, delta_ch, layer_seed)
+                                        .map_err(|e| {
+                                            anyhow::anyhow!(
+                                                "--progressive-grow step {global_step} grow_ffn_width(layer={layer_idx}, +{delta_ch}) failed: {e}"
+                                            )
+                                        })?;
+                                model = grown;
+                                if let Some(ref mut fopt) = fast_optim {
+                                    fopt.resize_for_topology(&rep.optimizer_ops).map_err(|e| {
+                                        anyhow::anyhow!(
+                                            "--progressive-grow optimizer resize after grow_ffn_width failed: {e}"
+                                        )
+                                    })?;
+                                }
+                                refresh_or_invalidate_step_cache(&mut step_weight_cache, None);
+                            }
+                            model_cfg = model.config().clone();
+                            ckpt_cfg.model = model_cfg.clone();
+                            println!(
+                                "[progressive-grow] step {global_step}: width +{delta_ch} -> d_ffn={:?} (params {} -> {})",
+                                model_cfg.resolved_d_ffn_per_layer(),
+                                params_before,
+                                model.num_params(),
+                            );
+                        }
+                        ProgressiveGrowAction::Depth { count } => {
+                            let old_layers = model.config().n_layers;
+                            for k in 0..count {
+                                let cur_layers = model.config().n_layers;
+                                let insert_idx = ((cur_layers * 2) / 3)
+                                    .clamp(1usize.min(cur_layers), cur_layers);
+                                let current_ffn = model
+                                    .config()
+                                    .resolved_d_ffn_per_layer()
+                                    .last()
+                                    .copied()
+                                    .unwrap_or_else(|| model.config().d_ffn());
+                                let min_floor = min_ffn_width_for_model(model.config().d_model);
+                                let new_d_ffn = align_up_32(current_ffn.max(min_floor));
+                                let depth_seed = ev_seed.wrapping_add(10_000 + k as u64);
+                                let (grown, rep) =
+                                    grow_depth(model, insert_idx, Some(new_d_ffn), depth_seed)
+                                        .map_err(|e| {
+                                            anyhow::anyhow!(
+                                                "--progressive-grow step {global_step} grow_depth(insert_idx={insert_idx}) failed: {e}"
+                                            )
+                                        })?;
+                                model = grown;
+                                if let Some(ref mut fopt) = fast_optim {
+                                    fopt.resize_for_topology(&rep.optimizer_ops).map_err(|e| {
+                                        anyhow::anyhow!(
+                                            "--progressive-grow optimizer resize after grow_depth failed: {e}"
+                                        )
+                                    })?;
+                                }
+                                refresh_or_invalidate_step_cache(&mut step_weight_cache, None);
+                            }
+                            model_cfg = model.config().clone();
+                            ckpt_cfg.model = model_cfg.clone();
+                            println!(
+                                "[progressive-grow] step {global_step}: depth +{count} -> n_layers {old_layers} -> {} (params {} -> {})",
+                                model_cfg.n_layers,
+                                params_before,
+                                model.num_params(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase C-1: Curriculum Sequence Length schedule update.
+        let curr_sched_step = if args.total_steps.is_some() {
+            global_step
+        } else {
+            local_step
+        };
+        let step_seq_len = curriculum_seq
+            .as_ref()
+            .map(|c| c.seq_len_for_step(curr_sched_step, schedule_total_steps))
+            .unwrap_or(seq_len);
+        if step_seq_len != active_seq_len {
+            println!(
+                "[curriculum-seq] step {global_step}/{target_step}: seq_len {active_seq_len} -> {step_seq_len}"
+            );
+            active_seq_len = step_seq_len;
+            if let Some(ref src) = prefetch_src {
+                // Drop previous prefetcher first so its worker thread joins cleanly before spawning the new one.
+                drop(prefetcher.take());
+                prefetcher = Some(PrefetchBatchSampler::with_capacity(
+                    src.clone(),
+                    batch_size,
+                    active_seq_len,
+                    rng_seed.wrapping_add(global_step as u64),
+                    prefetch_cap,
+                )?);
+            }
+        }
+
+        let step_tokens_u64 = (eff_batch_size * active_seq_len) as u64;
+        cumulative_tokens_seen = cumulative_tokens_seen.saturating_add(step_tokens_u64);
+        let tokens_seen = cumulative_tokens_seen;
         let is_last = local_step == args.steps;
         let do_eval =
             can_eval_val && ((args.eval_every > 0 && global_step % args.eval_every == 0) || is_last);
@@ -3281,7 +4073,7 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
                             TrainingDataset::Lm(lm_ds) => {
                                 let (inputs, targets) = lm_ds.sample_train_batch(
                                     batch_size,
-                                    seq_len,
+                                    active_seq_len,
                                     rng_ref,
                                     &train_device,
                                 )?;
@@ -3290,7 +4082,7 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
                                         .forward_with_hidden(inputs.clone().without_autodiff());
                                     (lift_teacher(tf.logits), lift_teacher(th))
                                 });
-                                let targets_1d = targets.reshape([batch_size * seq_len]);
+                                let targets_1d = targets.reshape([batch_size * active_seq_len]);
                                 model_ref.forward_backward_checkpointed_with_hidden(
                                     inputs,
                                     loss_scale,
@@ -3298,7 +4090,7 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
                                         t_ce_start = Instant::now();
                                         let logits_2d = logits
                                             .clone()
-                                            .reshape([batch_size * seq_len, vocab_size]);
+                                            .reshape([batch_size * active_seq_len, vocab_size]);
                                         let ce = loss_fn.forward(logits_2d, targets_1d);
                                         let res = if let Some((t_logits, t_hidden)) = teacher_out {
                                             let kl = kd_kl_divergence_loss(
@@ -3435,10 +4227,14 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
         step_timings.optim_step_ms = t_opt.elapsed().as_secs_f64() * 1000.0;
 
         if let Some(ref mut prof) = train_profiler {
-            prof.record_step(step_timings, step_wall_t0.elapsed().as_secs_f64() * 1000.0);
+            prof.record_step_with_tokens(
+                step_timings,
+                step_wall_t0.elapsed().as_secs_f64() * 1000.0,
+                step_tokens_u64,
+            );
         }
 
-        window_steps += 1;
+        window_tokens = window_tokens.saturating_add(step_tokens_u64);
         final_train_loss = train_loss_val;
         final_fire_rate = step_fire_rate;
         final_w_zero = step_w_zero;
@@ -3446,9 +4242,9 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
 
         if do_log {
             let elapsed_window = window_start.elapsed().as_secs_f64().max(1e-9);
-            let tok_per_sec = (window_steps as f64 * tokens_per_step) / elapsed_window;
+            let tok_per_sec = (window_tokens as f64) / elapsed_window;
             window_start = Instant::now();
-            window_steps = 0;
+            window_tokens = 0;
 
             let elapsed_s = train_start.elapsed().as_secs_f64();
             let remaining_steps = args.steps.saturating_sub(local_step);
@@ -3461,6 +4257,10 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
             let tokens_str = format_token_count(tokens_seen);
 
             let sparsity = 1.0 - step_fire_rate;
+            let flip_tag = match fast_optim.as_ref().and_then(|o| o.last_flip_rate()) {
+                Some(r) => format!(" | flip_rate {:.3}%", r * 100.0),
+                None => String::new(),
+            };
             if do_eval {
                 let eval_model = model.valid();
                 let (val_loss, val_fire, val_w_zero, val_eff_ops) = evaluate_validation(
@@ -3476,13 +4276,21 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
                 let is_new_best = best_val_loss.is_none_or(|prev| val_loss < prev);
                 if is_new_best {
                     best_val_loss = Some(val_loss);
-                    save_best_checkpoint_atomic(&args.ckpt_dir, &eval_model, &ckpt_cfg)?;
+                    if let Some(ref mut writer) = async_ckpt_writer {
+                        writer.submit_best_checkpoint(
+                            args.ckpt_dir.clone(),
+                            &eval_model,
+                            ckpt_cfg.clone(),
+                        )?;
+                    } else {
+                        save_best_checkpoint_atomic(&args.ckpt_dir, &eval_model, &ckpt_cfg)?;
+                    }
                 }
                 let val_sparsity = 1.0 - val_fire;
                 let ppl = (val_loss as f64).exp();
                 let best_tag = if is_new_best { " [new best]" } else { "" };
                 println!(
-                    "step {global_step:>5}/{target_step} | lr {current_lr:.2e} | train_loss {train_loss_val:.4} | val_loss {val_loss:.4} | ppl {ppl:.2} | fire {:.2}% | sparsity {:.2}% | w_zero {:.2}% | eff_ops {:.2}% | tokens {tokens_str} | {tok_per_sec:.1} tok/s | ETA {eta_str}{best_tag}",
+                    "step {global_step:>5}/{target_step} | lr {current_lr:.2e} | train_loss {train_loss_val:.4} | val_loss {val_loss:.4} | ppl {ppl:.2} | fire {:.2}% | sparsity {:.2}% | w_zero {:.2}% | eff_ops {:.2}%{flip_tag} | tokens {tokens_str} | {tok_per_sec:.1} tok/s | ETA {eta_str}{best_tag}",
                     val_fire * 100.0,
                     val_sparsity * 100.0,
                     val_w_zero * 100.0,
@@ -3520,7 +4328,7 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
                 }
             } else {
                 println!(
-                    "step {global_step:>5}/{target_step} | lr {current_lr:.2e} | train_loss {train_loss_val:.4} | val_loss    n/a | ppl    n/a | fire {:.2}% | sparsity {:.2}% | w_zero {:.2}% | eff_ops {:.2}% | tokens {tokens_str} | {tok_per_sec:.1} tok/s | ETA {eta_str}",
+                    "step {global_step:>5}/{target_step} | lr {current_lr:.2e} | train_loss {train_loss_val:.4} | val_loss    n/a | ppl    n/a | fire {:.2}% | sparsity {:.2}% | w_zero {:.2}% | eff_ops {:.2}%{flip_tag} | tokens {tokens_str} | {tok_per_sec:.1} tok/s | ETA {eta_str}",
                     step_fire_rate * 100.0,
                     sparsity * 100.0,
                     step_w_zero * 100.0,
@@ -3549,20 +4357,35 @@ pub fn run_train(args: &CliArgs) -> Result<TrainSummary> {
         let do_save = (args.save_every > 0 && global_step % args.save_every == 0) || is_last;
         if do_save {
             let valid_model = model.valid();
-            save_checkpoint_atomic(&args.ckpt_dir, &valid_model, &ckpt_cfg)?;
-            save_trainer_state_atomic(
-                &args.ckpt_dir,
-                &TrainerState {
-                    completed_steps: global_step,
-                    best_val_loss,
-                    tokens_seen,
-                },
-            )?;
-            println!(
-                "saved checkpoint -> {} (step {global_step})",
-                args.ckpt_dir.join(WEIGHTS_FILENAME).display()
-            );
+            let state = TrainerState {
+                completed_steps: global_step,
+                best_val_loss,
+                tokens_seen,
+            };
+            if let Some(ref mut writer) = async_ckpt_writer {
+                writer.submit_checkpoint(
+                    args.ckpt_dir.clone(),
+                    &valid_model,
+                    ckpt_cfg.clone(),
+                    Some(state),
+                )?;
+                println!(
+                    "queued async checkpoint -> {} (step {global_step})",
+                    args.ckpt_dir.join(WEIGHTS_FILENAME).display()
+                );
+            } else {
+                save_checkpoint_atomic(&args.ckpt_dir, &valid_model, &ckpt_cfg)?;
+                save_trainer_state_atomic(&args.ckpt_dir, &state)?;
+                println!(
+                    "saved checkpoint -> {} (step {global_step})",
+                    args.ckpt_dir.join(WEIGHTS_FILENAME).display()
+                );
+            }
         }
+    }
+
+    if let Some(writer) = async_ckpt_writer.take() {
+        writer.finish()?;
     }
 
     if let Some(export_path) = &args.export_packed {
@@ -6842,10 +7665,19 @@ mod tests {
             ddp_bf16_sync: true,
             no_ddp_bf16_sync: false,
             ddp_overlap: false,
+            ddp_int8_sync: false,
             train_fast: false,
             optim_8bit: false,
+            optim_cpu_offload: false,
+            master_bf16_sr: false,
+            optim_muon: false,
+            flip_dampen_thresh: 0.0,
             ce_chunk_tokens: DEFAULT_CE_CHUNK_TOKENS,
             profile_train: false,
+            async_save: false,
+            ram_resident: false,
+            curriculum_seq: None,
+            progressive_grow: None,
             batch_size: Some(2),
             grad_accum: 1,
             seq_len: Some(8),
@@ -6878,6 +7710,8 @@ mod tests {
             no_tie_embeddings: false,
             grad_checkpoint: false,
             no_grad_checkpoint: false,
+            grad_checkpoint_every: None,
+            sparse_spike_dw: false,
             bf16: false,
             precision: None,
             dense_rwkv: false,
@@ -10250,6 +11084,312 @@ mod tests {
             !cfg_after.model.grad_checkpoint,
             "--resume --no-grad-checkpoint must switch and persist grad_checkpoint == false in config.json"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn curriculum_seq_schedule_validation_mapping_and_end_to_end_train() {
+        let sched = CurriculumSeqSchedule::parse("256:0.4,512:0.75,1024:1.0")
+            .expect("valid curriculum schedule must parse");
+        assert_eq!(sched.stages().len(), 3);
+        assert_eq!(sched.max_seq_len(), 1024);
+
+        assert_eq!(sched.seq_len_for_step(1, 100), 256);
+        assert_eq!(sched.seq_len_for_step(40, 100), 256);
+        assert_eq!(sched.seq_len_for_step(41, 100), 512);
+        assert_eq!(sched.seq_len_for_step(75, 100), 512);
+        assert_eq!(sched.seq_len_for_step(76, 100), 1024);
+        assert_eq!(sched.seq_len_for_step(100, 100), 1024);
+
+        // Strict validation failures
+        assert!(CurriculumSeqSchedule::parse("").is_err());
+        assert!(CurriculumSeqSchedule::parse("8:1.0").is_err(), "seq_len < 16 must fail");
+        assert!(CurriculumSeqSchedule::parse("16:0.0").is_err(), "fraction == 0.0 must fail");
+        assert!(CurriculumSeqSchedule::parse("16:1.2").is_err(), "fraction > 1.0 must fail");
+        assert!(
+            CurriculumSeqSchedule::parse("16:0.5,32:0.5").is_err(),
+            "non-strictly-increasing fractions must fail"
+        );
+        assert!(
+            CurriculumSeqSchedule::parse("16:0.6,32:0.4").is_err(),
+            "decreasing fractions must fail"
+        );
+
+        // End-to-end LM training with --curriculum-seq and exact token accounting
+        let tmp = unique_temp_dir("curriculum_seq_e2e");
+        let corpus_path = tmp.join("corpus.txt");
+        let ckpt_dir = tmp.join("ckpt");
+        let corpus = "Curriculum sequence length training test for Spiking-RWKV BitNet!\n".repeat(40);
+        fs::write(&corpus_path, &corpus).expect("write corpus");
+
+        let mut args = base_args(ckpt_dir.clone());
+        args.data = Some(corpus_path);
+        args.steps = 4;
+        args.batch_size = Some(2);
+        args.grad_accum = 1;
+        args.seq_len = Some(32);
+        args.eval_every = 4;
+        args.save_every = 4;
+        args.train_fast = true;
+        args.curriculum_seq = Some("16:0.5,32:1.0".to_string());
+
+        let summary = run_train(&args).expect("curriculum-seq training must succeed");
+        assert_eq!(summary.steps_completed, 4);
+        assert!(summary.final_train_loss.is_finite());
+
+        // Steps 1..2 use seq_len=16 (2*16*2 = 64 tok), steps 3..4 use seq_len=32 (2*32*2 = 128 tok) => exact 192 tokens!
+        let st = load_trainer_state(&ckpt_dir)
+            .expect("load trainer state")
+            .expect("trainer_state.json must exist");
+        assert_eq!(st.tokens_seen, 2 * 16 + 2 * 16 + 2 * 32 + 2 * 32);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn progressive_grow_schedule_parsing_and_end_to_end_training() {
+        let sched_a = ProgressiveGrowSchedule::parse("step=100:width+64,step=200:depth+1")
+            .expect("step=N:kind+M syntax must parse");
+        let sched_b = ProgressiveGrowSchedule::parse("100:width:64,200:depth:1")
+            .expect("N:kind:M syntax must parse");
+        assert_eq!(sched_a, sched_b);
+        assert_eq!(sched_a.events().len(), 2);
+        assert_eq!(
+            sched_a.events_at_step(100),
+            vec![ProgressiveGrowEvent {
+                step: 100,
+                action: ProgressiveGrowAction::Width { delta_ch: 64 }
+            }]
+        );
+        assert_eq!(
+            sched_a.events_at_step(200),
+            vec![ProgressiveGrowEvent {
+                step: 200,
+                action: ProgressiveGrowAction::Depth { count: 1 }
+            }]
+        );
+        assert!(sched_a.events_at_step(150).is_empty());
+
+        // Validation errors
+        assert!(ProgressiveGrowSchedule::parse("").is_err());
+        assert!(ProgressiveGrowSchedule::parse("step=0:width+32").is_err());
+        assert!(
+            ProgressiveGrowSchedule::parse("step=10:width+17").is_err(),
+            "non-32-aligned width delta must fail"
+        );
+        assert!(ProgressiveGrowSchedule::parse("step=10:depth+0").is_err());
+        assert!(
+            ProgressiveGrowSchedule::parse("step=20:depth+1,step=10:width+32").is_err(),
+            "decreasing step order must fail"
+        );
+
+        // End-to-end progressive grow mid-run with --train-fast (width +32 at step 2, depth +1 at step 3)
+        let tmp = unique_temp_dir("progressive_grow_e2e");
+        let corpus_path = tmp.join("corpus.txt");
+        let ckpt_dir = tmp.join("ckpt");
+        let corpus = "Progressive growing pretraining identity-preserving width and depth!\n".repeat(32);
+        fs::write(&corpus_path, &corpus).expect("write corpus");
+
+        let mut args = base_args(ckpt_dir.clone());
+        args.data = Some(corpus_path);
+        args.steps = 4;
+        args.batch_size = Some(2);
+        args.seq_len = Some(16);
+        args.d_model = Some(32);
+        args.n_layers = Some(2);
+        args.ffn_mult = Some(4); // d_ffn = 128 == min_ffn_width_for_model(32)
+        args.eval_every = 4;
+        args.save_every = 4;
+        args.train_fast = true;
+        args.progressive_grow = Some("step=2:width+32,step=3:depth+1".to_string());
+
+        let summary = run_train(&args).expect("progressive-grow training must succeed");
+        assert_eq!(summary.steps_completed, 4);
+        assert!(summary.final_train_loss.is_finite());
+
+        let (reloaded_model, reloaded_cfg) =
+            load_checkpoint(&ckpt_dir, &select_inference_device().0)
+                .expect("grown checkpoint must reload cleanly");
+        assert_eq!(reloaded_cfg.model.n_layers, 3);
+        assert_eq!(reloaded_model.blocks.len(), 3);
+        assert_eq!(
+            reloaded_cfg.model.resolved_d_ffn_per_layer(),
+            vec![160, 160, 160]
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn async_checkpoint_writer_atomic_flush_on_drop_and_end_to_end_train() {
+        let tmp = unique_temp_dir("async_ckpt_writer");
+        let ckpt_drop_dir = tmp.join("ckpt_drop");
+        let ckpt_e2e_dir = tmp.join("ckpt_e2e");
+
+        // 1. Direct AsyncCheckpointWriter test verifying atomic flush strictly on Drop!
+        let (device, _) = select_inference_device();
+        device.seed(77);
+        let cfg = SpikingRwkvConfig::new(256, 16, 1).with_ffn_mult(2);
+        let model = cfg.init(&device);
+        let ckpt_cfg = CheckpointConfig {
+            model: cfg.clone(),
+            tokenizer: TextTokenizer::byte().metadata(),
+        };
+        let expected_state = TrainerState {
+            completed_steps: 42,
+            best_val_loss: Some(1.234),
+            tokens_seen: 9999,
+        };
+        {
+            let mut writer = AsyncCheckpointWriter::new().expect("spawn async writer");
+            // Submit twice back-to-back to exercise in-flight join before next save.
+            writer
+                .submit_checkpoint(
+                    ckpt_drop_dir.clone(),
+                    &model,
+                    ckpt_cfg.clone(),
+                    Some(TrainerState {
+                        completed_steps: 21,
+                        best_val_loss: Some(2.0),
+                        tokens_seen: 5000,
+                    }),
+                )
+                .expect("submit #1");
+            writer
+                .submit_checkpoint(
+                    ckpt_drop_dir.clone(),
+                    &model,
+                    ckpt_cfg.clone(),
+                    Some(expected_state.clone()),
+                )
+                .expect("submit #2");
+            // Drop `writer` without calling `finish()` explicitly: Drop must flush atomically!
+        }
+
+        assert!(ckpt_drop_dir.join(WEIGHTS_FILENAME).exists());
+        assert!(ckpt_drop_dir.join(CONFIG_FILENAME).exists());
+        assert!(ckpt_drop_dir.join(TRAINER_STATE_FILENAME).exists());
+        assert!(
+            !ckpt_drop_dir.join(WEIGHTS_TMP_FILENAME).exists(),
+            "no leftover tmp weights file after Drop flush"
+        );
+        assert!(
+            !ckpt_drop_dir.join(CONFIG_TMP_FILENAME).exists(),
+            "no leftover tmp config file after Drop flush"
+        );
+        assert!(
+            !ckpt_drop_dir.join(TRAINER_STATE_TMP_FILENAME).exists(),
+            "no leftover tmp trainer_state file after Drop flush"
+        );
+        let loaded_state = load_trainer_state(&ckpt_drop_dir)
+            .expect("read trainer_state")
+            .expect("trainer_state must be present");
+        assert_eq!(loaded_state, expected_state);
+        let (_reloaded, loaded_cfg) =
+            load_checkpoint(&ckpt_drop_dir, &device).expect("reloaded async checkpoint must be valid");
+        assert_eq!(loaded_cfg, ckpt_cfg);
+
+        // 2. End-to-end `run_train` with `--async-save --ram-resident`
+        let corpus_path = tmp.join("corpus.txt");
+        let bin_path = tmp.join("corpus.bin");
+        let corpus = "Zero-stall async checkpoint writer and ram-resident dataset test!\n".repeat(40);
+        fs::write(&corpus_path, &corpus).expect("write corpus");
+        prepare_binary_dataset(&corpus_path, &TextTokenizer::byte(), &bin_path)
+            .expect("prepare binary dataset");
+
+        let mut args = base_args(ckpt_e2e_dir.clone());
+        args.data_bin = Some(bin_path);
+        args.steps = 4;
+        args.eval_every = 2;
+        args.save_every = 2;
+        args.async_save = true;
+        args.ram_resident = true;
+
+        let summary = run_train(&args).expect("async-save + ram-resident training must succeed");
+        assert_eq!(summary.steps_completed, 4);
+        assert!(summary.final_train_loss.is_finite());
+        assert!(ckpt_e2e_dir.join(WEIGHTS_FILENAME).exists());
+        assert!(ckpt_e2e_dir.join(BEST_WEIGHTS_FILENAME).exists());
+        assert!(!ckpt_e2e_dir.join(WEIGHTS_TMP_FILENAME).exists());
+        assert!(!ckpt_e2e_dir.join(BEST_WEIGHTS_TMP_FILENAME).exists());
+        let (_m2, _c2) = load_checkpoint(&ckpt_e2e_dir, &device)
+            .expect("e2e async-save checkpoint must reload cleanly");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn spikecore_v1_2_cli_flags_parse_and_train_cleanly() {
+        let parsed = CliArgs::try_parse_from([
+            "snn-cli",
+            "--data",
+            "dummy.txt",
+            "--ddp-int8-sync",
+            "--optim-cpu-offload",
+            "--grad-checkpoint-every",
+            "2",
+            "--master-bf16-sr",
+            "--sparse-spike-dw",
+            "--optim-muon",
+            "--flip-dampen-thresh",
+            "0.05",
+            "--async-save",
+            "--ram-resident",
+            "--curriculum-seq",
+            "16:0.5,32:1.0",
+            "--progressive-grow",
+            "step=2:width+32,step=3:depth+1",
+        ])
+        .expect("all SpikeCore v1.1-v1.2 CLI flags must parse");
+
+        assert!(parsed.ddp_int8_sync);
+        assert!(parsed.optim_cpu_offload);
+        assert_eq!(parsed.grad_checkpoint_every, Some(2));
+        assert!(parsed.master_bf16_sr);
+        assert!(parsed.sparse_spike_dw);
+        assert!(parsed.optim_muon);
+        assert!((parsed.flip_dampen_thresh - 0.05).abs() < 1e-6);
+        assert!(parsed.async_save);
+        assert!(parsed.ram_resident);
+        assert_eq!(parsed.curriculum_seq.as_deref(), Some("16:0.5,32:1.0"));
+        assert_eq!(
+            parsed.progressive_grow.as_deref(),
+            Some("step=2:width+32,step=3:depth+1")
+        );
+
+        let tmp = unique_temp_dir("spikecore_v1_2_flags_e2e");
+        let corpus_path = tmp.join("corpus.txt");
+        let ckpt_dir = tmp.join("ckpt");
+        let corpus = "SpikeCore v1.2 full accelerator integration test corpus.\n".repeat(40);
+        fs::write(&corpus_path, &corpus).expect("write corpus");
+
+        let mut args = base_args(ckpt_dir.clone());
+        args.data = Some(corpus_path);
+        args.steps = 3;
+        args.batch_size = Some(2);
+        args.seq_len = Some(16);
+        args.d_model = Some(32);
+        args.n_layers = Some(2);
+        args.ffn_mult = Some(2);
+        args.eval_every = 3;
+        args.save_every = 3;
+        args.train_fast = true;
+        args.grad_checkpoint_every = Some(2);
+        args.sparse_spike_dw = true;
+        args.optim_cpu_offload = true;
+        args.master_bf16_sr = true;
+        args.optim_muon = true;
+        args.flip_dampen_thresh = 0.05;
+        args.async_save = true;
+        args.ram_resident = true;
+
+        let summary = run_train(&args).expect("SpikeCore v1.2 combined flags run_train must succeed");
+        assert_eq!(summary.steps_completed, 3);
+        assert!(summary.final_train_loss.is_finite());
+
+        let cfg = load_checkpoint_config(&ckpt_dir).expect("load config.json");
+        assert_eq!(cfg.model.grad_checkpoint_every, 2);
 
         let _ = fs::remove_dir_all(&tmp);
     }

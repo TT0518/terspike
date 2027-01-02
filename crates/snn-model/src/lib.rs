@@ -36,8 +36,8 @@ pub use presets::{
 pub use topology::*;
 pub use train_fast_ctx::{
     CachedTernaryEntry, ChunkedCeOutput, DEFAULT_CE_CHUNK_TOKENS, DeviceMetricsAccumulator,
-    StepWeightCache, TernaryQuantOutput, TrainFastBackwardOutput, TrainFastStepTimings,
-    chunked_fused_ce_forward_backward,
+    StepWeightCache, TernaryQuantOutput, TrainFastBackwardOutput, TrainFastContext,
+    TrainFastStepTimings, chunked_fused_ce_forward_backward,
 };
 
 use std::fs::{self, File};
@@ -456,6 +456,14 @@ pub struct SpikingRwkvConfig {
     /// Defaults to `false` for backward compatibility.
     #[serde(default)]
     pub grad_checkpoint: bool,
+    /// Selective gradient checkpointing stride (`0` = disabled / fall back to `grad_checkpoint`).
+    ///
+    /// When `grad_checkpoint_every >= 1`, ONLY layers where `layer_idx % grad_checkpoint_every == 0`
+    /// are checkpointed (recomputed during backward), while non-checkpointed layers remain attached
+    /// to the autodiff graph with zero extra recompute (`1` = every layer, `2` = half the layers,
+    /// `3` = 1/3 of layers). Defaults to `0` for 100% backward compatibility with existing configs.
+    #[serde(default)]
+    pub grad_checkpoint_every: usize,
     /// Task 8 ablation baseline: replaces LIF spikes with continuous `silu` (TimeMix) and
     /// `relu(x)^2` (ChannelMix) and uses dense FP32 `Linear` projections across all layers
     /// for apples-to-apples dense RWKV vs Spiking-RWKV × BitNet comparison.
@@ -519,6 +527,7 @@ impl SpikingRwkvConfig {
             decay_lora_rank: default_decay_lora_rank(),
             tie_embeddings: false,
             grad_checkpoint: false,
+            grad_checkpoint_every: 0,
             use_dense_baseline: false,
             no_spike_ternary: false,
             anchored_decay: false,
@@ -580,6 +589,44 @@ impl SpikingRwkvConfig {
     pub fn with_grad_checkpoint(mut self, enabled: bool) -> Self {
         self.grad_checkpoint = enabled;
         self
+    }
+
+    /// Sets selective gradient checkpointing stride (`0` = fall back to [`Self::grad_checkpoint`],
+    /// `1` = checkpoint every layer, `2` = checkpoint half the layers, `N` = checkpoint layers
+    /// where `layer_idx % N == 0`).
+    pub fn with_grad_checkpoint_every(mut self, every: usize) -> Self {
+        self.grad_checkpoint_every = every;
+        self
+    }
+
+    /// Returns the effective gradient checkpointing stride (`0` = disabled, `>= 1` = checkpoint
+    /// layers where `layer_idx % every == 0`).
+    ///
+    /// When `grad_checkpoint_every >= 1`, it overrides `grad_checkpoint`; when `0`, falls back
+    /// to `grad_checkpoint` (`true` -> `1`, `false` -> `0`).
+    #[inline]
+    pub const fn effective_grad_checkpoint_every(&self) -> usize {
+        if self.grad_checkpoint_every >= 1 {
+            self.grad_checkpoint_every
+        } else if self.grad_checkpoint {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Returns `true` when layer `layer_idx` is checkpointed (recomputed during backward).
+    #[inline]
+    pub const fn is_layer_checkpointed(&self, layer_idx: usize) -> bool {
+        let every = self.effective_grad_checkpoint_every();
+        every >= 1 && layer_idx.is_multiple_of(every)
+    }
+
+    /// Returns `true` when gradient checkpointing (`grad_checkpoint` or `grad_checkpoint_every >= 1`)
+    /// is active.
+    #[inline]
+    pub const fn uses_grad_checkpoint(&self) -> bool {
+        self.effective_grad_checkpoint_every() >= 1
     }
 
     /// Enables or disables dense RWKV baseline mode (`silu` / `relu^2` + dense `Linear` layers).
@@ -2956,8 +3003,8 @@ impl SpikingRwkv {
         )
     }
 
-    /// Executes forward + backward with optional **block-level gradient checkpointing**
-    /// (controlled by `self.config.grad_checkpoint`).
+    /// Executes forward + backward with optional **block-level / selective gradient checkpointing**
+    /// (controlled by `self.config.grad_checkpoint_every` / `self.config.grad_checkpoint`).
     pub fn forward_backward_checkpointed<F>(
         &self,
         tokens: Tensor<2, Int>,
@@ -2972,9 +3019,10 @@ impl SpikingRwkv {
         })
     }
 
-    /// Executes forward + backward with optional **block-level gradient checkpointing**,
+    /// Executes forward + backward with optional **block-level / selective gradient checkpointing**,
     /// passing `(logits [B, T, V], hidden [B, T, d_model])` to `loss_fn` (supporting both
-    /// standard CE/SFT/GRPO and hidden-state Knowledge Distillation with `--grad-checkpoint`).
+    /// standard CE/SFT/GRPO and hidden-state Knowledge Distillation with `--grad-checkpoint` or
+    /// `--grad-checkpoint-every`).
     pub fn forward_backward_checkpointed_with_hidden<F>(
         &self,
         tokens: Tensor<2, Int>,
@@ -2984,7 +3032,8 @@ impl SpikingRwkv {
     where
         F: FnOnce(Tensor<3>, Tensor<3>) -> Tensor<1>,
     {
-        if !self.config.grad_checkpoint || !self.embed.weight.val().is_autodiff() {
+        let ckpt_every = self.config.effective_grad_checkpoint_every();
+        if ckpt_every == 0 || !self.embed.weight.val().is_autodiff() {
             let (out, hidden) = self.forward_with_hidden(tokens);
             let raw_loss = loss_fn(out.logits, hidden);
             let loss = raw_loss.clone().into_scalar::<f32>();
@@ -3003,23 +3052,33 @@ impl SpikingRwkv {
             };
         }
 
+        enum SavedStage {
+            Checkpointed {
+                layer_idx: usize,
+                x_in_inner: Box<Tensor<3>>,
+            },
+            AttachedSegment(Box<(Tensor<3>, Tensor<3>)>),
+        }
+
         let ad_strategy = self.embed.weight.val().gradient_checkpointing_strategy();
         let to_ad = |t: Tensor<3>| -> Tensor<3> {
-            let t = t.autodiff();
+            let t = t.without_autodiff().autodiff();
             match ad_strategy {
                 Some(strategy) => t.with_gradient_checkpointing_strategy(strategy),
                 None => t,
             }
         };
 
-        // 1. No-grad forward pass: store only `[B, T, d_model]` block boundary activations.
+        // 1. Selective forward pass:
+        //    - Checkpointed layers (`layer_idx % ckpt_every == 0`) execute no-grad and store ONLY
+        //      their `[B, T, d_model]` boundary input for recomputation during backward.
+        //    - Non-checkpointed layers remain attached to the autodiff graph for zero-recompute VJP.
         let valid_model = self.valid();
         let tokens_inner = tokens.clone().without_autodiff();
         let inner_device = tokens_inner.device();
 
         let mut x_inner = valid_model.embed.forward(tokens_inner);
-        let mut block_inputs: Vec<Tensor<3>> = Vec::with_capacity(self.blocks.len() + 1);
-        block_inputs.push(x_inner.clone());
+        let mut stages: Vec<SavedStage> = Vec::with_capacity(self.blocks.len());
 
         let d_model_f = self.config.d_model as f32;
         let mut fire_weighted_sum = Tensor::<1>::zeros([1], &inner_device);
@@ -3027,24 +3086,61 @@ impl SpikingRwkv {
         let mut w_zero_weighted_sum = Tensor::<1>::zeros([1], &inner_device);
         let mut w_zero_weight_total = 0.0f32;
 
-        for block in &valid_model.blocks {
-            let d_ffn_f = block.channel_mix.d_ffn as f32;
-            let blk = block.forward(x_inner);
-            x_inner = blk.out;
-            block_inputs.push(x_inner.clone());
-            fire_weighted_sum = fire_weighted_sum + blk.time_fire_rate * d_model_f;
-            fire_weight_total += d_model_f;
-            fire_weighted_sum = fire_weighted_sum + blk.chan_fire_rate * d_ffn_f;
-            fire_weight_total += d_ffn_f;
-            if let Some(wz) = blk.time_w_zero {
-                let w_cnt = block.time_mix_ternary_num_weights() as f32;
-                w_zero_weighted_sum = w_zero_weighted_sum + wz * w_cnt;
-                w_zero_weight_total += w_cnt;
-            }
-            if let Some(wz) = blk.chan_w_zero {
-                let w_cnt = block.channel_mix.ternary_num_weights() as f32;
-                w_zero_weighted_sum = w_zero_weighted_sum + wz * w_cnt;
-                w_zero_weight_total += w_cnt;
+        let n_layers = self.blocks.len();
+        let mut layer_idx = 0usize;
+        while layer_idx < n_layers {
+            if layer_idx.is_multiple_of(ckpt_every) {
+                stages.push(SavedStage::Checkpointed {
+                    layer_idx,
+                    x_in_inner: Box::new(x_inner.clone()),
+                });
+                let block = &valid_model.blocks[layer_idx];
+                let d_ffn_f = block.channel_mix.d_ffn as f32;
+                let blk = block.forward(x_inner);
+                x_inner = blk.out;
+                fire_weighted_sum = fire_weighted_sum + blk.time_fire_rate * d_model_f;
+                fire_weight_total += d_model_f;
+                fire_weighted_sum = fire_weighted_sum + blk.chan_fire_rate * d_ffn_f;
+                fire_weight_total += d_ffn_f;
+                if let Some(wz) = blk.time_w_zero {
+                    let w_cnt = block.time_mix_ternary_num_weights() as f32;
+                    w_zero_weighted_sum = w_zero_weighted_sum + wz * w_cnt;
+                    w_zero_weight_total += w_cnt;
+                }
+                if let Some(wz) = blk.chan_w_zero {
+                    let w_cnt = block.channel_mix.ternary_num_weights() as f32;
+                    w_zero_weighted_sum = w_zero_weighted_sum + wz * w_cnt;
+                    w_zero_weight_total += w_cnt;
+                }
+                layer_idx += 1;
+            } else {
+                let x_seg_in = to_ad(x_inner).require_grad();
+                let mut x_ad = x_seg_in.clone();
+                while layer_idx < n_layers && !layer_idx.is_multiple_of(ckpt_every) {
+                    let block = &self.blocks[layer_idx];
+                    let d_ffn_f = block.channel_mix.d_ffn as f32;
+                    let blk = block.forward(x_ad);
+                    x_ad = blk.out;
+                    fire_weighted_sum =
+                        fire_weighted_sum + blk.time_fire_rate.without_autodiff() * d_model_f;
+                    fire_weight_total += d_model_f;
+                    fire_weighted_sum =
+                        fire_weighted_sum + blk.chan_fire_rate.without_autodiff() * d_ffn_f;
+                    fire_weight_total += d_ffn_f;
+                    if let Some(wz) = blk.time_w_zero {
+                        let w_cnt = block.time_mix_ternary_num_weights() as f32;
+                        w_zero_weighted_sum = w_zero_weighted_sum + wz.without_autodiff() * w_cnt;
+                        w_zero_weight_total += w_cnt;
+                    }
+                    if let Some(wz) = blk.chan_w_zero {
+                        let w_cnt = block.channel_mix.ternary_num_weights() as f32;
+                        w_zero_weighted_sum = w_zero_weighted_sum + wz.without_autodiff() * w_cnt;
+                        w_zero_weight_total += w_cnt;
+                    }
+                    layer_idx += 1;
+                }
+                x_inner = x_ad.clone().without_autodiff();
+                stages.push(SavedStage::AttachedSegment(Box::new((x_seg_in, x_ad))));
             }
         }
         drop(valid_model);
@@ -3062,8 +3158,7 @@ impl SpikingRwkv {
         let eff_ops = effective_synapse_rate(avg_fire_rate, avg_w_zero);
 
         // 2. Autodiff head (`ln_out` + `lm_head` / tied `embed`) + loss backward.
-        let x_final_inner = block_inputs.pop().expect("final hidden state must exist");
-        let x_final = to_ad(x_final_inner).require_grad();
+        let x_final = to_ad(x_inner).require_grad();
         let use_bf16 = self.amp_policy(&x_final.device()).is_bf16_active();
         let h = self.ln_out.forward(x_final.clone());
         let logits = self.lm_head_forward_3d(h.clone(), use_bf16);
@@ -3083,18 +3178,35 @@ impl SpikingRwkv {
         let head_gp = GradientsParams::from_grads(head_grads, self);
         grad_accum.accumulate(self, head_gp);
 
-        // 3. Reverse per-block recomputation + VJP backward (O(1) active block tape).
-        for i in (0..self.blocks.len()).rev() {
-            let x_in_inner = block_inputs.pop().expect("saved block input must exist");
-            let x_in = to_ad(x_in_inner).require_grad();
-            let blk = self.blocks[i].forward(x_in.clone());
-            let vjp = (blk.out * to_ad(d_x)).sum();
-            let mut blk_grads = vjp.backward();
-            d_x = x_in
-                .grad_remove(&mut blk_grads)
-                .expect("block backward must produce gradient wrt block input");
-            let blk_gp = GradientsParams::from_grads(blk_grads, &self.blocks[i]);
-            grad_accum.accumulate(self, blk_gp);
+        // 3. Reverse selective backward: recompute ONLY checkpointed layers, and differentiate
+        //    directly through attached non-checkpointed segments with zero extra recompute.
+        for stage in stages.into_iter().rev() {
+            match stage {
+                SavedStage::Checkpointed {
+                    layer_idx,
+                    x_in_inner,
+                } => {
+                    let x_in = to_ad(*x_in_inner).require_grad();
+                    let blk = self.blocks[layer_idx].forward(x_in.clone());
+                    let vjp = (blk.out * to_ad(d_x)).sum();
+                    let mut blk_grads = vjp.backward();
+                    d_x = x_in
+                        .grad_remove(&mut blk_grads)
+                        .expect("block backward must produce gradient wrt block input");
+                    let blk_gp = GradientsParams::from_grads(blk_grads, &self.blocks[layer_idx]);
+                    grad_accum.accumulate(self, blk_gp);
+                }
+                SavedStage::AttachedSegment(seg) => {
+                    let (x_in_ad, x_out_ad) = *seg;
+                    let vjp = (x_out_ad * to_ad(d_x)).sum();
+                    let mut seg_grads = vjp.backward();
+                    d_x = x_in_ad
+                        .grad_remove(&mut seg_grads)
+                        .expect("attached segment backward must produce gradient wrt segment input");
+                    let seg_gp = GradientsParams::from_grads(seg_grads, self);
+                    grad_accum.accumulate(self, seg_gp);
+                }
+            }
         }
 
         // 4. Embedding backward (accumulates onto tied lm_head embed grad when tie_embeddings=true).
@@ -3218,7 +3330,8 @@ impl SpikingRwkv {
             }
         };
 
-        if !self.config.grad_checkpoint || !self.embed.weight.val().is_autodiff() {
+        let ckpt_every = self.config.effective_grad_checkpoint_every();
+        if ckpt_every == 0 || !self.embed.weight.val().is_autodiff() {
             let fwd_start = std::time::Instant::now();
             let (h_norm, fire_rate_tensor, w_zero_tensor) =
                 self.forward_hidden_train_fast(tokens, cache);
@@ -3274,7 +3387,15 @@ impl SpikingRwkv {
             };
         }
 
-        // Block-level Gradient Checkpointing (`self.config.grad_checkpoint == true`)
+        // Selective / Block-level Gradient Checkpointing (`ckpt_every >= 1`)
+        enum SavedFastStage {
+            Checkpointed {
+                layer_idx: usize,
+                x_in_inner: Box<Tensor<3>>,
+            },
+            AttachedSegment(Box<(Tensor<3>, Tensor<3>)>),
+        }
+
         let ad_strategy = self.embed.weight.val().gradient_checkpointing_strategy();
         let to_ad = |t: Tensor<3>| -> Tensor<3> {
             let t = t.without_autodiff().autodiff();
@@ -3284,14 +3405,17 @@ impl SpikingRwkv {
             }
         };
 
-        // 1. No-grad forward pass using `StepWeightCache`: store only `[B, T, d_model]` block boundaries.
+        // 1. Selective forward pass using `StepWeightCache`:
+        //    - Checkpointed layers (`layer_idx % ckpt_every == 0`) run no-grad and keep only their
+        //      `[B, T, d_model]` boundary input.
+        //    - Non-checkpointed layers remain attached to the autodiff graph with zero recompute.
         let fwd_start = std::time::Instant::now();
         let valid_model = self.valid();
         let tokens_inner = tokens.clone().without_autodiff();
         let inner_device = tokens_inner.device();
 
         let mut x_inner = valid_model.embed.forward(tokens_inner);
-        let mut block_inputs: Vec<Tensor<3>> = Vec::with_capacity(self.blocks.len());
+        let mut stages: Vec<SavedFastStage> = Vec::with_capacity(self.blocks.len());
 
         let d_model_f = self.config.d_model as f32;
         let mut fire_weighted_sum = Tensor::<1>::zeros([1], &inner_device);
@@ -3300,26 +3424,67 @@ impl SpikingRwkv {
         let mut w_zero_weighted_sum = Tensor::<1>::zeros([1], &inner_device);
         let mut w_zero_weight_total = 0.0f32;
 
-        for block in &valid_model.blocks {
-            let d_ffn_f = block.channel_mix.d_ffn as f32;
-            block_inputs.push(x_inner.clone());
-            let blk = block.forward_train_fast(x_inner, cache);
-            x_inner = blk.out;
-            fire_weighted_sum = fire_weighted_sum + blk.time_fire_rate.mul_scalar(d_model_f);
-            fire_weight_total += d_model_f;
-            fire_weighted_sum = fire_weighted_sum + blk.chan_fire_rate.mul_scalar(d_ffn_f);
-            fire_weight_total += d_ffn_f;
-            if precomputed_wz.is_none() {
-                if let Some(wz) = blk.time_w_zero {
-                    let w_cnt = block.time_mix_ternary_num_weights() as f32;
-                    w_zero_weighted_sum = w_zero_weighted_sum + wz.mul_scalar(w_cnt);
-                    w_zero_weight_total += w_cnt;
+        let n_layers = self.blocks.len();
+        let mut layer_idx = 0usize;
+        while layer_idx < n_layers {
+            if layer_idx.is_multiple_of(ckpt_every) {
+                stages.push(SavedFastStage::Checkpointed {
+                    layer_idx,
+                    x_in_inner: Box::new(x_inner.clone()),
+                });
+                let block = &valid_model.blocks[layer_idx];
+                let d_ffn_f = block.channel_mix.d_ffn as f32;
+                let blk = block.forward_train_fast(x_inner, cache);
+                x_inner = blk.out;
+                fire_weighted_sum = fire_weighted_sum + blk.time_fire_rate.mul_scalar(d_model_f);
+                fire_weight_total += d_model_f;
+                fire_weighted_sum = fire_weighted_sum + blk.chan_fire_rate.mul_scalar(d_ffn_f);
+                fire_weight_total += d_ffn_f;
+                if precomputed_wz.is_none() {
+                    if let Some(wz) = blk.time_w_zero {
+                        let w_cnt = block.time_mix_ternary_num_weights() as f32;
+                        w_zero_weighted_sum = w_zero_weighted_sum + wz.mul_scalar(w_cnt);
+                        w_zero_weight_total += w_cnt;
+                    }
+                    if let Some(wz) = blk.chan_w_zero {
+                        let w_cnt = block.channel_mix.ternary_num_weights() as f32;
+                        w_zero_weighted_sum = w_zero_weighted_sum + wz.mul_scalar(w_cnt);
+                        w_zero_weight_total += w_cnt;
+                    }
                 }
-                if let Some(wz) = blk.chan_w_zero {
-                    let w_cnt = block.channel_mix.ternary_num_weights() as f32;
-                    w_zero_weighted_sum = w_zero_weighted_sum + wz.mul_scalar(w_cnt);
-                    w_zero_weight_total += w_cnt;
+                layer_idx += 1;
+            } else {
+                let x_seg_in = to_ad(x_inner).require_grad();
+                let mut x_ad = x_seg_in.clone();
+                while layer_idx < n_layers && !layer_idx.is_multiple_of(ckpt_every) {
+                    let block = &self.blocks[layer_idx];
+                    let d_ffn_f = block.channel_mix.d_ffn as f32;
+                    let blk = block.forward_train_fast(x_ad, cache);
+                    x_ad = blk.out;
+                    fire_weighted_sum = fire_weighted_sum
+                        + blk.time_fire_rate.without_autodiff().mul_scalar(d_model_f);
+                    fire_weight_total += d_model_f;
+                    fire_weighted_sum = fire_weighted_sum
+                        + blk.chan_fire_rate.without_autodiff().mul_scalar(d_ffn_f);
+                    fire_weight_total += d_ffn_f;
+                    if precomputed_wz.is_none() {
+                        if let Some(wz) = blk.time_w_zero {
+                            let w_cnt = block.time_mix_ternary_num_weights() as f32;
+                            w_zero_weighted_sum =
+                                w_zero_weighted_sum + wz.without_autodiff().mul_scalar(w_cnt);
+                            w_zero_weight_total += w_cnt;
+                        }
+                        if let Some(wz) = blk.chan_w_zero {
+                            let w_cnt = block.channel_mix.ternary_num_weights() as f32;
+                            w_zero_weighted_sum =
+                                w_zero_weighted_sum + wz.without_autodiff().mul_scalar(w_cnt);
+                            w_zero_weight_total += w_cnt;
+                        }
+                    }
+                    layer_idx += 1;
                 }
+                x_inner = x_ad.clone().without_autodiff();
+                stages.push(SavedFastStage::AttachedSegment(Box::new((x_seg_in, x_ad))));
             }
         }
         let h_norm_inner = valid_model.ln_out.forward(x_inner.clone());
@@ -3361,7 +3526,7 @@ impl SpikingRwkv {
         );
         let ce_loss_ms = ce_start.elapsed().as_secs_f64() * 1000.0;
 
-        // 3. Seeded `ln_out` backward + reverse block-by-block recomputation (using `cache` with 0 re-quantizations!).
+        // 3. Seeded `ln_out` backward + reverse selective recomputation (using `cache` with 0 re-quantizations!).
         let bwd_start = std::time::Instant::now();
         let x_final = to_ad(x_inner).require_grad();
         let h_ad = self.ln_out.forward(x_final.clone());
@@ -3375,17 +3540,33 @@ impl SpikingRwkv {
         let ln_gp = GradientsParams::from_grads(ln_grads, &self.ln_out);
         grad_accum.accumulate(self, ln_gp);
 
-        for i in (0..self.blocks.len()).rev() {
-            let x_in_inner = block_inputs.pop().expect("saved block input must exist");
-            let x_in = to_ad(x_in_inner).require_grad();
-            let blk = self.blocks[i].forward_train_fast(x_in.clone(), cache);
-            let vjp = (blk.out * to_ad(d_x)).sum();
-            let mut blk_grads = vjp.backward();
-            d_x = x_in
-                .grad_remove(&mut blk_grads)
-                .expect("block backward must produce gradient wrt block input");
-            let blk_gp = GradientsParams::from_grads(blk_grads, &self.blocks[i]);
-            grad_accum.accumulate(self, blk_gp);
+        for stage in stages.into_iter().rev() {
+            match stage {
+                SavedFastStage::Checkpointed {
+                    layer_idx,
+                    x_in_inner,
+                } => {
+                    let x_in = to_ad(*x_in_inner).require_grad();
+                    let blk = self.blocks[layer_idx].forward_train_fast(x_in.clone(), cache);
+                    let vjp = (blk.out * to_ad(d_x)).sum();
+                    let mut blk_grads = vjp.backward();
+                    d_x = x_in
+                        .grad_remove(&mut blk_grads)
+                        .expect("block backward must produce gradient wrt block input");
+                    let blk_gp = GradientsParams::from_grads(blk_grads, &self.blocks[layer_idx]);
+                    grad_accum.accumulate(self, blk_gp);
+                }
+                SavedFastStage::AttachedSegment(seg) => {
+                    let (x_in_ad, x_out_ad) = *seg;
+                    let vjp = (x_out_ad * to_ad(d_x)).sum();
+                    let mut seg_grads = vjp.backward();
+                    d_x = x_in_ad
+                        .grad_remove(&mut seg_grads)
+                        .expect("attached segment backward must produce gradient wrt segment input");
+                    let seg_gp = GradientsParams::from_grads(seg_grads, self);
+                    grad_accum.accumulate(self, seg_gp);
+                }
+            }
         }
 
         if self.embed.weight.is_require_grad() {
@@ -7919,6 +8100,216 @@ mod tests {
             assert!(
                 max_grad_diff < 1e-4,
                 "[{label}] grad_checkpoint gradient mismatch: max_abs_diff={max_grad_diff:.6e} >= 1e-4"
+            );
+        }
+    }
+
+    #[test]
+    fn selective_grad_checkpoint_every_0_1_2_3_matches_exact_forward_and_gradients() {
+        use burn::module::{Module, ModuleVisitor, Param};
+
+        struct ParamGradCollector<'a> {
+            grads: &'a GradientsParams,
+            entries: Vec<(ParamId, Vec<f32>)>,
+        }
+
+        impl ModuleVisitor for ParamGradCollector<'_> {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+                let g = self
+                    .grads
+                    .get::<D>(param.id)
+                    .unwrap_or_else(|| panic!("missing gradient for param {:?}", param.id));
+                let vals = g
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .expect("grad tensor to Vec<f32>");
+                self.entries.push((param.id, vals));
+            }
+        }
+
+        // 1. Config serde backward compatibility & stride resolution semantics
+        let legacy_json = r#"{"vocab_size":24,"d_model":16,"n_layers":6,"grad_checkpoint":true}"#;
+        let legacy_cfg: SpikingRwkvConfig =
+            serde_json::from_str(legacy_json).expect("legacy config.json without grad_checkpoint_every must parse");
+        assert_eq!(legacy_cfg.grad_checkpoint_every, 0);
+        assert!(legacy_cfg.grad_checkpoint);
+        assert_eq!(legacy_cfg.effective_grad_checkpoint_every(), 1);
+        assert!(legacy_cfg.uses_grad_checkpoint());
+        assert!((0..6).all(|l| legacy_cfg.is_layer_checkpointed(l)));
+
+        let off_cfg = SpikingRwkvConfig::new(24, 16, 6);
+        assert_eq!(off_cfg.grad_checkpoint_every, 0);
+        assert_eq!(off_cfg.effective_grad_checkpoint_every(), 0);
+        assert!(!off_cfg.uses_grad_checkpoint());
+        assert!((0..6).all(|l| !off_cfg.is_layer_checkpointed(l)));
+
+        let every2_cfg = SpikingRwkvConfig::new(24, 16, 6).with_grad_checkpoint_every(2);
+        assert_eq!(every2_cfg.effective_grad_checkpoint_every(), 2);
+        assert!(every2_cfg.uses_grad_checkpoint());
+        assert_eq!(
+            (0..6).map(|l| every2_cfg.is_layer_checkpointed(l)).collect::<Vec<_>>(),
+            vec![true, false, true, false, true, false]
+        );
+
+        let every3_cfg = SpikingRwkvConfig::new(24, 16, 6).with_grad_checkpoint_every(3);
+        assert_eq!(every3_cfg.effective_grad_checkpoint_every(), 3);
+        assert_eq!(
+            (0..6).map(|l| every3_cfg.is_layer_checkpointed(l)).collect::<Vec<_>>(),
+            vec![true, false, false, true, false, false]
+        );
+
+        // 2. Exact forward & gradient parity across every = 0 (off), 1, 2, 3 on 6-layer mini SpikingRwkv
+        //    Tests BOTH `forward_backward_checkpointed_with_hidden` AND `forward_backward_train_fast`.
+        let base_cfg = SpikingRwkvConfig::new(24, 16, 6)
+            .with_ffn_mult(2)
+            .with_bitlinear_all(true)
+            .with_dynamic_decay(true)
+            .with_decay_lora_rank(8)
+            .with_anchored_decay(true)
+            .with_tie_embeddings(true);
+
+        let token_data = vec![1i64, 5, 12, 3, 19, 7, 0, 23, 2, 14, 9, 6];
+        let target_data = vec![5i64, 12, 3, 19, 7, 2, 23, 2, 14, 9, 6, 1];
+
+        let ad_dev_ref = test_device().autodiff();
+        let model_ref = deterministic_spiking_rwkv(
+            &base_cfg.clone().with_grad_checkpoint(false).with_grad_checkpoint_every(0),
+            0x5E1E_C701,
+            &ad_dev_ref,
+        );
+        let tokens_ref = Tensor::<2, Int>::from_data(
+            TensorData::new(token_data.clone(), [2, 6]),
+            &ad_dev_ref,
+        );
+        let targets_ref = Tensor::<2, Int>::from_data(
+            TensorData::new(target_data.clone(), [2, 6]),
+            &ad_dev_ref,
+        );
+        let out_ref = model_ref.forward_backward_checkpointed_with_hidden(
+            tokens_ref.clone(),
+            0.5,
+            |logits, hidden| (logits.clone() * logits).mean() + (hidden.clone() * hidden).mean() * 0.25,
+        );
+        let mut col_ref = ParamGradCollector {
+            grads: &out_ref.grads,
+            entries: Vec::new(),
+        };
+        model_ref.visit(&mut col_ref);
+        assert!(!col_ref.entries.is_empty());
+
+        let mut cache_ref = StepWeightCache::new();
+        cache_ref.refresh(&model_ref);
+        let fast_ref = model_ref.forward_backward_train_fast(
+            tokens_ref,
+            targets_ref,
+            None,
+            &cache_ref,
+            5,
+            0.5,
+        );
+        let fast_ref_loss = fast_ref.loss_tensor.into_scalar::<f32>();
+        let mut col_fast_ref = ParamGradCollector {
+            grads: &fast_ref.grads,
+            entries: Vec::new(),
+        };
+        model_ref.visit(&mut col_fast_ref);
+
+        for every in [1usize, 2, 3] {
+            let ad_dev = test_device().autodiff();
+            let cfg = base_cfg
+                .clone()
+                .with_grad_checkpoint(false)
+                .with_grad_checkpoint_every(every);
+            let model = deterministic_spiking_rwkv(&cfg, 0x5E1E_C701, &ad_dev);
+            let tokens = Tensor::<2, Int>::from_data(
+                TensorData::new(token_data.clone(), [2, 6]),
+                &ad_dev,
+            );
+            let targets = Tensor::<2, Int>::from_data(
+                TensorData::new(target_data.clone(), [2, 6]),
+                &ad_dev,
+            );
+
+            // Standard checkpointed_with_hidden parity
+            let out = model.forward_backward_checkpointed_with_hidden(
+                tokens.clone(),
+                0.5,
+                |logits, hidden| {
+                    (logits.clone() * logits).mean() + (hidden.clone() * hidden).mean() * 0.25
+                },
+            );
+            assert!(
+                (out_ref.loss - out.loss).abs() < 1e-5,
+                "[every={every}] loss mismatch: ref={} got={}",
+                out_ref.loss,
+                out.loss
+            );
+            assert!(
+                (out_ref.avg_fire_rate - out.avg_fire_rate).abs() < 1e-6,
+                "[every={every}] fire_rate mismatch: ref={} got={}",
+                out_ref.avg_fire_rate,
+                out.avg_fire_rate
+            );
+            assert!(
+                (out_ref.avg_w_zero - out.avg_w_zero).abs() < 1e-6,
+                "[every={every}] w_zero mismatch: ref={} got={}",
+                out_ref.avg_w_zero,
+                out.avg_w_zero
+            );
+
+            let mut col = ParamGradCollector {
+                grads: &out.grads,
+                entries: Vec::new(),
+            };
+            model.visit(&mut col);
+            assert_eq!(col_ref.entries.len(), col.entries.len());
+
+            let mut max_diff = 0.0f32;
+            for ((_, g_ref), (_, g_got)) in col_ref.entries.iter().zip(col.entries.iter()) {
+                for (&a, &b) in g_ref.iter().zip(g_got.iter()) {
+                    assert!(a.is_finite() && b.is_finite());
+                    max_diff = max_diff.max((a - b).abs());
+                }
+            }
+            assert!(
+                max_diff < 1e-4,
+                "[every={every}] forward_backward_checkpointed_with_hidden grad mismatch: max_abs_diff={max_diff:.6e} >= 1e-4"
+            );
+
+            // train_fast parity + verify StepWeightCache quantization count stays 1x
+            let mut cache = StepWeightCache::new();
+            cache.refresh(&model);
+            let q_before = cache.quantize_call_count();
+            let fast_out = model.forward_backward_train_fast(tokens, targets, None, &cache, 5, 0.5);
+            assert_eq!(
+                cache.quantize_call_count(),
+                q_before,
+                "[every={every}] StepWeightCache must perform 0 re-quantizations during selective GC"
+            );
+            let fast_loss = fast_out.loss_tensor.into_scalar::<f32>();
+            assert!(
+                (fast_ref_loss - fast_loss).abs() < 1e-5,
+                "[every={every}] train_fast loss mismatch: ref={fast_ref_loss} got={fast_loss}"
+            );
+
+            let mut col_fast = ParamGradCollector {
+                grads: &fast_out.grads,
+                entries: Vec::new(),
+            };
+            model.visit(&mut col_fast);
+            assert_eq!(col_fast_ref.entries.len(), col_fast.entries.len());
+
+            let mut max_fast_diff = 0.0f32;
+            for ((_, g_ref), (_, g_got)) in col_fast_ref.entries.iter().zip(col_fast.entries.iter())
+            {
+                for (&a, &b) in g_ref.iter().zip(g_got.iter()) {
+                    assert!(a.is_finite() && b.is_finite());
+                    max_fast_diff = max_fast_diff.max((a - b).abs());
+                }
+            }
+            assert!(
+                max_fast_diff < 1e-4,
+                "[every={every}] train_fast grad mismatch: max_abs_diff={max_fast_diff:.6e} >= 1e-4"
             );
         }
     }

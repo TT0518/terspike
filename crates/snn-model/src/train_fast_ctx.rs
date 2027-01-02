@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use burn::module::ParamId;
 use burn::optim::GradientsParams;
@@ -88,7 +88,12 @@ pub struct StepWeightCache {
     cached_w_zero: Option<Tensor<1>>,
     refresh_steps: usize,
     quantize_calls: AtomicUsize,
+    sparse_spike_dw: AtomicBool,
 }
+
+/// Public context alias for `--train-fast` per-step weight cache & kernel toggles
+/// (including `--sparse-spike-dw`).
+pub type TrainFastContext = StepWeightCache;
 
 impl Default for StepWeightCache {
     fn default() -> Self {
@@ -97,14 +102,37 @@ impl Default for StepWeightCache {
 }
 
 impl StepWeightCache {
-    /// Creates an empty [`StepWeightCache`].
+    /// Creates an empty [`StepWeightCache`] / [`TrainFastContext`] with `sparse_spike_dw = false`.
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
             cached_w_zero: None,
             refresh_steps: 0,
             quantize_calls: AtomicUsize::new(0),
+            sparse_spike_dw: AtomicBool::new(false),
         }
+    }
+
+    /// Enables or disables routing spike-input [`crate::BitLinear`] weight gradients
+    /// (`dW = S^T @ dY`) through `snn_kernels::train_fast::sparse_spike_dw` during `--train-fast`
+    /// backward passes (default `false`). Preserved across [`Self::refresh`] and [`Self::invalidate`].
+    #[inline]
+    pub fn set_sparse_spike_dw(&self, enabled: bool) {
+        self.sparse_spike_dw.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns `true` when sparse spike `dW = S^T @ dY` routing is enabled for spike-input
+    /// [`crate::BitLinear`] layers.
+    #[inline]
+    pub fn sparse_spike_dw_enabled(&self) -> bool {
+        self.sparse_spike_dw.load(Ordering::Relaxed)
+    }
+
+    /// Builder-style helper to configure [`Self::set_sparse_spike_dw`].
+    #[inline]
+    pub fn with_sparse_spike_dw(self, enabled: bool) -> Self {
+        self.set_sparse_spike_dw(enabled);
+        self
     }
 
     /// Quantizes every `BitLinear` and `Int8BitLinear` parameter in `model` **once** (detaching
@@ -406,7 +434,8 @@ mod ste_bridge {
         ops::{Backward, Ops, OpsKind},
     };
     use burn::backend::{
-        Backend, Dispatch, ExtensionType, FloatDType, TensorMetadata, backend_extension,
+        AutodiffBackend, Backend, BackendTensor, Dispatch, DispatchAutodiffContext, DispatchTensor,
+        DispatchTensorKind, ExtensionType, FloatDType, TensorMetadata, backend_extension,
         tensor::FloatTensor,
     };
     use burn::tensor::{DType, Shape};
@@ -441,6 +470,14 @@ mod ste_bridge {
             gamma_f32: FloatTensor<Self>,
             #[extension_type] dx_row_scale_f32: OptionalDxScale<Self>,
             use_bf16: bool,
+            use_sparse_spike_dw: bool,
+        ) -> FloatTensor<Self>;
+
+        /// Computes sparse spike weight gradient `dW = S^T @ dY` (`[d_in, d_out]` FP32) via
+        /// [`snn_kernels::train_fast::sparse_spike_dw`] directly on the concrete inner backend.
+        fn sparse_spike_dw_backend(
+            spikes_2d: FloatTensor<Self>,
+            grad_y_2d: FloatTensor<Self>,
         ) -> FloatTensor<Self>;
     }
 
@@ -455,8 +492,28 @@ mod ste_bridge {
             _gamma_f32: FloatTensor<Self>,
             _dx_row_scale_f32: OptionalDxScale<Self>,
             _use_bf16: bool,
+            _use_sparse_spike_dw: bool,
         ) -> FloatTensor<Self> {
             y_fwd
+        }
+
+        fn sparse_spike_dw_backend(
+            spikes_2d: FloatTensor<Self>,
+            grad_y_2d: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            let spikes_t = Tensor::<2>::from_dispatch(DispatchTensor {
+                kind: DispatchTensorKind::Flex(BackendTensor::Float(spikes_2d)),
+                autodiff: DispatchAutodiffContext::Disabled,
+            });
+            let grad_y_t = Tensor::<2>::from_dispatch(DispatchTensor {
+                kind: DispatchTensorKind::Flex(BackendTensor::Float(grad_y_2d)),
+                autodiff: DispatchAutodiffContext::Disabled,
+            });
+            let dw_t = snn_kernels::train_fast::sparse_spike_dw(spikes_t, grad_y_t);
+            match dw_t.without_autodiff().into_dispatch().kind {
+                DispatchTensorKind::Flex(bt) => bt.float(),
+                other => unreachable!("expected Flex tensor from sparse_spike_dw, got {:?}", other),
+            }
         }
     }
 
@@ -471,8 +528,28 @@ mod ste_bridge {
             _gamma_f32: FloatTensor<Self>,
             _dx_row_scale_f32: OptionalDxScale<Self>,
             _use_bf16: bool,
+            _use_sparse_spike_dw: bool,
         ) -> FloatTensor<Self> {
             y_fwd
+        }
+
+        fn sparse_spike_dw_backend(
+            spikes_2d: FloatTensor<Self>,
+            grad_y_2d: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            let spikes_t = Tensor::<2>::from_dispatch(DispatchTensor {
+                kind: DispatchTensorKind::Cube(BackendTensor::Float(spikes_2d)),
+                autodiff: DispatchAutodiffContext::Disabled,
+            });
+            let grad_y_t = Tensor::<2>::from_dispatch(DispatchTensor {
+                kind: DispatchTensorKind::Cube(BackendTensor::Float(grad_y_2d)),
+                autodiff: DispatchAutodiffContext::Disabled,
+            });
+            let dw_t = snn_kernels::train_fast::sparse_spike_dw(spikes_t, grad_y_t);
+            match dw_t.without_autodiff().into_dispatch().kind {
+                DispatchTensorKind::Cube(bt) => bt.float(),
+                other => unreachable!("expected Cube tensor from sparse_spike_dw, got {:?}", other),
+            }
         }
     }
 
@@ -493,6 +570,7 @@ mod ste_bridge {
         x_dtype: FloatDType,
         w_dtype: FloatDType,
         use_bf16: bool,
+        use_sparse_spike_dw: bool,
     }
 
     impl<B: Backend> Clone for CachedTernarySteState<B> {
@@ -505,6 +583,7 @@ mod ste_bridge {
                 x_dtype: self.x_dtype,
                 w_dtype: self.w_dtype,
                 use_bf16: self.use_bf16,
+                use_sparse_spike_dw: self.use_sparse_spike_dw,
             }
         }
     }
@@ -516,6 +595,7 @@ mod ste_bridge {
                 .field("x_dtype", &self.x_dtype)
                 .field("w_dtype", &self.w_dtype)
                 .field("use_bf16", &self.use_bf16)
+                .field("use_sparse_spike_dw", &self.use_sparse_spike_dw)
                 .finish()
         }
     }
@@ -523,7 +603,7 @@ mod ste_bridge {
     #[derive(Debug)]
     struct CachedTernarySteBackward;
 
-    impl<B: Backend> Backward<B, 2> for CachedTernarySteBackward {
+    impl<B: Backend + CachedTernarySteBackend> Backward<B, 2> for CachedTernarySteBackward {
         type State = CachedTernarySteState<B>;
 
         fn backward(
@@ -551,15 +631,15 @@ mod ste_bridge {
             };
 
             let grad_y_2d = B::float_reshape(grad_y, Shape::new([m, d_out]));
-            let grad_y_comp = match_dtype::<B>(grad_y_2d, compute_dt);
 
             // 1. Input STE gradient:
             //    - Standard input `x`        : dL/dx = (dL/dy @ W_q^T) * gamma
             //    - Pre-quantized `x_q_ste`   : dL/d(x_q_ste) = (dL/dy @ W_q^T) * (act_scale * gamma)
             if let Some(nx) = node_x {
+                let grad_y_dx = match_dtype::<B>(grad_y_2d.clone(), compute_dt);
                 let w_q_comp = match_dtype::<B>(state.w_q, compute_dt);
                 let w_q_t = B::float_swap_dims(w_q_comp, 0, 1); // [d_out, d_in]
-                let dx_unscaled = B::float_matmul(grad_y_comp.clone(), w_q_t); // [m, d_in]
+                let dx_unscaled = B::float_matmul(grad_y_dx, w_q_t); // [m, d_in]
                 let dx_f32 = match_dtype::<B>(dx_unscaled, FloatDType::F32);
                 let gamma_2d = B::float_reshape(
                     match_dtype::<B>(state.gamma_f32, FloatDType::F32),
@@ -583,14 +663,24 @@ mod ste_bridge {
             }
 
             // 2. Latent master weight STE gradient:
-            //    - Spike BitLinear: dL/dW = x^T @ dL/dy
-            //    - Int8BitLinear  : dL/dW = (x_q * act_scale)^T @ dL/dy
+            //    - Spike BitLinear (sparse_spike_dw): dL/dW = sparse_spike_dw(S, dL/dy)
+            //    - Spike BitLinear (dense)          : dL/dW = x^T @ dL/dy
+            //    - Int8BitLinear                    : dL/dW = (x_q * act_scale)^T @ dL/dy
             if let Some(nw) = node_w {
-                let x_comp_3d = match_dtype::<B>(state.x_for_dw, compute_dt);
-                let x_comp_2d = B::float_reshape(x_comp_3d, Shape::new([m, d_in]));
-                let x_t = B::float_swap_dims(x_comp_2d, 0, 1); // [d_in, m]
-                let dw_comp = B::float_matmul(x_t, grad_y_comp); // [d_in, d_out]
-                let dw_out = match_dtype::<B>(dw_comp, state.w_dtype); // strictly FP32 master weight grad
+                let dw_out = if state.use_sparse_spike_dw {
+                    let spikes_f32_3d = match_dtype::<B>(state.x_for_dw, FloatDType::F32);
+                    let spikes_2d = B::float_reshape(spikes_f32_3d, Shape::new([m, d_in]));
+                    let grad_y_f32_2d = match_dtype::<B>(grad_y_2d, FloatDType::F32);
+                    let dw_f32 = B::sparse_spike_dw_backend(spikes_2d, grad_y_f32_2d);
+                    match_dtype::<B>(dw_f32, state.w_dtype) // strictly FP32 master weight grad
+                } else {
+                    let grad_y_comp = match_dtype::<B>(grad_y_2d, compute_dt);
+                    let x_comp_3d = match_dtype::<B>(state.x_for_dw, compute_dt);
+                    let x_comp_2d = B::float_reshape(x_comp_3d, Shape::new([m, d_in]));
+                    let x_t = B::float_swap_dims(x_comp_2d, 0, 1); // [d_in, m]
+                    let dw_comp = B::float_matmul(x_t, grad_y_comp); // [d_in, d_out]
+                    match_dtype::<B>(dw_comp, state.w_dtype) // strictly FP32 master weight grad
+                };
                 grads.register::<B>(nw.id, dw_out);
             }
         }
@@ -608,6 +698,7 @@ mod ste_bridge {
             gamma_f32: FloatTensor<Self>,
             dx_row_scale_f32: OptionalDxScale<Self>,
             use_bf16: bool,
+            use_sparse_spike_dw: bool,
         ) -> FloatTensor<Self> {
             let x_dtype: FloatDType = x.dtype().into();
             let w_dtype: FloatDType = weight.dtype().into();
@@ -634,11 +725,22 @@ mod ste_bridge {
                         x_dtype,
                         w_dtype,
                         use_bf16,
+                        use_sparse_spike_dw,
                     },
                     y_prim,
                 ),
                 OpsKind::UnTracked(prep) => prep.finish(y_prim),
             }
+        }
+
+        fn sparse_spike_dw_backend(
+            spikes_2d: FloatTensor<Self>,
+            grad_y_2d: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            Self::from_inner(B::sparse_spike_dw_backend(
+                spikes_2d.into_primitive(),
+                grad_y_2d.into_primitive(),
+            ))
         }
     }
 
@@ -653,6 +755,7 @@ mod ste_bridge {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn attach_ste_if_autodiff(
         x: Tensor<3>,
         weight: Tensor<2>,
@@ -661,6 +764,7 @@ mod ste_bridge {
         dx_row_scale_inner: Option<Tensor<3>>,
         cached: &CachedTernaryEntry,
         use_bf16: bool,
+        use_sparse_spike_dw: bool,
     ) -> Tensor<3> {
         if !x.is_autodiff() && !weight.is_autodiff() {
             return y_inner;
@@ -705,6 +809,7 @@ mod ste_bridge {
             gamma_ad.into_dispatch(),
             dx_scale_ext,
             bf16_active,
+            use_sparse_spike_dw,
         );
         Tensor::<3>::from_dispatch(out)
     }
@@ -713,11 +818,15 @@ mod ste_bridge {
 /// Executes [`crate::BitLinear`] sequence forward (`[B, T, d_in] -> ([B, T, d_out], w_zero_tensor)`)
 /// using a cached [`CachedTernaryEntry`] from [`StepWeightCache`] with 0 weight re-quantizations
 /// and a single 1-node custom STE backward pass.
+///
+/// When `use_sparse_spike_dw == true`, routes `dW = S^T @ dY` through
+/// [`snn_kernels::train_fast::sparse_spike_dw`] while keeping `dX` and FP32 `gamma` exact.
 pub(crate) fn cached_spike_bitlinear_forward_3d(
     x: Tensor<3>,
     weight: Tensor<2>,
     cached: &CachedTernaryEntry,
     use_bf16: bool,
+    use_sparse_spike_dw: bool,
 ) -> (Tensor<3>, Tensor<1>) {
     let x_inner = x.clone().without_autodiff();
     let bf16_active = use_bf16 && x_inner.device().supports_dtype(FloatDType::BF16);
@@ -728,10 +837,10 @@ pub(crate) fn cached_spike_bitlinear_forward_3d(
         return (y_inner, zero_tensor);
     }
 
-    let x_for_dw = if bf16_active {
-        x_inner.cast(FloatDType::BF16)
-    } else {
+    let x_for_dw = if use_sparse_spike_dw || !bf16_active {
         x_inner.cast(FloatDType::F32)
+    } else {
+        x_inner.cast(FloatDType::BF16)
     };
     let out = ste_bridge::attach_ste_if_autodiff(
         x,
@@ -741,6 +850,7 @@ pub(crate) fn cached_spike_bitlinear_forward_3d(
         None,
         cached,
         bf16_active,
+        use_sparse_spike_dw,
     );
     (out, zero_tensor)
 }
@@ -786,6 +896,7 @@ pub(crate) fn cached_int8_bitlinear_forward_3d(
         None,
         cached,
         bf16_active,
+        false,
     );
     (out, zero_tensor)
 }
@@ -829,6 +940,7 @@ pub(crate) fn cached_int8_bitlinear_forward_3d_prequantized(
         Some(act_scale_inner),
         cached,
         bf16_active,
+        false,
     );
     (out, zero_tensor)
 }
@@ -1679,5 +1791,183 @@ mod tests {
         assert!(cwz_diff < 1e-6, "Int8BitLinear cwz_diff={cwz_diff:.3e}");
         assert!(cdx_diff < STE_GRAD_TOL, "Int8BitLinear cdx_diff={cdx_diff:.3e}");
         assert!(cdw_diff < STE_GRAD_TOL, "Int8BitLinear cdw_diff={cdw_diff:.3e}");
+    }
+
+    #[test]
+    fn bitlinear_sparse_spike_dw_matches_dense_forward_dx_and_dw() {
+        use crate::BitLinear;
+
+        let train_dev = base_device().autodiff();
+
+        // Verify default=false, toggle via TrainFastContext, and preservation across refresh/invalidate
+        let ctx_dense = TrainFastContext::new();
+        assert!(!ctx_dense.sparse_spike_dw_enabled());
+
+        let ctx_sparse = TrainFastContext::new();
+        ctx_sparse.set_sparse_spike_dw(true);
+        assert!(ctx_sparse.sparse_spike_dw_enabled());
+
+        let w_vals: Vec<f32> = (0..(48 * 32))
+            .map(|i| (((i * 17 + 5) as f32) * 0.13).sin() * 0.45)
+            .collect();
+        let bit_layer = BitLinear::from_weight(Tensor::<2>::from_data(
+            TensorData::new(w_vals, [48, 32]),
+            &train_dev,
+        ));
+
+        // Test both ~9% sparse binary spikes and ISN {0, 1, 2} spikes
+        let patterns: [(&str, Vec<f32>); 2] = [
+            (
+                "sparse_9pct_binary",
+                (0..(2 * 8 * 48))
+                    .map(|i| if (i * 7 + 3) % 11 == 0 { 1.0 } else { 0.0 })
+                    .collect(),
+            ),
+            (
+                "isn_0_1_2_spikes",
+                (0..(2 * 8 * 48))
+                    .map(|i| match (i * 5 + 1) % 13 {
+                        0 => 1.0,
+                        1 => 2.0,
+                        _ => 0.0,
+                    })
+                    .collect(),
+            ),
+        ];
+
+        let up_vals: Vec<f32> = (0..(2 * 8 * 32))
+            .map(|i| ((i as f32) * 0.23 - 0.5).sin())
+            .collect();
+
+        for (label, spike_vals) in patterns {
+            let x_dense = Tensor::<3>::from_data(
+                TensorData::new(spike_vals.clone(), [2, 8, 48]),
+                &train_dev,
+            )
+            .require_grad();
+            let x_sparse = Tensor::<3>::from_data(
+                TensorData::new(spike_vals, [2, 8, 48]),
+                &train_dev,
+            )
+            .require_grad();
+            let up_dense = Tensor::<3>::from_data(
+                TensorData::new(up_vals.clone(), [2, 8, 32]),
+                &train_dev,
+            );
+            let up_sparse = Tensor::<3>::from_data(
+                TensorData::new(up_vals.clone(), [2, 8, 32]),
+                &train_dev,
+            );
+
+            let (y_dense, wz_dense) = bit_layer.forward_3d_fast(x_dense.clone(), &ctx_dense, false);
+            let mut g_dense = (y_dense.clone() * up_dense).sum().backward();
+            let dx_dense = x_dense.grad_remove(&mut g_dense).unwrap();
+            let dw_dense = bit_layer.weight.val().grad_remove(&mut g_dense).unwrap();
+
+            let (y_sparse, wz_sparse) =
+                bit_layer.forward_3d_fast(x_sparse.clone(), &ctx_sparse, false);
+            let mut g_sparse = (y_sparse.clone() * up_sparse).sum().backward();
+            let dx_sparse = x_sparse.grad_remove(&mut g_sparse).unwrap();
+            let dw_sparse = bit_layer.weight.val().grad_remove(&mut g_sparse).unwrap();
+
+            let y_diff = max_abs_diff(&tensor_to_vec(&y_dense), &tensor_to_vec(&y_sparse));
+            let wz_diff = max_abs_diff(&tensor_to_vec(&wz_dense), &tensor_to_vec(&wz_sparse));
+            let dx_diff = max_abs_diff(&tensor_to_vec(&dx_dense), &tensor_to_vec(&dx_sparse));
+            let dw_sparse_vec = tensor_to_vec(&dw_sparse);
+            let dw_diff = max_abs_diff(&tensor_to_vec(&dw_dense), &dw_sparse_vec);
+
+            assert!(
+                dw_sparse_vec.iter().any(|&v| v.abs() > 1e-6),
+                "[{label}] expected non-zero dW from sparse_spike_dw"
+            );
+            assert!(
+                y_diff < 1e-4,
+                "[{label}] BitLinear sparse_spike_dw forward mismatch: {y_diff:.3e}"
+            );
+            assert!(
+                wz_diff < 1e-6,
+                "[{label}] BitLinear sparse_spike_dw w_zero mismatch: {wz_diff:.3e}"
+            );
+            assert!(
+                dx_diff < 1e-4,
+                "[{label}] BitLinear sparse_spike_dw dX mismatch: {dx_diff:.3e}"
+            );
+            assert!(
+                dw_diff < 1e-4,
+                "[{label}] BitLinear sparse_spike_dw dW mismatch: {dw_diff:.3e}"
+            );
+        }
+
+        // End-to-end SpikingRwkv train_fast parity (both full graph and selective GC every=2)
+        for gc_every in [0usize, 2] {
+            let cfg = SpikingRwkvConfig::new(32, 24, 4)
+                .with_ffn_mult(2)
+                .with_bitlinear_all(true)
+                .with_tie_embeddings(true)
+                .with_grad_checkpoint_every(gc_every);
+            let model = cfg.init(&train_dev);
+
+            let mut cache_dense = TrainFastContext::new();
+            cache_dense.refresh(&model);
+            let mut cache_sparse = TrainFastContext::new().with_sparse_spike_dw(true);
+            cache_sparse.refresh(&model);
+            assert!(
+                cache_sparse.sparse_spike_dw_enabled(),
+                "refresh() must preserve sparse_spike_dw setting"
+            );
+
+            let tok_vals: Vec<i64> = (0..12).map(|i| ((i * 7 + 1) % 32) as i64).collect();
+            let tgt_vals: Vec<i64> = (0..12).map(|i| ((i * 5 + 3) % 32) as i64).collect();
+            let tokens = Tensor::<2, Int>::from_data(TensorData::new(tok_vals, [2, 6]), &train_dev);
+            let targets =
+                Tensor::<2, Int>::from_data(TensorData::new(tgt_vals, [2, 6]), &train_dev);
+
+            let out_dense = model.forward_backward_train_fast(
+                tokens.clone(),
+                targets.clone(),
+                None,
+                &cache_dense,
+                6,
+                0.5,
+            );
+            let out_sparse = model.forward_backward_train_fast(
+                tokens,
+                targets,
+                None,
+                &cache_sparse,
+                6,
+                0.5,
+            );
+
+            let loss_diff = (out_dense.loss_tensor.into_scalar::<f32>()
+                - out_sparse.loss_tensor.into_scalar::<f32>())
+            .abs();
+            assert!(
+                loss_diff < 1e-5,
+                "[gc_every={gc_every}] e2e sparse_spike_dw loss diff {loss_diff:.3e}"
+            );
+
+            let mut cmp = ParamGradComparator {
+                grads_ref: &out_dense.grads,
+                grads_fast: &out_sparse.grads,
+                checked: 0,
+                max_diff: 0.0,
+                worst_param: None,
+            };
+            model.visit(&mut cmp);
+            assert!(cmp.checked > 0);
+            assert!(
+                cmp.max_diff < 1e-4,
+                "[gc_every={gc_every}] e2e sparse_spike_dw max param grad diff {:.3e} >= 1e-4 on {:?}",
+                cmp.max_diff,
+                cmp.worst_param
+            );
+
+            cache_sparse.invalidate();
+            assert!(
+                cache_sparse.sparse_spike_dw_enabled(),
+                "invalidate() must preserve sparse_spike_dw setting"
+            );
+        }
     }
 }

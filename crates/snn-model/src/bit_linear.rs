@@ -206,7 +206,8 @@ impl BitLinear {
 
     /// Fast training rank-3 sequence forward (`[B, T, d_in] -> ([B, T, d_out], w_zero_tensor)`)
     /// using [`StepWeightCache`] (0 per-microstep weight quantizations) and a single 1-node
-    /// custom STE backward pass.
+    /// custom STE backward pass (routing `dW = S^T @ dY` through `sparse_spike_dw` when
+    /// `cache.sparse_spike_dw_enabled()` is active).
     pub fn forward_3d_fast(
         &self,
         x: Tensor<3>,
@@ -214,7 +215,13 @@ impl BitLinear {
         use_bf16: bool,
     ) -> (Tensor<3>, Tensor<1>) {
         let entry = cache.resolve_or_quantize(self.weight.id, &self.weight.val());
-        cached_spike_bitlinear_forward_3d(x, self.weight.val(), entry.as_ref(), use_bf16)
+        cached_spike_bitlinear_forward_3d(
+            x,
+            self.weight.val(),
+            entry.as_ref(),
+            use_bf16,
+            cache.sparse_spike_dw_enabled(),
+        )
     }
 
     /// Rank-3 sequence forward pass for training (`[B, T, d_in] -> ([B, T, d_out], zero_ratio)`).

@@ -2642,6 +2642,810 @@ fn launch_adamw_8bit_gpu(
 }
 
 // ============================================================================
+// Pillar 6 — B-2 Sparse Spike dW (`dW = S^T @ dY` skipping zero spikes)
+// ============================================================================
+
+/// Pure-Rust CPU sparse spike weight-gradient accumulation:
+/// `out[i * d_out + j] = sum_{t: spikes[t * d_in + i] != 0.0} spikes[t * d_in + i] * grad_y[t * d_out + j]`.
+///
+/// Skips zero entries cleanly (handling binary `{0, 1}`, ISN `{0, 1, 2}`, bipolar `{-1, 0, +1}`,
+/// and continuous non-zero values) using cache-friendly row-major traversal over `(t, i) -> j`.
+pub fn sparse_spike_dw_cpu(
+    spikes: &[f32],
+    grad_y: &[f32],
+    n_tok: usize,
+    d_in: usize,
+    d_out: usize,
+) -> Vec<f32> {
+    assert_eq!(
+        spikes.len(),
+        n_tok * d_in,
+        "spikes length {} != n_tok ({n_tok}) * d_in ({d_in})",
+        spikes.len()
+    );
+    assert_eq!(
+        grad_y.len(),
+        n_tok * d_out,
+        "grad_y length {} != n_tok ({n_tok}) * d_out ({d_out})",
+        grad_y.len()
+    );
+
+    let mut out = vec![0.0_f32; d_in * d_out];
+    if n_tok == 0 || d_in == 0 || d_out == 0 {
+        return out;
+    }
+
+    for t in 0..n_tok {
+        let s_row = &spikes[t * d_in..(t + 1) * d_in];
+        let gy_row = &grad_y[t * d_out..(t + 1) * d_out];
+        for (i, &s) in s_row.iter().enumerate() {
+            if s == 0.0_f32 {
+                continue;
+            }
+            let out_row = &mut out[i * d_out..(i + 1) * d_out];
+            if s == 1.0_f32 {
+                for (o, &g) in out_row.iter_mut().zip(gy_row.iter()) {
+                    *o += g;
+                }
+            } else {
+                for (o, &g) in out_row.iter_mut().zip(gy_row.iter()) {
+                    *o += s * g;
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// CubeCL 0.11.4 Sparse Spike `dW = S^T @ dY` GPU Kernel (`CubeDim = 32 × 8`).
+///
+/// Maps all 32 threads along `UNIT_POS_X` to consecutive `j` columns sharing the same `i` row,
+/// making `spikes[t * d_in + i] != 0.0` warp-uniform so entire warps skip loading `grad_y`
+/// for ~91% zero spikes while coalescing `grad_y` loads and `out` stores across `j`.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_spike_dw_kernel(
+    spikes: &[f32],
+    grad_y: &[f32],
+    out: &mut [f32],
+    n_tok: u32,
+    d_in: u32,
+    d_out: u32,
+    tiles_i_y_stride: u32,
+) {
+    let j = (CUBE_POS_X as usize) * 32usize + (UNIT_POS_X as usize);
+    let tile_i = (CUBE_POS_Y as usize) + (CUBE_POS_Z as usize) * (tiles_i_y_stride as usize);
+    let i = tile_i * 8usize + (UNIT_POS_Y as usize);
+
+    let din = d_in as usize;
+    let dout = d_out as usize;
+    if i >= din || j >= dout {
+        terminate!();
+    }
+
+    let n = n_tok as usize;
+    let zero_f = f32::new(0.0_f32);
+    let mut acc = zero_f;
+
+    for t in 0..n {
+        let s = spikes[t * din + i];
+        if s != zero_f {
+            acc += s * grad_y[t * dout + j];
+        }
+    }
+
+    out[i * dout + j] = acc;
+}
+
+/// Launches [`sparse_spike_dw_kernel`] on CubeCL GPU buffer handles, returning FP32 `[d_in, d_out]`.
+pub fn launch_sparse_spike_dw(
+    client: &Client,
+    spikes_f32: Handle,
+    grad_y_f32: Handle,
+    n_tok: usize,
+    d_in: usize,
+    d_out: usize,
+) -> Handle {
+    let out_elems = d_in * d_out;
+    let out = client.empty(out_elems.max(1) * size_of::<f32>());
+    if d_in == 0 || d_out == 0 {
+        return out;
+    }
+    if n_tok == 0 {
+        let dim = CubeDim::new_1d(256);
+        let cnt = cube_count_for_threads(out_elems, 256);
+        zero_fill_u32_kernel::launch(
+            client,
+            cnt,
+            dim,
+            unsafe { BufferArg::from_raw_parts(out.clone(), out_elems) },
+            out_elems as u32,
+        );
+        return out;
+    }
+
+    let tiles_j = (d_out as u32).div_ceil(32).max(1);
+    let tiles_i_total = (d_in as u32).div_ceil(8).max(1);
+    let (tiles_i_y, tiles_i_z) = if tiles_i_total <= MAX_GRID_DIM {
+        (tiles_i_total, 1u32)
+    } else {
+        (MAX_GRID_DIM, tiles_i_total.div_ceil(MAX_GRID_DIM))
+    };
+
+    let cube_dim = CubeDim::new_2d(32, 8);
+    let cube_count = CubeCount::Static(tiles_j, tiles_i_y, tiles_i_z);
+
+    sparse_spike_dw_kernel::launch(
+        client,
+        cube_count,
+        cube_dim,
+        unsafe { BufferArg::from_raw_parts(spikes_f32, n_tok * d_in) },
+        unsafe { BufferArg::from_raw_parts(grad_y_f32, n_tok * d_out) },
+        unsafe { BufferArg::from_raw_parts(out.clone(), out_elems) },
+        n_tok as u32,
+        d_in as u32,
+        d_out as u32,
+        tiles_i_y,
+    );
+
+    out
+}
+
+// ============================================================================
+// Pillar 7 — A-2 Stochastic Rounding BF16 Master Weight Update
+// ============================================================================
+
+#[inline]
+fn splitmix64_mix(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn sr_rand_u16_cpu(seed: u64, idx: usize) -> u16 {
+    let key = seed.wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    (splitmix64_mix(key) >> 48) as u16
+}
+
+#[inline]
+fn stochastic_round_f32_to_bf16_scalar(x: f32, rand_u16: u16) -> bf16 {
+    let bits = x.to_bits();
+    let exp = bits & 0x7F80_0000u32;
+    if exp == 0x7F80_0000u32 {
+        // Preserve NaN (forcing quiet bit so low-payload NaNs never collapse to Inf) and ±Inf.
+        if (bits & 0x007F_FFFFu32) != 0 {
+            return bf16::from_bits(((bits >> 16) as u16) | 0x0040u16);
+        }
+        return bf16::from_bits((bits >> 16) as u16);
+    }
+    if (bits & 0x7FFF_FFFFu32) == 0 {
+        return bf16::from_bits((bits >> 16) as u16);
+    }
+    let rounded = bits.wrapping_add(rand_u16 as u32);
+    bf16::from_bits((rounded >> 16) as u16)
+}
+
+/// Pure-Rust SplitMix64 deterministic stochastic rounding from FP32 to BF16.
+///
+/// Adds uniform 16-bit fractional noise `rand_u16` to the lower 16 bits of each FP32 mantissa
+/// before truncating to BF16, preserving exact `NaN`, `±Inf`, `±0.0`, and exact BF16 values
+/// while guaranteeing unbiased expectation `E[SR(x)] == x`.
+pub fn stochastic_round_f32_to_bf16_cpu(src: &[f32], seed: u64) -> Vec<bf16> {
+    let mut out = Vec::with_capacity(src.len());
+    for (i, &x) in src.iter().enumerate() {
+        let r = sr_rand_u16_cpu(seed, i);
+        out.push(stochastic_round_f32_to_bf16_scalar(x, r));
+    }
+    out
+}
+
+/// Pure-Rust single-pass decoupled AdamW update on BF16 master weights with FP32 moments
+/// and stochastic rounding writeback (`E[SR(w')] == w'`).
+#[allow(clippy::too_many_arguments)]
+pub fn fused_adamw_bf16_sr_step_cpu(
+    param_bf16: &mut [bf16],
+    grad: &[f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+    step: u64,
+    seed: u64,
+) {
+    let n = param_bf16.len();
+    assert_eq!(grad.len(), n);
+    assert_eq!(m.len(), n);
+    assert_eq!(v.len(), n);
+    if n == 0 {
+        let _ = adamw_bias_corrections(beta1, beta2, step);
+        return;
+    }
+
+    let (bc1, bc2) = adamw_bias_corrections(beta1, beta2, step);
+    let decay_factor = 1.0_f32 - lr * weight_decay;
+    let one_minus_b1 = 1.0_f32 - beta1;
+    let one_minus_b2 = 1.0_f32 - beta2;
+    let inv_bc1 = 1.0_f32 / bc1;
+    let inv_bc2 = 1.0_f32 / bc2;
+    let step_seed = seed ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+
+    for i in 0..n {
+        let w = param_bf16[i].to_f32();
+        let g = grad[i];
+        let m_new = beta1 * m[i] + one_minus_b1 * g;
+        let v_new = beta2 * v[i] + one_minus_b2 * (g * g);
+        m[i] = m_new;
+        v[i] = v_new;
+
+        let m_hat = m_new * inv_bc1;
+        let v_hat = v_new * inv_bc2;
+        let w_new = w * decay_factor - lr * m_hat / (v_hat.sqrt() + eps);
+        let rand_u16 = sr_rand_u16_cpu(step_seed, i);
+        param_bf16[i] = stochastic_round_f32_to_bf16_scalar(w_new, rand_u16);
+    }
+}
+
+/// CubeCL 0.11.4 Fused BF16 Master Weight AdamW Kernel with Stateless Hash Stochastic Rounding.
+///
+/// Loads BF16 master weights into FP32 registers, computes decoupled AdamW updates against FP32
+/// `(m, v)` moments, and stochastically rounds the updated FP32 weight back to BF16 using a
+/// deterministic stateless Murmur3-fmix32 hash per `(idx, seed_lo, seed_hi)`.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments, clippy::assign_op_pattern)]
+pub fn fused_adamw_bf16_sr_kernel(
+    param_in: &[bf16],
+    grad: &[f32],
+    m_in: &[f32],
+    v_in: &[f32],
+    param_out: &mut [bf16],
+    m_out: &mut [f32],
+    v_out: &mut [f32],
+    numel: u32,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    decay_factor: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
+    seed_lo: u32,
+    seed_hi: u32,
+) {
+    let idx = ABSOLUTE_POS;
+    if idx >= numel as usize {
+        terminate!();
+    }
+
+    let one = f32::new(1.0_f32);
+    let w = f32::cast_from(param_in[idx]);
+    let g = grad[idx];
+
+    let m_new = beta1 * m_in[idx] + (one - beta1) * g;
+    let v_new = beta2 * v_in[idx] + (one - beta2) * (g * g);
+    m_out[idx] = m_new;
+    v_out[idx] = v_new;
+
+    let m_hat = m_new * inv_bc1;
+    let v_hat = v_new * inv_bc2;
+    let w_new = w * decay_factor - lr * (m_hat / (v_hat.sqrt() + eps));
+
+    // Stateless deterministic 32-bit hash PRNG (Murmur3 fmix32) per `(idx, seed_lo, seed_hi)`.
+    let mut h = u32::cast_from(idx) ^ seed_lo;
+    h = (h + 0x9E37_79B9u32) ^ seed_hi;
+    h = (h ^ (h >> 16u32)) * 0x85EB_CA6Bu32;
+    h = (h ^ (h >> 13u32)) * 0xC2B2_AE35u32;
+    h = h ^ (h >> 16u32);
+    let rand_u16 = (h >> 16u32) & 0xFFFFu32;
+
+    let bits = u32::reinterpret(w_new);
+    let is_special = (bits & 0x7F80_0000u32) == 0x7F80_0000u32;
+    let is_zero = (bits & 0x7FFF_FFFFu32) == 0u32;
+    let rounded_f32 = f32::reinterpret((bits + rand_u16) & 0xFFFF_0000u32);
+    let w_sr_f32 = select(is_special || is_zero, w_new, rounded_f32);
+
+    param_out[idx] = bf16::cast_from(w_sr_f32);
+}
+
+/// Launches [`fused_adamw_bf16_sr_kernel`] on GPU buffer handles, returning `(param_bf16_out, m_out, v_out)`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_fused_adamw_bf16_sr(
+    client: &Client,
+    param_bf16: Handle,
+    grad_f32: Handle,
+    m_f32: Handle,
+    v_f32: Handle,
+    numel: usize,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+    step: u64,
+    seed: u64,
+) -> (Handle, Handle, Handle) {
+    let (bc1, bc2) = adamw_bias_corrections(beta1, beta2, step);
+    let param_out = client.empty(numel.max(1) * size_of::<bf16>());
+    let m_out = client.empty(numel.max(1) * size_of::<f32>());
+    let v_out = client.empty(numel.max(1) * size_of::<f32>());
+    if numel == 0 {
+        return (param_out, m_out, v_out);
+    }
+
+    let cube_dim = CubeDim::new_1d(256);
+    let cube_count = cube_count_for_threads(numel, 256);
+    let decay_factor = 1.0_f32 - lr * weight_decay;
+    let inv_bc1 = 1.0_f32 / bc1;
+    let inv_bc2 = 1.0_f32 / bc2;
+    let step_seed = seed ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let seed_lo = step_seed as u32;
+    let seed_hi = (step_seed >> 32) as u32;
+
+    fused_adamw_bf16_sr_kernel::launch(
+        client,
+        cube_count,
+        cube_dim,
+        unsafe { BufferArg::from_raw_parts(param_bf16, numel) },
+        unsafe { BufferArg::from_raw_parts(grad_f32, numel) },
+        unsafe { BufferArg::from_raw_parts(m_f32, numel) },
+        unsafe { BufferArg::from_raw_parts(v_f32, numel) },
+        unsafe { BufferArg::from_raw_parts(param_out.clone(), numel) },
+        unsafe { BufferArg::from_raw_parts(m_out.clone(), numel) },
+        unsafe { BufferArg::from_raw_parts(v_out.clone(), numel) },
+        numel as u32,
+        lr,
+        beta1,
+        beta2,
+        eps,
+        decay_factor,
+        inv_bc1,
+        inv_bc2,
+        seed_lo,
+        seed_hi,
+    );
+
+    (param_out, m_out, v_out)
+}
+
+// ============================================================================
+// Pillar 8 — B-3 Vertical Fusion: Residual Add + LayerNorm
+// ============================================================================
+
+/// Pure-Rust CPU fused `Residual Add + LayerNorm` over flattened `[rows, d]` slices
+/// where `weight.len() == bias.len() == d`.
+///
+/// Returns `(updated_residual, normalized)` in FP32 where:
+/// - `updated_residual = residual + delta`
+/// - `normalized = ((updated_residual - mean) / sqrt(var + eps)) * weight + bias`
+pub fn fused_residual_layernorm_cpu(
+    residual: &[f32],
+    delta: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    eps: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    assert_eq!(
+        residual.len(),
+        delta.len(),
+        "residual length {} != delta length {}",
+        residual.len(),
+        delta.len()
+    );
+    let d = weight.len();
+    assert_eq!(
+        bias.len(),
+        d,
+        "bias length {} != weight length {d}",
+        bias.len()
+    );
+    if d == 0 {
+        assert_eq!(residual.len(), 0, "non-empty residual with weight.len() == 0");
+        return (Vec::new(), Vec::new());
+    }
+    assert_eq!(
+        residual.len() % d,
+        0,
+        "residual length {} is not divisible by d ({d})",
+        residual.len()
+    );
+
+    let total = residual.len();
+    let rows = total / d;
+    let mut updated_residual = vec![0.0_f32; total];
+    let mut normalized = vec![0.0_f32; total];
+    if rows == 0 {
+        return (updated_residual, normalized);
+    }
+
+    let inv_d = 1.0_f32 / (d as f32);
+    for r in 0..rows {
+        let base = r * d;
+        let mut sum = 0.0_f32;
+        for c in 0..d {
+            let u = residual[base + c] + delta[base + c];
+            updated_residual[base + c] = u;
+            sum += u;
+        }
+        let mean = sum * inv_d;
+
+        let mut sum_sq = 0.0_f32;
+        for c in 0..d {
+            let diff = updated_residual[base + c] - mean;
+            sum_sq += diff * diff;
+        }
+        let inv_std = 1.0_f32 / (sum_sq * inv_d + eps).sqrt();
+
+        for c in 0..d {
+            normalized[base + c] =
+                (updated_residual[base + c] - mean) * inv_std * weight[c] + bias[c];
+        }
+    }
+
+    (updated_residual, normalized)
+}
+
+/// CubeCL 0.11.4 Fused `Residual Add + LayerNorm` GPU Kernel (`CUBE_DIM = 256`, 1 workgroup/row).
+///
+/// Computes `updated_residual = residual + delta` and `normalized = LayerNorm(updated_residual)`
+/// in a single launch using exact FP32 pairwise shared-memory mean and variance reductions.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments, clippy::assign_op_pattern)]
+pub fn fused_residual_layernorm_kernel(
+    residual: &[f32],
+    delta: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    updated_residual_out: &mut [f32],
+    normalized_out: &mut [f32],
+    channels: u32,
+    total_rows: u32,
+    eps: f32,
+) {
+    let mut shared = Shared::<[f32]>::new_slice(256usize);
+
+    let row = CUBE_POS;
+    if row >= total_rows as usize {
+        terminate!();
+    }
+
+    let tid = UNIT_POS as usize;
+    let stride = CUBE_DIM as usize;
+    let d = channels as usize;
+    let base = row * d;
+    let inv_d = f32::new(1.0_f32) / f32::cast_from(channels);
+
+    let mut local_sum = f32::new(0.0_f32);
+    for c in range_stepped(tid, d, stride) {
+        let u = residual[base + c] + delta[base + c];
+        updated_residual_out[base + c] = u;
+        local_sum += u;
+    }
+    shared[tid] = local_sum;
+    sync_cube();
+
+    if tid < 128usize {
+        shared[tid] = shared[tid] + shared[tid + 128usize];
+    }
+    sync_cube();
+    if tid < 64usize {
+        shared[tid] = shared[tid] + shared[tid + 64usize];
+    }
+    sync_cube();
+    if tid < 32usize {
+        shared[tid] = shared[tid] + shared[tid + 32usize];
+    }
+    sync_cube();
+    if tid < 16usize {
+        shared[tid] = shared[tid] + shared[tid + 16usize];
+    }
+    sync_cube();
+    if tid < 8usize {
+        shared[tid] = shared[tid] + shared[tid + 8usize];
+    }
+    sync_cube();
+    if tid < 4usize {
+        shared[tid] = shared[tid] + shared[tid + 4usize];
+    }
+    sync_cube();
+    if tid < 2usize {
+        shared[tid] = shared[tid] + shared[tid + 2usize];
+    }
+    sync_cube();
+    if tid < 1usize {
+        shared[0usize] = shared[0usize] + shared[1usize];
+    }
+    sync_cube();
+
+    let mean = shared[0usize] * inv_d;
+
+    let mut local_sq = f32::new(0.0_f32);
+    for c in range_stepped(tid, d, stride) {
+        let diff = updated_residual_out[base + c] - mean;
+        local_sq += diff * diff;
+    }
+    shared[tid] = local_sq;
+    sync_cube();
+
+    if tid < 128usize {
+        shared[tid] = shared[tid] + shared[tid + 128usize];
+    }
+    sync_cube();
+    if tid < 64usize {
+        shared[tid] = shared[tid] + shared[tid + 64usize];
+    }
+    sync_cube();
+    if tid < 32usize {
+        shared[tid] = shared[tid] + shared[tid + 32usize];
+    }
+    sync_cube();
+    if tid < 16usize {
+        shared[tid] = shared[tid] + shared[tid + 16usize];
+    }
+    sync_cube();
+    if tid < 8usize {
+        shared[tid] = shared[tid] + shared[tid + 8usize];
+    }
+    sync_cube();
+    if tid < 4usize {
+        shared[tid] = shared[tid] + shared[tid + 4usize];
+    }
+    sync_cube();
+    if tid < 2usize {
+        shared[tid] = shared[tid] + shared[tid + 2usize];
+    }
+    sync_cube();
+    if tid < 1usize {
+        shared[0usize] = shared[0usize] + shared[1usize];
+    }
+    sync_cube();
+
+    let inv_std = f32::new(1.0_f32) / (shared[0usize] * inv_d + eps).sqrt();
+
+    for c in range_stepped(tid, d, stride) {
+        normalized_out[base + c] =
+            (updated_residual_out[base + c] - mean) * inv_std * weight[c] + bias[c];
+    }
+}
+
+/// Launches [`fused_residual_layernorm_kernel`] on CubeCL GPU buffer handles, returning
+/// `(updated_residual_f32, normalized_f32)`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_fused_residual_layernorm(
+    client: &Client,
+    residual_f32: Handle,
+    delta_f32: Handle,
+    weight_f32: Handle,
+    bias_f32: Handle,
+    total_rows: usize,
+    channels: usize,
+    eps: f32,
+) -> (Handle, Handle) {
+    let total_elems = total_rows * channels;
+    let updated_residual = client.empty(total_elems.max(1) * size_of::<f32>());
+    let normalized = client.empty(total_elems.max(1) * size_of::<f32>());
+    if total_rows == 0 || channels == 0 {
+        return (updated_residual, normalized);
+    }
+
+    let cube_dim = CubeDim::new_1d(256);
+    let cube_count = cube_count_for_threads(total_rows * 256, 256);
+
+    fused_residual_layernorm_kernel::launch(
+        client,
+        cube_count,
+        cube_dim,
+        unsafe { BufferArg::from_raw_parts(residual_f32, total_elems) },
+        unsafe { BufferArg::from_raw_parts(delta_f32, total_elems) },
+        unsafe { BufferArg::from_raw_parts(weight_f32, channels) },
+        unsafe { BufferArg::from_raw_parts(bias_f32, channels) },
+        unsafe { BufferArg::from_raw_parts(updated_residual.clone(), total_elems) },
+        unsafe { BufferArg::from_raw_parts(normalized.clone(), total_elems) },
+        channels as u32,
+        total_rows as u32,
+        eps,
+    );
+
+    (updated_residual, normalized)
+}
+
+// ============================================================================
+// Pillar 9 — C-3 Muon Newton-Schulz Orthogonalization & Ternary Flip-Rate
+// ============================================================================
+
+/// Standard Muon quintic Newton-Schulz orthogonalization of a 2D gradient/update matrix
+/// `[rows, cols]` in row-major FP32.
+///
+/// Uses coefficients `a = 3.4445`, `b = -4.7750`, `c = 2.0315` on Frobenius-normalized
+/// `X = G / (||G||_F + 1e-7)`, transposing when `rows > cols` so the Gram matrix `X X^T` has
+/// minimal dimension `min(rows, cols) × min(rows, cols)`. Passing `steps == 0` defaults to `5`.
+/// Returns the orthogonalized `[rows, cols]` matrix scaled by `sqrt(max(rows, cols) / min(rows, cols))`.
+pub fn newton_schulz_orthogonalize_2d_cpu(
+    grad: &[f32],
+    rows: usize,
+    cols: usize,
+    steps: usize,
+) -> Vec<f32> {
+    assert_eq!(
+        grad.len(),
+        rows * cols,
+        "grad length {} != rows ({rows}) * cols ({cols})",
+        grad.len()
+    );
+    if rows == 0 || cols == 0 {
+        return Vec::new();
+    }
+
+    let num_steps = if steps == 0 { 5 } else { steps };
+
+    let mut norm_sq = 0.0_f64;
+    for &v in grad {
+        let d = v as f64;
+        norm_sq += d * d;
+    }
+    let norm = norm_sq.sqrt() as f32;
+    if norm == 0.0_f32 || !norm.is_finite() {
+        return vec![0.0_f32; rows * cols];
+    }
+
+    let inv_norm = 1.0_f32 / (norm + 1e-7_f32);
+    let transposed = rows > cols;
+    let (m, n) = if transposed { (cols, rows) } else { (rows, cols) };
+
+    let mut x = vec![0.0_f32; m * n];
+    if transposed {
+        for r in 0..rows {
+            for c in 0..cols {
+                x[c * rows + r] = grad[r * cols + c] * inv_norm;
+            }
+        }
+    } else {
+        for (dst, &g) in x.iter_mut().zip(grad.iter()) {
+            *dst = g * inv_norm;
+        }
+    }
+
+    const A: f32 = 3.4445_f32;
+    const B: f32 = -4.7750_f32;
+    const C: f32 = 2.0315_f32;
+
+    let mut gram = vec![0.0_f32; m * m];
+    let mut b_mat = vec![0.0_f32; m * m];
+    let mut x_next = vec![0.0_f32; m * n];
+
+    for _ in 0..num_steps {
+        // 1. Symmetric Gram matrix A = X @ X^T ([m, m])
+        for i in 0..m {
+            let xi = &x[i * n..(i + 1) * n];
+            for j in i..m {
+                let xj = &x[j * n..(j + 1) * n];
+                let mut dot = 0.0_f32;
+                for (&a_v, &b_v) in xi.iter().zip(xj.iter()) {
+                    dot += a_v * b_v;
+                }
+                gram[i * m + j] = dot;
+                gram[j * m + i] = dot;
+            }
+        }
+
+        // 2. B = b * A + c * (A @ A) ([m, m]), using A == A^T
+        for i in 0..m {
+            let ai = &gram[i * m..(i + 1) * m];
+            for j in i..m {
+                let aj = &gram[j * m..(j + 1) * m];
+                let mut dot = 0.0_f32;
+                for (&a_v, &b_v) in ai.iter().zip(aj.iter()) {
+                    dot += a_v * b_v;
+                }
+                let val = B * gram[i * m + j] + C * dot;
+                b_mat[i * m + j] = val;
+                b_mat[j * m + i] = val;
+            }
+        }
+
+        // 3. X_next = a * X + B @ X ([m, n])
+        for i in 0..m {
+            let dst = &mut x_next[i * n..(i + 1) * n];
+            let src_i = &x[i * n..(i + 1) * n];
+            for (d, &s) in dst.iter_mut().zip(src_i.iter()) {
+                *d = A * s;
+            }
+            let b_row = &b_mat[i * m..(i + 1) * m];
+            for (k, &bik) in b_row.iter().enumerate() {
+                let x_row = &x[k * n..(k + 1) * n];
+                for (d, &xk) in dst.iter_mut().zip(x_row.iter()) {
+                    *d += bik * xk;
+                }
+            }
+        }
+
+        std::mem::swap(&mut x, &mut x_next);
+    }
+
+    let scale = ((rows.max(cols) as f32) / (rows.min(cols) as f32)).sqrt();
+    let mut out = vec![0.0_f32; rows * cols];
+    if transposed {
+        for c in 0..cols {
+            for r in 0..rows {
+                out[r * cols + c] = x[c * rows + r] * scale;
+            }
+        }
+    } else {
+        for (o, &xv) in out.iter_mut().zip(x.iter()) {
+            *o = xv * scale;
+        }
+    }
+
+    out
+}
+
+/// Computes current ternary signs `clamp(round(w / max(mean(|w|), eps)), -1, 1) as i8`,
+/// counts sign flips relative to `prev_signs`, updates `prev_signs` in place, and returns
+/// `flips / weights.len()`.
+///
+/// Edge cases:
+/// - If `weights` or `prev_signs` is empty, returns `0.0`.
+/// - If `prev_signs` is filled with the uninitialized sentinel `i8::MIN`, initializes
+///   `prev_signs` with the current ternary signs and returns `0.0`.
+pub fn compute_ternary_flip_rate_cpu(prev_signs: &mut [i8], weights: &[f32], eps: f32) -> f32 {
+    if weights.is_empty() || prev_signs.is_empty() {
+        return 0.0_f32;
+    }
+    assert_eq!(
+        prev_signs.len(),
+        weights.len(),
+        "prev_signs length {} != weights length {}",
+        prev_signs.len(),
+        weights.len()
+    );
+
+    let abs_sum: f64 = weights.iter().map(|&w| (w.abs()) as f64).sum();
+    let mean_abs = (abs_sum / (weights.len() as f64)) as f32;
+    let gamma = mean_abs.max(eps);
+
+    let uninitialized = prev_signs.iter().all(|&s| s == i8::MIN);
+    if uninitialized {
+        for (prev, &w) in prev_signs.iter_mut().zip(weights.iter()) {
+            *prev = (w / gamma).round().clamp(-1.0_f32, 1.0_f32) as i8;
+        }
+        return 0.0_f32;
+    }
+
+    let mut flips = 0usize;
+    for (prev, &w) in prev_signs.iter_mut().zip(weights.iter()) {
+        let q = (w / gamma).round().clamp(-1.0_f32, 1.0_f32) as i8;
+        if q != *prev {
+            flips += 1;
+            *prev = q;
+        }
+    }
+
+    (flips as f32) / (weights.len() as f32)
+}
+
+/// Convenience `Vec<i8>` wrapper around [`compute_ternary_flip_rate_cpu`] that auto-initializes
+/// `prev_signs` (returning `0.0`) when `prev_signs` is empty or has a mismatched length.
+pub fn compute_ternary_flip_rate_vec_cpu(
+    prev_signs: &mut Vec<i8>,
+    weights: &[f32],
+    eps: f32,
+) -> f32 {
+    if weights.is_empty() {
+        prev_signs.clear();
+        return 0.0_f32;
+    }
+    if prev_signs.len() != weights.len() {
+        prev_signs.clear();
+        prev_signs.resize(weights.len(), i8::MIN);
+    }
+    compute_ternary_flip_rate_cpu(prev_signs.as_mut_slice(), weights, eps)
+}
+
+// ============================================================================
 // Burn 0.22.1 Zero-Copy Backend Extension + Autodiff Integration
 // ============================================================================
 
@@ -2792,6 +3596,19 @@ mod burn_bridge {
             params: AdamWParams,
             slot: StorageSlot,
         ) -> FloatTensor<Self>;
+
+        fn sparse_spike_dw_raw(
+            spikes: FloatTensor<Self>,
+            grad_y: FloatTensor<Self>,
+        ) -> FloatTensor<Self>;
+
+        fn residual_layernorm_raw(
+            residual: FloatTensor<Self>,
+            delta: FloatTensor<Self>,
+            weight: FloatTensor<Self>,
+            bias: FloatTensor<Self>,
+            eps: f32,
+        ) -> (FloatTensor<Self>, FloatTensor<Self>);
     }
 
     #[cfg(feature = "cpu")]
@@ -3165,6 +3982,55 @@ mod burn_bridge {
             };
 
             flex_from_f32_with_dtype(w_new, [numel], &device, FloatDType::F32)
+        }
+
+        fn sparse_spike_dw_raw(
+            spikes: FloatTensor<Self>,
+            grad_y: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            let [n_tok_s, d_in] = spikes.shape().dims();
+            let [n_tok_g, d_out] = grad_y.shape().dims();
+            assert_eq!(
+                n_tok_s, n_tok_g,
+                "sparse_spike_dw n_tok mismatch: spikes has {n_tok_s}, grad_y has {n_tok_g}"
+            );
+            let device = spikes.device();
+            let s_vec = flex_to_f32_vec(spikes);
+            let gy_vec = flex_to_f32_vec(grad_y);
+            let out_vec = sparse_spike_dw_cpu(&s_vec, &gy_vec, n_tok_s, d_in, d_out);
+            flex_from_f32_with_dtype(out_vec, [d_in, d_out], &device, FloatDType::F32)
+        }
+
+        fn residual_layernorm_raw(
+            residual: FloatTensor<Self>,
+            delta: FloatTensor<Self>,
+            weight: FloatTensor<Self>,
+            bias: FloatTensor<Self>,
+            eps: f32,
+        ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+            let [b, t, d] = residual.shape().dims();
+            let [db, dt, dd] = delta.shape().dims();
+            assert_eq!(
+                [b, t, d],
+                [db, dt, dd],
+                "fused_residual_layernorm shape mismatch: residual [{b}, {t}, {d}] vs delta [{db}, {dt}, {dd}]"
+            );
+            let [wd] = weight.shape().dims();
+            let [bd] = bias.shape().dims();
+            assert_eq!(wd, d, "weight len {wd} != residual last dim {d}");
+            assert_eq!(bd, d, "bias len {bd} != residual last dim {d}");
+
+            let device = residual.device();
+            let r_vec = flex_to_f32_vec(residual);
+            let d_vec = flex_to_f32_vec(delta);
+            let w_vec = flex_to_f32_vec(weight);
+            let b_vec = flex_to_f32_vec(bias);
+            let (u_vec, y_vec) =
+                fused_residual_layernorm_cpu(&r_vec, &d_vec, &w_vec, &b_vec, eps);
+            (
+                flex_from_f32_with_dtype(u_vec, [b, t, d], &device, FloatDType::F32),
+                flex_from_f32_with_dtype(y_vec, [b, t, d], &device, FloatDType::F32),
+            )
         }
     }
 
@@ -3649,6 +4515,91 @@ mod burn_bridge {
 
             cube_tensor_from_handle(client, device, Shape::new([numel]), wh, FloatDType::F32)
         }
+
+        fn sparse_spike_dw_raw(
+            spikes: FloatTensor<Self>,
+            grad_y: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            let s = ensure_contiguous_cube(spikes, FloatDType::F32);
+            let gy = ensure_contiguous_cube(grad_y, FloatDType::F32);
+            let [n_tok_s, d_in] = s.shape().dims();
+            let [n_tok_g, d_out] = gy.shape().dims();
+            assert_eq!(
+                n_tok_s, n_tok_g,
+                "sparse_spike_dw n_tok mismatch: spikes has {n_tok_s}, grad_y has {n_tok_g}"
+            );
+            let client = s.client.clone();
+            let device = s.device.clone();
+
+            if d_in == 0 || d_out == 0 {
+                return Cube::float_empty(Shape::new([d_in, d_out]), &device, FloatDType::F32);
+            }
+            if n_tok_s == 0 {
+                return Cube::float_zeros(Shape::new([d_in, d_out]), &device, FloatDType::F32);
+            }
+
+            let out_h = launch_sparse_spike_dw(&client, s.handle, gy.handle, n_tok_s, d_in, d_out);
+            cube_tensor_from_handle(client, device, Shape::new([d_in, d_out]), out_h, FloatDType::F32)
+        }
+
+        fn residual_layernorm_raw(
+            residual: FloatTensor<Self>,
+            delta: FloatTensor<Self>,
+            weight: FloatTensor<Self>,
+            bias: FloatTensor<Self>,
+            eps: f32,
+        ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+            let r = ensure_contiguous_cube(residual, FloatDType::F32);
+            let d_t = ensure_contiguous_cube(delta, FloatDType::F32);
+            let w = ensure_contiguous_cube(weight, FloatDType::F32);
+            let b_t = ensure_contiguous_cube(bias, FloatDType::F32);
+
+            let [b, t, d] = r.shape().dims();
+            let [db, dt, dd] = d_t.shape().dims();
+            assert_eq!(
+                [b, t, d],
+                [db, dt, dd],
+                "fused_residual_layernorm shape mismatch: residual [{b}, {t}, {d}] vs delta [{db}, {dt}, {dd}]"
+            );
+            let [wd] = w.shape().dims();
+            let [bd] = b_t.shape().dims();
+            assert_eq!(wd, d, "weight len {wd} != residual last dim {d}");
+            assert_eq!(bd, d, "bias len {bd} != residual last dim {d}");
+
+            let client = r.client.clone();
+            let device = r.device.clone();
+            let total_rows = b * t;
+            let shape = Shape::new([b, t, d]);
+
+            if total_rows == 0 || d == 0 {
+                return (
+                    Cube::float_empty(shape.clone(), &device, FloatDType::F32),
+                    Cube::float_empty(shape, &device, FloatDType::F32),
+                );
+            }
+
+            let (u_h, y_h) = launch_fused_residual_layernorm(
+                &client,
+                r.handle,
+                d_t.handle,
+                w.handle,
+                b_t.handle,
+                total_rows,
+                d,
+                eps,
+            );
+
+            (
+                cube_tensor_from_handle(
+                    client.clone(),
+                    device.clone(),
+                    shape.clone(),
+                    u_h,
+                    FloatDType::F32,
+                ),
+                cube_tensor_from_handle(client, device, shape, y_h, FloatDType::F32),
+            )
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -3865,6 +4816,30 @@ mod burn_bridge {
                     B::float_add(term_curr, term_next)
                 };
                 grads.register::<B>(node.id, match_grad_dtype::<B>(grad_h, h_dt));
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct FusedResidualAddBackward;
+
+    impl<B: Backend> Backward<B, 2> for FusedResidualAddBackward {
+        type State = (FloatDType, FloatDType);
+
+        fn backward(
+            self,
+            ops: Ops<Self::State, 2>,
+            grads: &mut Gradients,
+            _checkpointer: &mut Checkpointer,
+        ) {
+            let [node_r, node_d] = ops.parents;
+            let grad_u = grads.consume::<B>(&ops.node);
+            let (r_dt, d_dt) = ops.state;
+            if let Some(node) = node_r {
+                grads.register::<B>(node.id, match_grad_dtype::<B>(grad_u.clone(), r_dt));
+            }
+            if let Some(node) = node_d {
+                grads.register::<B>(node.id, match_grad_dtype::<B>(grad_u, d_dt));
             }
         }
     }
@@ -4123,6 +5098,66 @@ mod burn_bridge {
                 params,
                 slot,
             ))
+        }
+
+        fn sparse_spike_dw_raw(
+            spikes: FloatTensor<Self>,
+            grad_y: FloatTensor<Self>,
+        ) -> FloatTensor<Self> {
+            Self::from_inner(B::sparse_spike_dw_raw(
+                spikes.into_primitive(),
+                grad_y.into_primitive(),
+            ))
+        }
+
+        fn residual_layernorm_raw(
+            residual: FloatTensor<Self>,
+            delta: FloatTensor<Self>,
+            weight: FloatTensor<Self>,
+            bias: FloatTensor<Self>,
+            eps: f32,
+        ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+            let r_dt: FloatDType = residual.dtype().into();
+            let d_dt: FloatDType = delta.dtype().into();
+            let w_dt: FloatDType = weight.dtype().into();
+            let b_dt: FloatDType = bias.dtype().into();
+
+            let r_node = residual.node();
+            let d_node = delta.node();
+            let w_node = weight.node();
+            let b_node = bias.node();
+
+            let r_prim = residual.into_primitive();
+            let d_prim = delta.into_primitive();
+            let w_prim = weight.into_primitive();
+            let b_prim = bias.into_primitive();
+
+            let (u_prim, y_prim) =
+                B::residual_layernorm_raw(r_prim, d_prim, w_prim.clone(), b_prim.clone(), eps);
+
+            let u_ad = match FusedResidualAddBackward
+                .prepare::<C>([r_node, d_node])
+                .compute_bound()
+                .stateful()
+            {
+                OpsKind::Tracked(prep) => prep.finish((r_dt, d_dt), u_prim.clone()),
+                OpsKind::UnTracked(prep) => prep.finish(u_prim.clone()),
+            };
+
+            let u_node = u_ad.node();
+            let y_ad = match FusedLnOnlyBackwardWithBeta
+                .prepare::<C>([u_node, w_node, b_node])
+                .compute_bound()
+                .stateful()
+            {
+                OpsKind::Tracked(prep) => prep.finish(
+                    (u_prim, w_prim, b_prim, eps, FloatDType::F32, w_dt, b_dt),
+                    y_prim,
+                ),
+                OpsKind::UnTracked(prep) => prep.finish(y_prim),
+            };
+
+            (u_ad, y_ad)
         }
     }
 
@@ -4595,6 +5630,103 @@ pub fn fused_adamw_8bit_step<const D: usize>(
         BurnTensor::<1>::from_dispatch(w_out).reshape(dims),
         w_ad,
         w_strat
+    )
+}
+
+/// Computes sparse spike weight gradient `dW = S^T @ dY` (`[d_in, d_out]` FP32) from
+/// `spikes: [n_tok, d_in]` and `grad_y: [n_tok, d_out]`, skipping zero spike entries cleanly.
+///
+/// Dispatches [`sparse_spike_dw_kernel`] on GPU backends (`cuda`/`vulkan`/`metal`) and
+/// [`sparse_spike_dw_cpu`] on CPU (`flex`), safely handling mixed autodiff/non-autodiff inputs.
+pub fn sparse_spike_dw(spikes: BurnTensor<2>, grad_y: BurnTensor<2>) -> BurnTensor<2> {
+    use burn::backend::Dispatch;
+    use burn_bridge::TrainFastBackend;
+
+    let [n_tok_s, _d_in] = spikes.dims();
+    let [n_tok_g, _d_out] = grad_y.dims();
+    assert_eq!(
+        n_tok_s, n_tok_g,
+        "sparse_spike_dw n_tok mismatch: spikes has {n_tok_s}, grad_y has {n_tok_g}"
+    );
+
+    let was_ad = spikes.is_autodiff() || grad_y.is_autodiff();
+    let strat = spikes
+        .gradient_checkpointing_strategy()
+        .or_else(|| grad_y.gradient_checkpointing_strategy());
+
+    let s_raw = spikes.without_autodiff().cast(FloatDType::F32);
+    let gy_raw = grad_y.without_autodiff().cast(FloatDType::F32);
+
+    let out =
+        <Dispatch as TrainFastBackend>::sparse_spike_dw_raw(s_raw.into_dispatch(), gy_raw.into_dispatch());
+
+    restore_autodiff_state!(BurnTensor::<2>::from_dispatch(out), was_ad, strat)
+}
+
+/// Executes vertically fused `Residual Add + LayerNorm` on `[B, T, D]` tensors, returning
+/// `(updated_residual, normalized)` in FP32.
+///
+/// Dispatches [`fused_residual_layernorm_kernel`] on GPU backends and
+/// [`fused_residual_layernorm_cpu`] on CPU (`flex`), with exact custom Autodiff backward support
+/// when called on Autodiff tensors.
+pub fn fused_residual_layernorm(
+    residual: BurnTensor<3>,
+    delta: BurnTensor<3>,
+    weight: BurnTensor<1>,
+    bias: BurnTensor<1>,
+    eps: f32,
+) -> (BurnTensor<3>, BurnTensor<3>) {
+    use burn::backend::Dispatch;
+    use burn_bridge::TrainFastBackend;
+
+    let [b, t, d] = residual.dims();
+    assert_eq!(
+        delta.dims(),
+        [b, t, d],
+        "fused_residual_layernorm delta shape {:?} != residual shape [{b}, {t}, {d}]",
+        delta.dims()
+    );
+    assert_eq!(
+        weight.dims(),
+        [d],
+        "fused_residual_layernorm weight shape {:?} != [{d}]",
+        weight.dims()
+    );
+    assert_eq!(
+        bias.dims(),
+        [d],
+        "fused_residual_layernorm bias shape {:?} != [{d}]",
+        bias.dims()
+    );
+
+    if residual.is_autodiff() && delta.is_autodiff() && weight.is_autodiff() && bias.is_autodiff() {
+        let (u, y) = <Dispatch as TrainFastBackend>::residual_layernorm_raw(
+            residual.cast(FloatDType::F32).into_dispatch(),
+            delta.cast(FloatDType::F32).into_dispatch(),
+            weight.cast(FloatDType::F32).into_dispatch(),
+            bias.cast(FloatDType::F32).into_dispatch(),
+            eps,
+        );
+        return (
+            BurnTensor::<3>::from_dispatch(u),
+            BurnTensor::<3>::from_dispatch(y),
+        );
+    }
+
+    let was_ad = residual.is_autodiff();
+    let strat = residual.gradient_checkpointing_strategy();
+
+    let (u, y) = <Dispatch as TrainFastBackend>::residual_layernorm_raw(
+        residual.without_autodiff().cast(FloatDType::F32).into_dispatch(),
+        delta.without_autodiff().cast(FloatDType::F32).into_dispatch(),
+        weight.without_autodiff().cast(FloatDType::F32).into_dispatch(),
+        bias.without_autodiff().cast(FloatDType::F32).into_dispatch(),
+        eps,
+    );
+
+    (
+        restore_autodiff_state!(BurnTensor::<3>::from_dispatch(u), was_ad, strat),
+        restore_autodiff_state!(BurnTensor::<3>::from_dispatch(y), was_ad, strat),
     )
 }
 
@@ -5281,5 +6413,493 @@ mod tests {
         let w1_b =
             fused_adamw_8bit_step(w1_step1, g1, &mut st1_cloned, 0.05, 0.9, 0.999, 1e-8, 0.1, 2);
         assert!(max_abs_diff(&tensor_to_f32_vec(&w1_a), &tensor_to_f32_vec(&w1_b)) < 1e-7);
+    }
+
+    #[test]
+    fn spikecore_b2_sparse_spike_dw_parity_across_firing_rates_and_isn() {
+        let device = test_device();
+        let (n_tok, d_in, d_out) = (48usize, 37usize, 45usize);
+
+        let grad_y = deterministic_f32(n_tok * d_out, 0xB2B2_1111_2222_3333, 0.9);
+        let grad_y_t =
+            Tensor::<2>::from_data(TensorData::new(grad_y.clone(), [n_tok, d_out]), &device);
+
+        // Dense reference S^T @ dY in f64 -> f32
+        let dense_ref = |spikes: &[f32]| -> Vec<f32> {
+            let mut out = vec![0.0_f32; d_in * d_out];
+            for i in 0..d_in {
+                for j in 0..d_out {
+                    let mut acc = 0.0_f64;
+                    for t in 0..n_tok {
+                        acc += (spikes[t * d_in + i] as f64) * (grad_y[t * d_out + j] as f64);
+                    }
+                    out[i * d_out + j] = acc as f32;
+                }
+            }
+            out
+        };
+
+        // 1. Binary spikes across 5%, 9%, 25%, 100% firing rates
+        for &(rate_pct, seed) in &[
+            (5u64, 0x1005u64),
+            (9, 0x1009),
+            (25, 0x1025),
+            (100, 0x1100),
+        ] {
+            let mut s = seed;
+            let spikes: Vec<f32> = (0..(n_tok * d_in))
+                .map(|_| {
+                    s = splitmix64_mix(s);
+                    if (s % 100) < rate_pct { 1.0_f32 } else { 0.0_f32 }
+                })
+                .collect();
+
+            let expected = dense_ref(&spikes);
+            let cpu_got = sparse_spike_dw_cpu(&spikes, &grad_y, n_tok, d_in, d_out);
+            let cpu_diff = max_abs_diff(&cpu_got, &expected);
+            assert!(
+                cpu_diff < 1e-4,
+                "sparse_spike_dw_cpu diff {cpu_diff:.3e} >= 1e-4 at {rate_pct}% firing rate"
+            );
+
+            let spikes_t =
+                Tensor::<2>::from_data(TensorData::new(spikes, [n_tok, d_in]), &device);
+            let tensor_got = sparse_spike_dw(spikes_t, grad_y_t.clone());
+            assert_eq!(tensor_got.dims(), [d_in, d_out]);
+            assert_eq!(tensor_got.dtype(), DType::F32);
+            let t_diff = max_abs_diff(&tensor_to_f32_vec(&tensor_got), &expected);
+            assert!(
+                t_diff < 1e-4,
+                "sparse_spike_dw tensor diff {t_diff:.3e} >= 1e-4 at {rate_pct}% firing rate"
+            );
+        }
+
+        // 2. ISN {0, 1, 2} spikes (~9% active) + continuous non-zero values
+        let mut s = 0x15A0_2027u64;
+        let isn_spikes: Vec<f32> = (0..(n_tok * d_in))
+            .map(|_| {
+                s = splitmix64_mix(s);
+                match s % 100 {
+                    0..=5 => 1.0_f32,
+                    6..=8 => 2.0_f32,
+                    _ => 0.0_f32,
+                }
+            })
+            .collect();
+        let isn_expected = dense_ref(&isn_spikes);
+        let isn_cpu = sparse_spike_dw_cpu(&isn_spikes, &grad_y, n_tok, d_in, d_out);
+        assert!(
+            max_abs_diff(&isn_cpu, &isn_expected) < 1e-4,
+            "ISN CPU diff >= 1e-4"
+        );
+        let isn_t = Tensor::<2>::from_data(TensorData::new(isn_spikes, [n_tok, d_in]), &device);
+        let isn_got = sparse_spike_dw(isn_t, grad_y_t.clone());
+        assert!(
+            max_abs_diff(&tensor_to_f32_vec(&isn_got), &isn_expected) < 1e-4,
+            "ISN tensor diff >= 1e-4"
+        );
+
+        // Continuous non-zero values with mixed zeros
+        let cont_spikes: Vec<f32> = deterministic_f32(n_tok * d_in, 0xC0A7_5555, 1.7)
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| if i % 4 == 0 { v } else { 0.0_f32 })
+            .collect();
+        let cont_expected = dense_ref(&cont_spikes);
+        let cont_cpu = sparse_spike_dw_cpu(&cont_spikes, &grad_y, n_tok, d_in, d_out);
+        assert!(max_abs_diff(&cont_cpu, &cont_expected) < 1e-4);
+        let cont_t = Tensor::<2>::from_data(TensorData::new(cont_spikes, [n_tok, d_in]), &device);
+        let cont_got = sparse_spike_dw(cont_t, grad_y_t);
+        assert!(max_abs_diff(&tensor_to_f32_vec(&cont_got), &cont_expected) < 1e-4);
+
+        // Edge case: all-zero spikes -> exact zeros
+        let zeros = vec![0.0_f32; n_tok * d_in];
+        let zero_out = sparse_spike_dw_cpu(&zeros, &grad_y, n_tok, d_in, d_out);
+        assert!(zero_out.iter().all(|&v| v == 0.0_f32));
+    }
+
+    #[test]
+    fn spikecore_a2_stochastic_rounding_unbiased_and_ternary_threshold_crossing() {
+        // 1. Exact preservation of NaN, +Inf, -Inf, +0.0, -0.0, and exact BF16 values
+        let special = [
+            f32::NAN,
+            f32::from_bits(0x7F80_0001), // NaN with payload only in lower 16 bits
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0_f32,
+            -0.0_f32,
+            1.0_f32,
+            -2.5_f32,
+        ];
+        let sr_special = stochastic_round_f32_to_bf16_cpu(&special, 0xA2A2_1234);
+        assert!(sr_special[0].is_nan());
+        assert!(sr_special[1].is_nan());
+        assert!(sr_special[2].is_infinite() && sr_special[2].is_sign_positive());
+        assert!(sr_special[3].is_infinite() && sr_special[3].is_sign_negative());
+        assert_eq!(sr_special[4].to_bits(), 0x0000);
+        assert_eq!(sr_special[5].to_bits(), 0x8000);
+        assert_eq!(sr_special[6].to_f32(), 1.0_f32);
+        assert_eq!(sr_special[7].to_f32(), -2.5_f32);
+
+        // 2. Statistical unbiasedness |mean(SR(x)) - x| < 1e-3 over 10,000 trials
+        let trials = 10_000usize;
+        for &target in &[0.333_333_34_f32, -0.718_281_8_f32, 1.001_953_1_f32, 0.123_456_79_f32] {
+            let mut sum = 0.0_f64;
+            for trial in 0..trials {
+                let r = stochastic_round_f32_to_bf16_cpu(&[target], 0x5EED_0000 + trial as u64);
+                sum += r[0].to_f32() as f64;
+            }
+            let mean = (sum / (trials as f64)) as f32;
+            let err = (mean - target).abs();
+            assert!(
+                err < 1e-3,
+                "SR unbiasedness failed for x={target}: mean={mean}, err={err:.3e}"
+            );
+        }
+
+        // 3. Tiny-gradient ternary boundary-crossing test:
+        // gamma = 1.0 => ternary threshold 0.5*gamma = 0.5.
+        // At w = 0.498046875 (exact BF16 = 0x3EFF, one ULP below 0.5000 = 0x3F00; ULP = 0.001953125),
+        // an AdamW step with lr = 2e-4 (< 0.5 * ULP = 9.765e-4) gets completely STUCK under RTN
+        // (bf16::from_f32(0.498046875 + 2e-4) == 0.498046875 forever!), whereas BF16+SR reliably
+        // crosses 0.5*gamma into the +1 ternary state!
+        let w_init = bf16::from_bits(0x3EFF); // 0.498046875 < 0.5
+        assert!(w_init.to_f32() < 0.5_f32);
+        let lr = 2e-4_f32;
+        let grad = [-1.0_f32]; // negative gradient pushes weight UP toward +0.5
+
+        // RTN baseline stays permanently stuck below 0.5
+        let mut w_rtn = w_init;
+        let mut m_rtn = 0.0_f32;
+        let mut v_rtn = 0.0_f32;
+        for step in 1..=200u64 {
+            let (bc1, bc2) = adamw_bias_corrections(0.9, 0.999, step);
+            m_rtn = 0.9 * m_rtn + 0.1 * grad[0];
+            v_rtn = 0.999 * v_rtn + 0.001 * grad[0] * grad[0];
+            let w_next = w_rtn.to_f32() - lr * (m_rtn / bc1) / ((v_rtn / bc2).sqrt() + 1e-8);
+            w_rtn = bf16::from_f32(w_next);
+        }
+        assert!(
+            w_rtn.to_f32() < 0.5_f32,
+            "RTN baseline should remain stuck below 0.5 threshold, got {}",
+            w_rtn.to_f32()
+        );
+
+        // BF16 + Stochastic Rounding crosses 0.5*gamma cleanly!
+        let mut w_sr = vec![w_init];
+        let mut m_sr = vec![0.0_f32];
+        let mut v_sr = vec![0.0_f32];
+        for step in 1..=200u64 {
+            fused_adamw_bf16_sr_step_cpu(
+                &mut w_sr,
+                &grad,
+                &mut m_sr,
+                &mut v_sr,
+                lr,
+                0.9,
+                0.999,
+                1e-8,
+                0.0,
+                step,
+                0xCAFE_1234,
+            );
+        }
+        assert!(
+            w_sr[0].to_f32() > 0.5_f32,
+            "BF16+SR failed to cross ternary threshold 0.5*gamma: got {}",
+            w_sr[0].to_f32()
+        );
+    }
+
+    #[test]
+    fn spikecore_b3_fused_residual_layernorm_forward_and_autodiff_parity() {
+        let device = test_device();
+        let ad_dev = device.clone().autodiff();
+        let eps = 1e-5_f32;
+
+        for &(b, t, d) in &[(2usize, 5usize, 19usize), (1, 4, 263)] {
+            let total = b * t * d;
+            let res_raw = deterministic_f32(total, 0xB301_1111 ^ (d as u64), 1.2);
+            let del_raw = deterministic_f32(total, 0xB302_2222 ^ (d as u64), 0.7);
+            let w_raw: Vec<f32> = (0..d).map(|c| 0.8 + 0.01 * ((c % 31) as f32)).collect();
+            let b_raw: Vec<f32> = (0..d).map(|c| -0.15 + 0.01 * ((c % 23) as f32)).collect();
+
+            // Reference separate residual add + LayerNorm
+            let res_ref_t =
+                Tensor::<3>::from_data(TensorData::new(res_raw.clone(), [b, t, d]), &ad_dev)
+                    .require_grad();
+            let del_ref_t =
+                Tensor::<3>::from_data(TensorData::new(del_raw.clone(), [b, t, d]), &ad_dev)
+                    .require_grad();
+            let w_ref_t =
+                Tensor::<1>::from_data(TensorData::new(w_raw.clone(), [d]), &ad_dev).require_grad();
+            let b_ref_t =
+                Tensor::<1>::from_data(TensorData::new(b_raw.clone(), [d]), &ad_dev).require_grad();
+
+            let u_ref = res_ref_t.clone() + del_ref_t.clone();
+            let mean = u_ref.clone().mean_dim(2);
+            let centered = u_ref.clone() - mean;
+            let var = (centered.clone() * centered.clone()).mean_dim(2);
+            let inv_std = (var + eps).sqrt().recip();
+            let y_ref = centered * inv_std * w_ref_t.clone().reshape([1, 1, d])
+                + b_ref_t.clone().reshape([1, 1, d]);
+
+            let u_ref_vec = tensor_to_f32_vec(&u_ref);
+            let y_ref_vec = tensor_to_f32_vec(&y_ref);
+
+            // 1. CPU helper parity
+            let (u_cpu, y_cpu) =
+                fused_residual_layernorm_cpu(&res_raw, &del_raw, &w_raw, &b_raw, eps);
+            assert!(
+                max_abs_diff(&u_cpu, &u_ref_vec) < 1e-5,
+                "CPU updated_residual diff >= 1e-5 for [{b},{t},{d}]"
+            );
+            assert!(
+                max_abs_diff(&y_cpu, &y_ref_vec) < 1e-5,
+                "CPU normalized diff >= 1e-5 for [{b},{t},{d}]"
+            );
+
+            // 2. Non-autodiff Burn tensor parity
+            let (u_got, y_got) = fused_residual_layernorm(
+                Tensor::<3>::from_data(TensorData::new(res_raw.clone(), [b, t, d]), &device),
+                Tensor::<3>::from_data(TensorData::new(del_raw.clone(), [b, t, d]), &device),
+                Tensor::<1>::from_data(TensorData::new(w_raw.clone(), [d]), &device),
+                Tensor::<1>::from_data(TensorData::new(b_raw.clone(), [d]), &device),
+                eps,
+            );
+            assert_eq!(u_got.dims(), [b, t, d]);
+            assert_eq!(y_got.dims(), [b, t, d]);
+            assert!(max_abs_diff(&tensor_to_f32_vec(&u_got), &u_ref_vec) < 1e-5);
+            assert!(max_abs_diff(&tensor_to_f32_vec(&y_got), &y_ref_vec) < 1e-5);
+
+            // 3. Autodiff forward + backward parity (both u and y contributing to loss!)
+            let g_u_raw = deterministic_f32(total, 0xB303_3333 ^ (d as u64), 0.6);
+            let g_y_raw = deterministic_f32(total, 0xB304_4444 ^ (d as u64), 0.9);
+            let gu_t = Tensor::<3>::from_data(TensorData::new(g_u_raw, [b, t, d]), &ad_dev);
+            let gy_t = Tensor::<3>::from_data(TensorData::new(g_y_raw, [b, t, d]), &ad_dev);
+
+            let ref_loss = (u_ref * gu_t.clone()).sum() + (y_ref * gy_t.clone()).sum();
+            let ref_grads = ref_loss.backward();
+
+            let res_ad =
+                Tensor::<3>::from_data(TensorData::new(res_raw, [b, t, d]), &ad_dev).require_grad();
+            let del_ad =
+                Tensor::<3>::from_data(TensorData::new(del_raw, [b, t, d]), &ad_dev).require_grad();
+            let w_ad =
+                Tensor::<1>::from_data(TensorData::new(w_raw, [d]), &ad_dev).require_grad();
+            let b_ad =
+                Tensor::<1>::from_data(TensorData::new(b_raw, [d]), &ad_dev).require_grad();
+
+            let (u_ad, y_ad) = fused_residual_layernorm(
+                res_ad.clone(),
+                del_ad.clone(),
+                w_ad.clone(),
+                b_ad.clone(),
+                eps,
+            );
+            assert!(max_abs_diff(&tensor_to_f32_vec(&u_ad), &u_ref_vec) < 1e-5);
+            assert!(max_abs_diff(&tensor_to_f32_vec(&y_ad), &y_ref_vec) < 1e-5);
+
+            let fused_loss = (u_ad * gu_t).sum() + (y_ad * gy_t).sum();
+            let fused_grads = fused_loss.backward();
+
+            assert!(
+                max_abs_diff(
+                    &tensor_to_f32_vec(&res_ad.grad(&fused_grads).unwrap()),
+                    &tensor_to_f32_vec(&res_ref_t.grad(&ref_grads).unwrap())
+                ) < 1e-4
+            );
+            assert!(
+                max_abs_diff(
+                    &tensor_to_f32_vec(&del_ad.grad(&fused_grads).unwrap()),
+                    &tensor_to_f32_vec(&del_ref_t.grad(&ref_grads).unwrap())
+                ) < 1e-4
+            );
+            assert!(
+                max_abs_diff(
+                    &tensor_to_f32_vec(&w_ad.grad(&fused_grads).unwrap()),
+                    &tensor_to_f32_vec(&w_ref_t.grad(&ref_grads).unwrap())
+                ) < 1e-4
+            );
+            assert!(
+                max_abs_diff(
+                    &tensor_to_f32_vec(&b_ad.grad(&fused_grads).unwrap()),
+                    &tensor_to_f32_vec(&b_ref_t.grad(&ref_grads).unwrap())
+                ) < 1e-4
+            );
+        }
+    }
+
+    #[test]
+    fn spikecore_c3_muon_newton_schulz_and_ternary_flip_rate() {
+        // Helper: symmetric Jacobi eigenvalues of an m x m matrix (for exact singular value check of X X^T).
+        let symmetric_eigenvalues = |mut a: Vec<f64>, m: usize| -> Vec<f64> {
+            for _ in 0..(m * m * 8).max(32) {
+                let mut p = 0usize;
+                let mut q = 1usize;
+                let mut max_val = 0.0_f64;
+                for i in 0..m {
+                    for j in (i + 1)..m {
+                        let v = a[i * m + j].abs();
+                        if v > max_val {
+                            max_val = v;
+                            p = i;
+                            q = j;
+                        }
+                    }
+                }
+                if max_val < 1e-12 {
+                    break;
+                }
+                let app = a[p * m + p];
+                let aqq = a[q * m + q];
+                let apq = a[p * m + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                for k in 0..m {
+                    if k != p && k != q {
+                        let akp = a[k * m + p];
+                        let akq = a[k * m + q];
+                        let new_kp = c * akp - s * akq;
+                        let new_kq = s * akp + c * akq;
+                        a[k * m + p] = new_kp;
+                        a[p * m + k] = new_kp;
+                        a[k * m + q] = new_kq;
+                        a[q * m + k] = new_kq;
+                    }
+                }
+                a[p * m + p] = app - t * apq;
+                a[q * m + q] = aqq + t * apq;
+                a[p * m + q] = 0.0;
+                a[q * m + p] = 0.0;
+            }
+            (0..m).map(|i| a[i * m + i]).collect()
+        };
+
+        // 1. Muon Newton-Schulz orthogonalization on square, wide (rows < cols), and tall (rows > cols)
+        for &(rows, cols) in &[(16usize, 16usize), (12, 24), (24, 12)] {
+            // Well-conditioned full-rank test matrix (diagonal + deterministic random perturbation)
+            let mut g =
+                deterministic_f32(rows * cols, 0xC3C3_0000 ^ ((rows * 31 + cols) as u64), 0.6);
+            for i in 0..rows.min(cols) {
+                g[i * cols + i] += 1.5_f32 + 0.1 * (i as f32);
+            }
+            let ortho = newton_schulz_orthogonalize_2d_cpu(&g, rows, cols, 5);
+            assert_eq!(ortho.len(), rows * cols);
+            assert!(
+                ortho.iter().all(|v| v.is_finite()),
+                "non-finite value in Newton-Schulz output for {rows}x{cols}"
+            );
+
+            // Exact transpose equivariance: NS(G^T) == NS(G)^T
+            let mut g_t = vec![0.0_f32; rows * cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    g_t[c * rows + r] = g[r * cols + c];
+                }
+            }
+            let ortho_t = newton_schulz_orthogonalize_2d_cpu(&g_t, cols, rows, 5);
+            let mut ortho_transposed = vec![0.0_f32; rows * cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    ortho_transposed[c * rows + r] = ortho[r * cols + c];
+                }
+            }
+            assert!(
+                max_abs_diff(&ortho_t, &ortho_transposed) < 1e-5,
+                "transpose equivariance failed for {rows}x{cols}: diff={}",
+                max_abs_diff(&ortho_t, &ortho_transposed)
+            );
+
+            // Undo sqrt(max/min) scaling and verify every singular value of X (sqrt eigenvalues of X X^T)
+            // lies in Muon's quintic orthogonalization band (~[0.65, 1.25], near 1.0).
+            let scale = ((rows.max(cols) as f32) / (rows.min(cols) as f32)).sqrt();
+            let unscaled: Vec<f32> = ortho.iter().map(|&v| v / scale).collect();
+
+            let m = rows.min(cols);
+            let mut gram = vec![0.0_f64; m * m];
+            for i in 0..m {
+                for j in 0..m {
+                    let mut dot = 0.0_f64;
+                    if rows <= cols {
+                        for k in 0..cols {
+                            dot += (unscaled[i * cols + k] as f64)
+                                * (unscaled[j * cols + k] as f64);
+                        }
+                    } else {
+                        for k in 0..rows {
+                            dot += (unscaled[k * cols + i] as f64)
+                                * (unscaled[k * cols + j] as f64);
+                        }
+                    }
+                    gram[i * m + j] = dot;
+                }
+            }
+            let eigvals = symmetric_eigenvalues(gram, m);
+            let mut sv_min = f64::INFINITY;
+            let mut sv_max = 0.0_f64;
+            for &lam in &eigvals {
+                assert!(lam > 0.0, "expected positive Gram eigenvalue, got {lam}");
+                let sv = lam.sqrt();
+                sv_min = sv_min.min(sv);
+                sv_max = sv_max.max(sv);
+            }
+            assert!(
+                sv_min > 0.65 && sv_max < 1.25,
+                "Muon singular values out of [0.65, 1.25] for {rows}x{cols}: [{sv_min:.4}, {sv_max:.4}]"
+            );
+            assert!(
+                sv_max / sv_min < 1.8,
+                "Muon condition number too high for {rows}x{cols}: {:.3}",
+                sv_max / sv_min
+            );
+        }
+
+        // Zero gradient returns exact zeros (finite, zero NaN)
+        let zero_ortho = newton_schulz_orthogonalize_2d_cpu(&[0.0_f32; 16], 4, 4, 0);
+        assert!(zero_ortho.iter().all(|&v| v == 0.0_f32));
+
+        // 2. Ternary flip rate exact counting
+        let w0 = [1.0_f32, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, -1.0];
+        // mean(|w0|) = 6/8 = 0.75 => w0 / 0.75 = [1.33, -1.33, 0, 1.33, -1.33, 0, 1.33, -1.33]
+        // signs0 = [1, -1, 0, 1, -1, 0, 1, -1]
+        let mut prev_empty: Vec<i8> = Vec::new();
+        assert_eq!(compute_ternary_flip_rate_cpu(&mut prev_empty, &w0, BITLINEAR_GAMMA_EPS), 0.0);
+
+        // Vec helper initializes empty Vec and returns 0.0
+        let mut prev_vec: Vec<i8> = Vec::new();
+        let rate_init = compute_ternary_flip_rate_vec_cpu(&mut prev_vec, &w0, BITLINEAR_GAMMA_EPS);
+        assert_eq!(rate_init, 0.0_f32);
+        assert_eq!(prev_vec, vec![1, -1, 0, 1, -1, 0, 1, -1]);
+
+        // Unchanged weights -> exact 0.0 flip rate
+        assert_eq!(
+            compute_ternary_flip_rate_cpu(&mut prev_vec, &w0, BITLINEAR_GAMMA_EPS),
+            0.0_f32
+        );
+
+        // Flip exactly 2 of 8 signs -> flip rate == 0.25
+        let w1 = [-1.0_f32, -1.0, 1.0, 1.0, -1.0, 0.0, 1.0, -1.0];
+        // mean(|w1|) = 7/8 = 0.875 => signs1 = [-1, -1, 1, 1, -1, 0, 1, -1] (indices 0 and 2 flipped!)
+        let rate1 = compute_ternary_flip_rate_cpu(&mut prev_vec, &w1, BITLINEAR_GAMMA_EPS);
+        assert!(
+            (rate1 - 0.25_f32).abs() < 1e-7,
+            "expected flip rate 0.25, got {rate1}"
+        );
+        assert_eq!(prev_vec, vec![-1, -1, 1, 1, -1, 0, 1, -1]);
+
+        // Sentinel-initialized slice initializes cleanly and returns 0.0
+        let mut sentinel = vec![i8::MIN; w1.len()];
+        assert_eq!(
+            compute_ternary_flip_rate_cpu(&mut sentinel, &w1, BITLINEAR_GAMMA_EPS),
+            0.0_f32
+        );
+        assert_eq!(sentinel, vec![-1, -1, 1, 1, -1, 0, 1, -1]);
     }
 }
